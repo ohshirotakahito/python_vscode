@@ -206,7 +206,11 @@ def analyse_burst(x, next_b, bases):
 
 def read_first_step(path):
     """Raw data [nA] and the 1st step tables (as strings) of an A@@ file."""
-    t = TdmsFile.read(long_path(path))
+    return first_step_data(TdmsFile.read(long_path(path)))
+
+
+def first_step_data(t):
+    """Extract the raw data and tables from an already loaded A@@ file."""
     tables = {}
     for g in ("S Table", "R Table", "B Table", "AR Table", "AC Table"):
         channels = t[g].channels() if g in t else []

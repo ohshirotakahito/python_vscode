@@ -4247,7 +4247,12 @@ class ServerBnalPage(QWidget):
 
         def analyse(plan, log, progress, cancelled, eta, work, pct):
             outs, failed = [], 0
-            for k, (r, t, name, a, n_bytes) in enumerate(plan):
+            by_input = {}
+            for entry in plan:
+                by_input.setdefault(entry[3], []).append(entry)
+            ordered = (entry for entries in by_input.values() for entry in entries)
+            source = None
+            for k, (r, t, name, a, n_bytes) in enumerate(ordered):
                 if cancelled():
                     log("■ 中止しました")
                     break
@@ -4267,7 +4272,11 @@ class ServerBnalPage(QWidget):
                 row = dict(group=r["group"], experiment=r["experiment"], sample=r["sample"], target=name, anal=str(a),
                            condition_set=chosen)
                 try:
-                    out, res = second_step_io.process_file(a, conds[name], folder, False, file_progress)
+                    if source is None or source.path != a:
+                        source = None
+                        source = second_step_io.BnalInput(a)
+                    out, res = second_step_io.process_file(a, conds[name], folder, False, file_progress,
+                                                           source=source)
                 except Exception as e:
                     work["done"] += n_bytes
                     failed += 1

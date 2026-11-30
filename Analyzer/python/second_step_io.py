@@ -20,7 +20,7 @@ from nptdms import ChannelObject, GroupObject, RootObject, TdmsFile, TdmsWriter
 import first_step_io
 from first_step_io import StringChannel
 from first_step import long_path
-from second_step import DEFAULT_CONDITION, condition_from_bc_table, read_first_step, second_step
+from second_step import DEFAULT_CONDITION, condition_from_bc_table, first_step_data, second_step
 
 BNAL_VERSION = "20180801 2nd Step Analysis (Python)"
 
@@ -106,8 +106,7 @@ def output_path(a_path, c, out_dir, an_time):
     return folder / f"B@@{an_time.strftime('%Y_%m%d_%H%M')}_{rest}"
 
 
-def write_b_file(path, a_path, results, c, anal_seconds):
-    a = TdmsFile.read(long_path(a_path))
+def write_b_file(path, a, results, c, anal_seconds):
     first = {g: {ch.name: list(ch[:]) for ch in a[g].channels()}
              for g in ("AC Table", "S Table", "R Table", "B Table", "AR Table")}
     h, rem = divmod(int(round(anal_seconds)), 3600)
@@ -146,17 +145,27 @@ def write_b_file(path, a_path, results, c, anal_seconds):
         w.write_segment(objs)
 
 
-def process_file(a_path, cond, out_dir=None, csv=False, progress=None):
+class BnalInput:
+    """One loaded ANAL input, reusable for multiple targets."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.tdms = TdmsFile.read(long_path(self.path))
+        self.raw, self.tables = first_step_data(self.tdms)
+
+
+def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source=None):
     an_time = datetime.now()
     t0 = time.perf_counter()
     c = dict(DEFAULT_CONDITION, **cond)
-    raw, tables = read_first_step(a_path)
-    results = second_step(raw, tables, c, file_name=Path(a_path).name, progress=progress)
+    if source is None:
+        source = BnalInput(a_path)
+    results = second_step(source.raw, source.tables, c, file_name=source.path.name, progress=progress)
     out = output_path(a_path, c, out_dir, an_time)
     # write under a temporary name so an interrupted run never leaves a half-written B@@ .tdms
     part = out.with_name(out.name + ".part")
     try:
-        write_b_file(part, a_path, results, c, time.perf_counter() - t0)
+        write_b_file(part, source.tdms, results, c, time.perf_counter() - t0)
     except BaseException:
         if os.path.exists(long_path(part)):
             os.remove(long_path(part))
