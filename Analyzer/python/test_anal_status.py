@@ -24,6 +24,18 @@ def tdms_bytes(tag=b""):
     return buf.getvalue()
 
 
+class SampleSearchTests(unittest.TestCase):
+    def test_project_prefix_and_sample_search(self):
+        row = {"experiment": "Kumamoto_N", "sample": "CA01"}
+        for query in ("", "kumamoto", "Kumamoto*", r"Kumamoto\*", "KUMAMOTO/*",
+                      r"Kumamoto*\CA0?", "ca01"):
+            with self.subTest(query=query):
+                self.assertTrue(server_anal.matches_sample_search(row, query))
+        for query in (r"Numata\*", "CA02", r"Kumamoto_N\CA02"):
+            with self.subTest(query=query):
+                self.assertFalse(server_anal.matches_sample_search(row, query))
+
+
 class AnalStatusTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -1485,11 +1485,11 @@ class ServerAnalPage(QWidget):
         return r["root"], r["experiment"], r["sample"]
 
     def fill(self, *_):
-        group, text = self.group.currentText(), self.search.text().strip().lower()
+        group, text = self.group.currentText(), self.search.text()
         states = {s for s, cb in self.show_state.items() if cb.isChecked()}
         self.shown = [r for r in self.rows if r["state"] in states
                       and (group in ("", "すべて") or r["group"] == group)
-                      and (not text or text in r["experiment"].lower() or text in r["sample"].lower())]
+                      and server_anal.matches_sample_search(r, text)]
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.shown))
         for i, r in enumerate(self.shown):
@@ -3329,11 +3329,11 @@ class ServerBnalPage(QWidget):
 
     # -- samples / targets --------------------------------------------------------
     def fill_samples(self, *_):
-        group, text = self.group.currentText(), self.search.text().strip().lower()
+        group, text = self.group.currentText(), self.search.text()
         allowed = self.GROUP_FILTERS.get(self.bnal_filter.currentText(), {"target", "excluded", None})
         self.shown = [r for r in self.samples if (group in ("", "すべて") or r["group"] == group)
                       and self.groups.get(server_bnal.sample_id(r)) in allowed
-                      and (not text or text in r["experiment"].lower() or text in r["sample"].lower())]
+                      and server_anal.matches_sample_search(r, text)]
         t = self.sample_table
         t.blockSignals(True)
         t.setRowCount(len(self.shown))

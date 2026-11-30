@@ -18,6 +18,7 @@ import sys
 import time
 from collections import defaultdict
 from datetime import datetime
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from first_step import long_path
@@ -41,6 +42,20 @@ EXCESS, UNKNOWN = "超過", "確認不可"  # ANAL が元より多い（要確�
 STATES = dict(unstarted=TODO, partial=RUNNING, complete=DONE, excess=EXCESS, copy=COPY)
 # 自動着手で外す注意（先に片付けが必要なもの＋再開地点の未取得）。差異・コピー不足は表示だけ
 AUTO_BLOCKING = (*progress.ANAL_BLOCKING, "要更新")
+
+
+def matches_sample_search(row, query):
+    """Match a project, a sample, or a project/sample search pattern."""
+    project, sample = row["experiment"].casefold(), row["sample"].casefold()
+    query = query.strip().casefold().replace("\\", "/")
+    if query.endswith("/*") and "/" not in query[:-2]:
+        # A project prefix followed by a folder wildcard lists its samples.
+        return fnmatchcase(project, query[:-2] + "*")
+    if "/" in query:
+        return fnmatchcase(f"{project}/{sample}", query)
+    if "*" in query or "?" in query:
+        return fnmatchcase(project, query) or fnmatchcase(sample, query)
+    return query in project or query in sample
 
 
 def identity(root):
