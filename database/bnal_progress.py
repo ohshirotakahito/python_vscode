@@ -5,10 +5,12 @@ Progress of one BNAL@<target> = its direct .tdms count / T/ANAL direct .tdms cou
 """
 from collections import defaultdict
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import csv
 import os
 import re
 import threading
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
@@ -18,7 +20,7 @@ except ImportError:
     import bnal_folder_view, rackstation_view
 from shared import catalog, ui_theme  # noqa: E402  (rackstation_view puts the repository root on sys.path)
 from shared.seq_targets import DEFAULT_TARGET_DIR, list_target_csvs, read_targets  # noqa: E402,F401
-from shared import naming, progress, sample_plan  # noqa: E402
+from shared import bnal_live, naming, progress, sample_plan  # noqa: E402
 
 UNSTARTED_GROUP = '—'
 
@@ -639,6 +641,8 @@ def create_map_view(frame, jump, pilot=None):
               style='Muted.TLabel').pack(side='left')
     if pilot is not None:
         ttk.Button(key_row, text='BNALをテスト用にコピー…', command=pilot).pack(side='right', padx=4)
+    live_text = tk.StringVar(value='解析PCの共有状況を確認中')
+    ttk.Label(frame, textvariable=live_text, padding=(8, 2)).pack(fill='x')
     overview = ttk.Frame(frame)
     overview.pack(fill='x')
     board = tk.Canvas(overview, height=40, highlightthickness=0, bg=ui_theme.PANEL)
@@ -669,6 +673,64 @@ def create_map_view(frame, jump, pilot=None):
     body.columnconfigure(0, weight=1)
     body.rowconfigure(0, weight=1)
     state = dict(rows=[], expected=[], servers=[], hover={}, tip=None, pending=None)
+    live_rows, live_parents = {}, {}
+    live_results = SimpleQueue()
+    live_reader = None
+    live_labels = dict(planned='予定', running='解析中', checked='解析済み', pending='未処理あり',
+                       error='確認エラー', stopped='中止', stale='更新停止')
+    live_colors = dict(planned='#a5a8ff', running='#f3cb64', stale='#c9a8a8')
+
+    def live_status(report, row):
+        if report['stale']:
+            return 'stale'
+        if row['state'] in ('checked', 'error'):
+            return row['state']
+        if report['status'] == 'running':
+            return row['state']
+        return {'finished': 'pending', 'stopped': 'stopped'}.get(report['status'], 'error')
+
+    def poll_live():
+        nonlocal live_reader
+        try:
+            reports = live_results.get_nowait()
+        except Empty:
+            reports = None
+        if reports is not None:
+            grouped = defaultdict(list)
+            for report in sorted(reports, key=lambda r: (r['status'] == 'running' and not r['stale'],
+                                                         r['updated']), reverse=True):
+                for row in report['rows']:
+                    key = row['experiment'], row['sample'], row['target']
+                    entries = grouped[key]
+                    if not any(r['pc'] == report['pc'] and item['root'] == row['root'] for r, item, _ in entries):
+                        entries.append((report, row, live_status(report, row)))
+
+            def markers(rows):
+                return {key: frozenset(status for _, _, status in entries if status in live_colors)
+                        for key, entries in rows.items()}
+
+            changed = markers(live_rows) != markers(grouped)
+            live_rows.clear()
+            live_rows.update(grouped)
+            live_parents.clear()
+            for (experiment, sample, target), entries in grouped.items():
+                live_parents.setdefault((experiment, sample, parent_target(target)), []).extend(entries)
+            active = {r['pc'] for r in reports if r['status'] == 'running' and not r['stale']}
+            counts = [sum(status == kind for entries in grouped.values() for _, _, status in entries)
+                      for kind in ('planned', 'running', 'stale')]
+            live_text.set(f'共有状況（全プロジェクト）　稼働 {len(active)} PC　予定 {counts[0]} 組'
+                          f'　解析中 {counts[1]} 組　更新停止 {counts[2]} 組'
+                          '　マス上端 紫＝予定・黄＝解析中・灰桃＝更新停止　マウスで詳細')
+            if changed:
+                redraw()
+        if live_reader is None or not live_reader.is_alive():
+            live_reader = threading.Thread(target=lambda: live_results.put(bnal_live.read()), daemon=True)
+            live_reader.start()
+        canvas.after(5000, poll_live)
+
+    def live_for(sample, column):
+        index = live_parents if by_parent.get() else live_rows
+        return index.get((sample['experiment'], sample['sample'], column), ())
     font = tkfont.Font(family=ui_theme.UI, size=11)
     small = tkfont.Font(family=ui_theme.UI, size=10)
     big = tkfont.Font(family=ui_theme.UI_BOLD, size=15)
@@ -817,6 +879,13 @@ def create_map_view(frame, jump, pilot=None):
                         items = server_strip(canvas, left, right - 1, y + MAP_GAP / 2, y + row_h - MAP_GAP / 2, cell, name)
                     for item in items:
                         state['hover'][item] = (s, column, name)
+                entries = live_for(s, column)
+                marker = next((kind for kind in ('running', 'planned', 'stale')
+                               if any(status == kind for _, _, status in entries)), None)
+                if marker:
+                    item = canvas.create_rectangle(x + 3, y + 1, x + cell_w - 3, y + 4,
+                                                   fill=live_colors[marker], outline='')
+                    state['hover'][item] = (s, column, None)
             canvas.create_text(x0, y + row_h / 2, anchor='w', text=f"{s['complete']}/{s['targets']}",
                                fill=ui_theme.TEXT, font=font)
             bar = MAP_BAR_W * s['remaining'] / most
@@ -886,6 +955,13 @@ def create_map_view(frame, jump, pilot=None):
             if part is not None and part['ratio'] is not None:
                 text += f"　{part['ratio'] * 100:.1f}%"
             detail += f"\n  {name}: {text}"
+        for report, row, status in live_for(s, column)[:12]:
+            counts = f" {row['count']}/{row['total']} TDMS" if 'count' in row and 'total' in row else ''
+            updated = time.strftime('%m/%d %H:%M:%S', time.localtime(report['updated']))
+            detail += (f"\n  {report['pc']} / {row['root']} / {row['target']}: "
+                       f"{live_labels.get(status, status)}{counts}（更新 {updated}）")
+            if status == 'running' and report.get('eta'):
+                detail += f"　{report['eta']}"
         return head + detail
 
     def hover(event):
@@ -934,6 +1010,7 @@ def create_map_view(frame, jump, pilot=None):
         redraw()
 
     redraw()
+    canvas.after(0, poll_live)
     return set_data
 
 

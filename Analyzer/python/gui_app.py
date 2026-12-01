@@ -41,7 +41,7 @@ from nptdms import TdmsFile
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-from shared import qt_theme, sequence_colors, t_stock, ui_theme  # noqa: E402
+from shared import bnal_live, qt_theme, sequence_colors, t_stock, ui_theme  # noqa: E402
 from shared.app_icons import icon_path, set_taskbar_identity  # noqa: E402
 from taskbar_icon import apply_taskbar_icon
 
@@ -3676,6 +3676,7 @@ class ServerBnalPage(QWidget):
                     ctx["conds"][name] = cond
                 ctx["seen"].add((self.key(r), name))
                 ctx["extra"].append((r, name, seq))
+            ctx["live"].schedule([entry[:3] for entry in joined])
         if joined:
             self.run.log.appendPlainText(f"＋ 実行中の解析に {len(joined)} 組を追加しました（今の組の後に続けて解析します）")
         if bad:
@@ -3757,6 +3758,7 @@ class ServerBnalPage(QWidget):
             with ctx["lock"]:
                 removed = (keys & ctx["seen"]) - ctx["removed"] if ctx["open"] else set()
                 ctx["removed"].update(removed)
+                ctx["live"].remove(removed)
             if removed:
                 self.run.log.appendPlainText(f"− {len(removed)} 組を解析予定から除外しました（処理中のファイルは完了まで続行）")
         self.combos = [c for i, c in enumerate(self.combos) if i not in rows]
@@ -4192,7 +4194,9 @@ class ServerBnalPage(QWidget):
         made = {}  # (sample key, target) -> B@@ in BNAL@target, counted as the run goes on
         ctx = {"lock": threading.Lock(), "open": False, "extra": [], "removed": set(),
                "conds": conds, "cond_for": cond_for,
-               "redo": redo, "seen": {(self.key(r), n) for r, n, _ in pairs}}
+               "redo": redo, "seen": {(self.key(r), n) for r, n, _ in pairs}, "live": bnal_live.Run()}
+        live = ctx["live"]
+        input_keys = {}
         timings = dict(plan=0.0, check=0.0, read=0.0, calculate=0.0, save=0.0)
         last_progress = 0.0
 
@@ -4217,9 +4221,15 @@ class ServerBnalPage(QWidget):
                 pass
 
         def job(log, progress, cancelled=lambda: False):
+            with ctx["lock"]:
+                live.start([c for c in pairs if (self.key(c[0]), c[1]) not in ctx["removed"]])
+            outcome = "error"
             try:
-                return run(log, progress, cancelled)
+                result = run(log, progress, cancelled)
+                outcome = "stopped" if cancelled() else "finished"
+                return result
             finally:
+                live.finish(outcome)
                 with ctx["lock"]:
                     ctx["open"] = False
                     left, ctx["extra"] = ctx["extra"], []
@@ -4305,10 +4315,14 @@ class ServerBnalPage(QWidget):
                 try:
                     if t not in inventories:
                         inventories[t] = server_bnal.scan_anal(t)
+                        input_keys[t] = set(inventories[t][0])
                     p = server_bnal.pending(t, name, redo=redo, inventory=inventories[t])
                 except Exception as e:
                     log(f"✖ {where}: {e}")
+                    live.update((self.key(r), name), state="error")
                     continue
+                live.update((self.key(r), name), count=p["done"], total=p["anal"],
+                            state="planned" if p["todo"] else "checked")
                 made[(self.key(r), name)] = p["bnal"]
                 self.run_count.emit(self.key(r), name, p["bnal"])
                 log(f"□ {where}  未解析 {len(p['todo'])} / ANAL {p['anal']}"
@@ -4353,17 +4367,21 @@ class ServerBnalPage(QWidget):
                         continue
                 touched.add(key)
                 check_start = time.perf_counter()
-                already_done = server_anal.anal_key(a.name) in {
+                existing = {
                     server_anal.anal_key(e.name) for e in server_bnal._tdms(folder) if e.name.startswith("B@@")
                 }
                 timings["check"] += time.perf_counter() - check_start
-                if already_done:
+                count = len(existing & input_keys[t])
+                state = "running" if remaining[key][0] else "pending"
+                if server_anal.anal_key(a.name) in existing:
+                    live.update(key, count=count, state="checked" if count == len(input_keys[t]) else state)
                     log(f"  - {a.name}  （ほかで解析済みのため飛ばします）")
                     work["total"] -= n_bytes
                     work["files"] -= 1
                     continue
                 eta.start()
                 work["started"] += 1
+                live.update(key, count=count, state="running")
 
                 def file_progress(done, total):
                     nonlocal last_progress
@@ -4373,8 +4391,9 @@ class ServerBnalPage(QWidget):
                         return
                     last_progress = now
                     part = n_bytes * done / max(total, 1)
-                    progress(pct(part), f"{work['started']}/{work['files']} {name}  {a.name[:40]}"
-                             f"　{eta.text(work['done'] + part, work['total'])}")
+                    forecast = eta.text(work['done'] + part, work['total'])
+                    live.set_eta(forecast)
+                    progress(pct(part), f"{work['started']}/{work['files']} {name}  {a.name[:40]}　{forecast}")
                 file_progress(0, 1)
                 t0 = time.perf_counter()
                 row = dict(group=r["group"], experiment=r["experiment"], sample=r["sample"], target=name, anal=str(a),
@@ -4399,6 +4418,7 @@ class ServerBnalPage(QWidget):
                 work["done"] += n_bytes
                 k_live = (self.key(r), name)
                 made[k_live] = made.get(k_live, 0) + 1
+                live.update(k_live, count=count + 1, state="checked" if count + 1 == len(input_keys[t]) else state)
                 self.run_count.emit(self.key(r), name, made[k_live])
                 br = res["BR Table"].iloc[0]
                 log(f"  ● {name}  {out.name}  長い信号 {int(br['Long Signal Number # [n]'])}"
@@ -4426,7 +4446,10 @@ class ServerBnalPage(QWidget):
             done = []
             for r, name, _ in pairs:
                 try:
-                    if not server_bnal.pending(server_anal.t_dir(r), name)["todo"]:
+                    pending = server_bnal.pending(server_anal.t_dir(r), name)
+                    live.update((self.key(r), name), count=pending["done"], total=pending["anal"],
+                                state="checked" if not pending["todo"] else "pending")
+                    if not pending["todo"]:
                         done.append([self.key(r), name])
                 except Exception:
                     pass
