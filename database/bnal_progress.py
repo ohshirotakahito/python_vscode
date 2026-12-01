@@ -71,11 +71,12 @@ def sample_choices(samples):
 occurrence_state = progress.bnal_state
 
 
-FLAG_NAMES = dict(stocked='退避', short='不足', mixed='混在')
+FLAG_NAMES = dict(stocked='退避', short='不足', mixed='混在', dup_b='B重複')
 # 差異 is information only (shares may legitimately hold different ANAL sets); the others need fixing first.
 INFO_FLAGS = ('差異',)
 FLAG_LEGEND = ('⚠（黄の帯）＝先に片付けが必要：退避＝ANAL/stockedに退避中　混在＝ANALの世代混在の疑い　'
-               '不足＝ANALがT（元ファイル）より少ない（ANAL未完了・移動ミス）　未取得＝BNAL@名が未取得（要更新）。'
+               '不足＝ANALがT（元ファイル）より少ない（ANAL未完了・移動ミス）　未取得＝BNAL@名が未取得（要更新）　'
+               'B重複＝同じ#番号のB@@が複数（「重複B@@を整理…」で削除候補へ）。'
                '参考：差異＝共有間でANAL数が違う')
 
 
@@ -90,6 +91,18 @@ def count_check(actual, expected):
     if actual == expected:
         return '一致'
     return f'不足 {expected - actual}件' if actual < expected else f'超過 {actual - expected}件'
+
+
+def bnal_count(b, anal_mixed):
+    """BNAL@ の数として ANAL と比べる値。
+
+    ふつうは #番号の数（同じ #番号の B@@ の再解析分は数えない）。ANAL に 2 世代が混ざっている共有では、
+    B@@ は A@@ ファイルごとに 1 つできるので、ファイル数のまま比べる。未計数は None。"""
+    if b is None or b.get('tdms') is None:
+        return None
+    if anal_mixed or b.get('tdms_distinct') is None:
+        return b['tdms']
+    return b['tdms_distinct']
 
 
 def sequence_checks(target, tdms, anal, base):
@@ -160,8 +173,8 @@ def build_progress(selected, expected, samples, bnals, labels, show_extra=False)
         if stale:
             warnings.append(prefix + f'BNAL@名が未取得の共有があります（{"、".join(stale)}）。③ Analysis Servers で更新してください。')
             flags.append('未取得')
-        flags = tuple(flags)
         first_row = len(rows)
+        duplicated = defaultdict(int)
         targets = list(expected) + (sorted(sample_targets - expected_set, key=str.casefold) if show_extra else [])
         for target in targets:
             occurrences = found.get((experiment, sample, target), [])
@@ -175,11 +188,15 @@ def build_progress(selected, expected, samples, bnals, labels, show_extra=False)
             best = 0.0
             any_complete = False
             for b in sorted(occurrences, key=lambda b: label(b['root'])):
-                share_anal = info.get((catalog.root_identity(b['root']), experiment, sample), {}).get('anal')
-                progress, state, tag = occurrence_state(b['tdms'], share_anal)
+                share_info = info.get((catalog.root_identity(b['root']), experiment, sample), {})
+                share_anal, anal_mixed = share_info.get('anal'), bool(share_info.get('mixed'))
+                count = bnal_count(b, anal_mixed)
+                progress, state, tag = occurrence_state(count, share_anal)
                 base = by_share_target.get((catalog.root_identity(b['root']), experiment, sample, parent_target(target)))
-                checks = sequence_checks(target, b['tdms'], share_anal, base)
-                complete = bool(share_anal and b['tdms'] == share_anal and checks['base_ok'])
+                if base is not None:
+                    base = dict(base, tdms=bnal_count(base, anal_mixed))
+                checks = sequence_checks(target, count, share_anal, base)
+                complete = bool(share_anal and count == share_anal and checks['base_ok'])
                 if tag == 'complete' and not checks['base_ok']:
                     state, tag = ('進行中（基本配列と不一致）', 'partial') if base is not None and base['tdms'] is not None else ('基本配列未確認・要確認', 'unknown')
                 if not listed:
@@ -187,12 +204,17 @@ def build_progress(selected, expected, samples, bnals, labels, show_extra=False)
                 elif len(occurrences) > 1:
                     state, tag = state + '／複数サーバー', 'duplicate'
                 rerun = None if b.get('tdms_distinct') is None or b['tdms'] is None else b['tdms'] - b['tdms_distinct']
+                dup_b = rerun if rerun and not anal_mixed else 0   # 整理できる重複（ANAL 混在の共有は除く）
+                if dup_b:
+                    state += f'（重複B@@ {dup_b}）'
+                    duplicated[label(b['root'])] += dup_b
                 rows.append(dict(experiment=experiment, sample=sample, target=target, group=label(b['root']), root=b['root'],
-                                 anal_tdms=share_anal, bnal_tdms=b['tdms'], rerun=rerun, progress=progress, state=state,
+                                 anal_tdms=share_anal, bnal_tdms=b['tdms'], bnal_count=count, rerun=rerun, dup_b=dup_b,
+                                 anal_mixed=anal_mixed, progress=progress, state=state,
                                  tdms_checked=b['tdms_checked'], tag=tag, **checks))
                 if not listed:
                     continue
-                done = min(b['tdms'] or 0, share_anal or 0)
+                done = min(count or 0, share_anal or 0)
                 share = shares[label(b['root'])]
                 share['started'] += b['tdms'] != 0  # an empty BNAL@ folder is not started (uncounted still is)
                 share['uncounted'] += b['tdms'] is None
@@ -212,6 +234,11 @@ def build_progress(selected, expected, samples, bnals, labels, show_extra=False)
                 total['uncounted'] += all(b['tdms'] is None for b in occurrences)
                 total['done'] += best
                 total['complete'] += any_complete
+        if duplicated:
+            warnings.append(prefix + f'同じ#番号のB@@が複数あります（{_listing(duplicated.items())}）。'
+                                     '進捗は#番号の数で数えています。「重複B@@を整理…」で古い方を削除候補へ移せます。')
+            flags.append(FLAG_NAMES['dup_b'])
+        flags = tuple(flags)
         for row in rows[first_row:]:
             row['flags'] = flags
     summary =[dict(group=name, **values) for name, values in sorted(shares.items())]
@@ -286,8 +313,11 @@ def _leaf_cell(target_rows):
             return dict(status='unstarted', ratio=0.0, remaining=row['anal_tdms'] or 0, servers=())
         return dict(status='unknown', ratio=None, remaining=None, servers=())
 
+    def count(r):
+        return r.get('bnal_count', r['bnal_tdms'])
+
     def ratio(r):
-        return None if r['bnal_tdms'] is None or not r['anal_tdms'] else r['bnal_tdms'] / r['anal_tdms']
+        return None if count(r) is None or not r['anal_tdms'] else count(r) / r['anal_tdms']
     ordered = sorted(started, key=lambda r: -1 if ratio(r) is None else ratio(r), reverse=True)
     best, servers = ordered[0], tuple(share_abbr(r['group']) for r in ordered)
     value = ratio(best)
@@ -297,7 +327,7 @@ def _leaf_cell(target_rows):
     status = 'excess' if value > 1 else 'complete' if value == 1 else 'unstarted' if value == 0 else 'partial'
     if status == 'complete' and not best.get('base_ok', True):
         status = 'unknown' if best.get('base_tdms') is None else 'partial'
-    return dict(status=status, ratio=value, remaining=best['anal_tdms'] - min(best['bnal_tdms'], best['anal_tdms']),
+    return dict(status=status, ratio=value, remaining=best['anal_tdms'] - min(count(best), best['anal_tdms']),
                 servers=servers)
 
 
@@ -612,10 +642,12 @@ def server_overview(rows, expected, servers=()):
     return list(result.values())
 
 
-def create_map_view(frame, jump, pilot=None):
+def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
     """Overview canvas: one row per sample (name order, or most remaining work first), one column per target.
 
-    jump(experiment, sample, target, server, grouped) selects the matching detail row."""
+    jump(experiment, sample, target, server, grouped) selects the matching detail row.
+    collect(experiment, sample, target, grouped) opens「メインサーバーへ集める」(None = every shown sample);
+    cleanup(...) the same way opens「重複B@@を整理」."""
     by_parent = tk.BooleanVar(value=False)
     legend = ttk.Frame(frame, padding=(8, 4))
     legend.pack(fill='x')
@@ -641,6 +673,12 @@ def create_map_view(frame, jump, pilot=None):
               style='Muted.TLabel').pack(side='left')
     if pilot is not None:
         ttk.Button(key_row, text='BNALをテスト用にコピー…', command=pilot).pack(side='right', padx=4)
+    if collect is not None:
+        ttk.Button(key_row, text='メインサーバーへ集める…', style='Primary.TButton',
+                   command=lambda: collect(None, None, None, by_parent.get())).pack(side='right', padx=4)
+    if cleanup is not None:
+        ttk.Button(key_row, text='重複B@@を整理…',
+                   command=lambda: cleanup(None, None, None, by_parent.get())).pack(side='right', padx=4)
     live_text = tk.StringVar(value='解析PCの共有状況を確認中')
     ttk.Label(frame, textvariable=live_text, padding=(8, 2)).pack(fill='x')
     overview = ttk.Frame(frame)
@@ -991,6 +1029,32 @@ def create_map_view(frame, jump, pilot=None):
             s, column, server = found
             jump(s['experiment'], s['sample'], column, server, by_parent.get())
 
+    def context_menu(event):
+        """右クリック: このサンプル（またはこの target）をメインサーバーへ集める。"""
+        if collect is None and cleanup is None:
+            return
+        x, y = canvas.canvasx(event.x), canvas.canvasy(event.y)
+        found = next((state['hover'][i] for i in reversed(canvas.find_overlapping(x, y, x, y)) if i in state['hover']), None)
+        if not found or found[0] is None:
+            return
+        s, column = found[0], found[1]
+        grouped = by_parent.get()
+        menu = tk.Menu(canvas, tearoff=False)
+        name = f"{s['experiment']} / {s['sample']}"
+        for action, verb in ((collect, 'メインサーバーへ集める'), (cleanup, '重複B@@を整理')):
+            if action is None:
+                continue
+            if menu.index('end') is not None:
+                menu.add_separator()
+            if column is not None:
+                menu.add_command(label=f'{name} の {column}：{verb}…',
+                                 command=lambda a=action: a(s['experiment'], s['sample'], column, grouped))
+            menu.add_command(label=f'{name} の全target：{verb}…',
+                             command=lambda a=action: a(s['experiment'], s['sample'], None, grouped))
+            menu.add_command(label=f'表示中の全サンプル：{verb}…',
+                             command=lambda a=action: a(None, None, None, grouped))
+        menu.tk_popup(event.x_root, event.y_root)
+
     def resized(_):
         if state['pending']:
             canvas.after_cancel(state['pending'])
@@ -999,6 +1063,7 @@ def create_map_view(frame, jump, pilot=None):
     canvas.bind('<Motion>', hover)
     canvas.bind('<Leave>', lambda _: canvas.delete('tip'))
     canvas.bind('<Button-1>', click)
+    canvas.bind('<Button-3>', context_menu)
     canvas.bind('<Configure>', resized)
     canvas.bind('<MouseWheel>', lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, 'units'))
     canvas.bind('<Shift-MouseWheel>', lambda e: canvas.xview_scroll(-1 if e.delta > 0 else 1, 'units'))
@@ -1232,7 +1297,49 @@ def create_panel(parent, window):
         protected.update(row['root'] for row in saved['samples'])
         show_pilot(window, rows, protected)
 
-    set_map = create_map_view(map_tab, jump, None if getattr(parent, 'read_only', False) else open_pilot)
+    def map_scope(experiment, sample, column, grouped):
+        """(scope predicate or None, title) for a map action on everything shown / one sample / one target."""
+        rows = list(detail_rows.values())
+        if experiment is None:
+            return None, f"全体マップに表示中の {len({(r['experiment'], r['sample']) for r in rows})} サンプル"
+
+        def scope(e, s, t):
+            return (e, s) == (experiment, sample) and (column is None or (parent_target(t) if grouped else t) == column)
+        return scope, f'{experiment} / {sample}' + (f' の {column}' + ('（派生を含む）' if grouped else '')
+                                                     if column else ' の全target')
+
+    def open_cleanup(experiment, sample, column, grouped):
+        """「重複B@@を整理」: 同じ #番号の B@@ の古い方を削除候補へ移し、保管期間後に削除する。"""
+        rows = list(detail_rows.values())
+        if not rows:
+            messagebox.showinfo('重複B@@を整理', 'サンプルを選択し、「進捗を表示」を押してください。', parent=window)
+            return
+        scope, title = map_scope(experiment, sample, column, grouped)
+        if scope is not None:
+            rows = [r for r in rows if scope(r['experiment'], r['sample'], r['target'])]
+        try:
+            from .bnal_cleanup_view import show_cleanup
+        except ImportError:
+            from bnal_cleanup_view import show_cleanup
+        show_cleanup(parent, window, rows, title, after_moves)
+
+    def open_collect(experiment, sample, column, grouped):
+        """「メインサーバーへ集める」: 表示中の明細から予定を作り、⑤ File Ops のファイルコピーへ渡す。"""
+        rows = list(detail_rows.values())
+        if not rows:
+            messagebox.showinfo('メインサーバーへ集める', 'サンプルを選択し、「進捗を表示」を押してください。', parent=window)
+            return
+        scope, title = map_scope(experiment, sample, column, grouped)
+        try:
+            from .fileops.collect_view import show_collect
+        except ImportError:
+            from fileops.collect_view import show_collect
+        show_collect(window, rows, parent.send_to_fileops, scope, title)
+
+    read_only = getattr(parent, 'read_only', False)
+    set_map = create_map_view(map_tab, jump, None if read_only else open_pilot,
+                              None if read_only or not hasattr(parent, 'send_to_fileops') else open_collect,
+                              None if read_only else open_cleanup)
 
     def fill_samples(*_):
         query = sample_filter.get().strip().casefold()

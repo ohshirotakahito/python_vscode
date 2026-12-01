@@ -43,6 +43,9 @@ class FileOpsPanel(ttk.Frame):
         # 境目をドラッグして配分を変えられるようにする（初期はログが見える位置）
         paned = ttk.Panedwindow(self, orient='vertical')
         paned.pack(fill='both', expand=True, pady=(8, 0))
+        self.paned = paned
+        self.queue_jobs, self.queue_index, self.queue_done = [], 0, {}
+        self.queue_bar = None
         self.tabs = ttk.Notebook(paned)
         bottom = ttk.Frame(paned)
         paned.add(self.tabs, weight=3)
@@ -194,6 +197,96 @@ class FileOpsPanel(ttk.Frame):
                                 ('コピー実行', lambda: self.submit('copy'))],
                      '標準フォルダ構造を同期用共有に作成します。既存ファイルはスキップします。\n'
                      'サンプル名が空欄なら全サンプルが対象です。同期後のanalysisへの移動は手動です。')
+
+    # ---- ④ Progress から受け取った「メインサーバーへ集める」入力の順番待ち ----
+    QUEUE_KEYS = ('server', 'share', 'experiment', 'samples', 'dest_server', 'destination', 'suffix',
+                  'target_text', 'target_raw', 'target_anal', 'target_bnal', 'bnal_mode', 'bnal_selection')
+
+    def copy_signature(self):
+        fields = self.fields['copy']
+        return json.dumps({key: fields[key].get() for key in self.QUEUE_KEYS}, ensure_ascii=False, sort_keys=True)
+
+    def load_queue(self, jobs):
+        """jobs: collect_plan.copy_jobs の結果。1件目をファイルコピーの入力欄に入れる。処理中は受け取らない。"""
+        if self.busy:
+            messagebox.showinfo('File Ops', 'ファイル操作の処理中です。終わってから送ってください。', parent=self)
+            return False
+        self.queue_jobs, self.queue_index, self.queue_done = list(jobs), 0, {}
+        if self.queue_bar is None:
+            self.build_queue_bar()
+        self.queue_bar.pack(fill='x', padx=12, pady=(8, 0), before=self.paned)
+        self.tabs.select(0)
+        self.show_queue_job()
+        return True
+
+    def build_queue_bar(self):
+        bar = ttk.LabelFrame(self, text='④ Progress から受け取った「メインサーバーへ集める」入力（ステップ1：同期用共有へコピー）',
+                             padding=8)
+        self.queue_bar = bar
+        row = ttk.Frame(bar)
+        row.pack(fill='x')
+        self.queue_choice = tk.StringVar()
+        self.queue_box = ttk.Combobox(row, textvariable=self.queue_choice, state='readonly', width=120)
+        self.queue_box.pack(side='left', fill='x', expand=True)
+        self.queue_box.bind('<<ComboboxSelected>>', lambda _: self.queue_pick(self.queue_box.current()))
+        for text, command in (('◀ 前へ', lambda: self.queue_pick(self.queue_index - 1)),
+                              ('次へ ▶', lambda: self.queue_pick(self.queue_index + 1)),
+                              ('入力し直す', self.show_queue_job),
+                              ('一覧を閉じる', self.clear_queue)):
+            button = ttk.Button(row, text=text, command=command)
+            button.pack(side='left', padx=(6, 0))
+            self.buttons.append(button)
+        self.queue_text = tk.StringVar()
+        ttk.Label(bar, textvariable=self.queue_text, wraplength=1500).pack(anchor='w', pady=(4, 0))
+
+    def queue_labels(self):
+        from .collect_plan import describe_job
+        return [f"{i + 1}/{len(self.queue_jobs)}［{self.queue_done.get(i, '未実行')}］ " + describe_job(job)
+                for i, job in enumerate(self.queue_jobs)]
+
+    def queue_pick(self, index):
+        if self.busy or not self.queue_jobs:
+            return
+        self.queue_index = max(0, min(len(self.queue_jobs) - 1, index))
+        self.show_queue_job()
+
+    def show_queue_job(self):
+        if self.busy or not self.queue_jobs:
+            return
+        job = self.queue_jobs[self.queue_index]
+        fields = self.fields['copy']
+        # 順番に注意: 共有を変えるとプロジェクトが、サーバー等を変えると BNAL の選択が空になる（trace）
+        fields['server'].set(job['server'])
+        fields['share'].set(job['share'])
+        fields['experiment'].set(job['experiment'])
+        fields['samples'].set(', '.join(job['samples']))
+        fields['dest_server'].set(job['dest_server'])
+        fields['destination_mode'].set('自動入力')
+        self.update_copy_destination()
+        fields['frequency'].set('10kHz')
+        fields['sample_kind'].set('Sample')
+        fields['suffix'].set('_10k_Sample')
+        for key, *_ in COPY_TARGETS:
+            fields['target_' + key].set(key == 'bnal')
+        fields['bnal_mode'].set('一覧から選択')
+        fields['bnal_selection'].set(json.dumps(job['pairs'], ensure_ascii=False))
+        self.queue_signature = self.copy_signature()
+        labels = self.queue_labels()
+        self.queue_box.configure(values=labels)
+        self.queue_box.current(self.queue_index)
+        done = sum(state == 'コピー済み' for state in self.queue_done.values())
+        self.queue_text.set(
+            f"{self.queue_index + 1} 件目を下の入力欄に入れました（コピー済み {done}/{len(self.queue_jobs)}）。"
+            '「コピー予定を確認」で件数を見てから「コピー実行」→ 終わったら「次へ ▶」。'
+            f"　書き込み先: //{job['server']}/{fields['destination'].get()}/{job['experiment']}"
+            f"（{job['dest_server']} へ同期）。同期の確認と analysis への移動はまだ手動です。")
+
+    def clear_queue(self):
+        if self.busy:
+            return
+        self.queue_jobs, self.queue_index, self.queue_done = [], 0, {}
+        if self.queue_bar is not None:
+            self.queue_bar.pack_forget()
 
     def select_stocked(self):
         if self.busy:
@@ -730,6 +823,9 @@ class FileOpsPanel(ttk.Frame):
             messagebox.showinfo('処理中', '② Source · SQserver・③ Analysis Servers の更新が終わってから実行してください。', parent=self)
             return
         self.busy = True
+        self.active_queue = (self.queue_index if data['kind'] == 'copy' and self.queue_jobs
+                             and self.copy_signature() == getattr(self, 'queue_signature', None) else None)
+        self.active_copy_run = data['kind'] == 'copy' and not data.get('preview') and not data.get('stocked_action')
         self.active_kind = data['kind']
         self.active_sample_preview = bool(data.get('preview'))
         self.cancel_event = threading.Event()
@@ -857,6 +953,12 @@ class FileOpsPanel(ttk.Frame):
                                                    + ' — 表は実行前の予定です。再実行には予定の再取得が必要です。')
                 for button in self.buttons:
                     button.state(['!disabled'])
+                if code == 0 and self.active_queue is not None and self.active_queue < len(self.queue_jobs):
+                    finished = self.active_copy_run
+                    if finished or self.queue_done.get(self.active_queue) != 'コピー済み':
+                        self.queue_done[self.active_queue] = 'コピー済み' if finished else '予定確認済み'
+                    self.queue_box.configure(values=self.queue_labels())
+                    self.queue_box.current(self.queue_index)
                 self.status.set('処理終了 — ログを確認してください' if code == 0 else
                                 '中止しました — 変更済みの分は履歴から復元できます' if code == 2 else
                                 'エラー — ログを確認してください')

@@ -310,6 +310,15 @@ class App(tk.Tk):
         self.update_idletasks()
         self.progress_focus[stage](keys)
 
+    def send_to_fileops(self, jobs):
+        """④ Progress（メインサーバーへ集める）→ ⑤ File Ops: コピーの入力を順番待ちに入れて開く。"""
+        if self.read_only:
+            return False
+        if not self.fileops.load_queue(jobs):
+            return False
+        self.main_tabs.select(self.fileops)
+        return True
+
     def table(self, columns, titles, height, expand=False, parent=None):
         frame = ttk.Frame(parent if parent is not None else self.sq_panel, padding=(8, 0))
         frame.pack(fill='both' if expand else 'x', expand=expand)

@@ -7,6 +7,7 @@ import tempfile
 import queue
 import threading
 import sys
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # リポジトリ直下（shared/ を読むため）
@@ -186,12 +187,25 @@ def acquired_range(rows):
     return f'{dates[0]} ～ {dates[-1]}' if len(dates) > 1 else dates[0] if dates else '未取得'
 
 
+def duration_text(seconds):
+    """'1時間5分' / '12分30秒' / '40秒'."""
+    seconds = int(max(seconds, 0))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f'{hours}時間{minutes}分'
+    return f'{minutes}分{secs:02d}秒' if minutes else f'{secs}秒'
+
+
 def create_panel(parent, window, groups=ANALYSIS_GROUPS):
     labels = [group_label(server, share) for server, share in groups]
     summary = tk.StringVar(value='保存済み情報を読み込みます…')
     ttk.Label(window, textvariable=summary, padding=(8, 4), wraplength=1300).pack(fill='x')
     progress = ttk.Progressbar(window, mode='indeterminate')
     progress.pack(fill='x', padx=8)
+    # 更新中の進み具合（前回保存したサンプル数を分母にした割合・残り時間）。下の状態欄は表に押し出されて見えないことがある
+    progress_text = tk.StringVar(value='')
+    ttk.Label(window, textvariable=progress_text, padding=(8, 2)).pack(fill='x')
     ttk.Label(window, text='保存先の状態（日時はUTC／TDMS容量はT直下・ANAL直下のTDMS合計／ボリュームは共有が載っているディスク全体）',
               padding=(8, 4)).pack(anchor='w')
     capacity_tree = parent.table(CAPACITY_COLUMNS, CAPACITY_TITLES, len(groups) + 1, parent=window)
@@ -257,6 +271,7 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
     saved = {label: {} for label in labels}
     states = {}
     shown_roots = {}
+    scan_info = {}
 
     def size_text(value):
         return '未取得（要更新）' if value is None else parent.cell(dict(bytes=value), 'bytes')
@@ -349,7 +364,18 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
         cancel.clear()
         update_buttons()
         status.set('更新中…' if scanning else '取得済みDBを読み込み中…')
-        progress.start(15)
+        scan_info.clear()
+        if scanning:
+            expected = {label: len(saved[label]) for label in scan_labels}
+            scan_info.update(labels=list(scan_labels), expected=expected, done={label: 0 for label in scan_labels},
+                             started=time.monotonic(), current='', detail='', bnal=count_bnal is not None)
+        if scanning and sum(expected.values()):
+            progress.stop()
+            progress.configure(mode='determinate', maximum=100, value=0)
+        else:
+            progress.configure(mode='indeterminate')
+            progress.start(15)
+        show_scan_progress()
 
         def worker():
             results = {}
@@ -385,6 +411,35 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def show_scan_progress():
+        """Percent, elapsed time and an estimate of the time left, from the samples saved last time."""
+        if not scan_info:
+            progress_text.set('')
+            return
+        info = scan_info
+        total = sum(info['expected'].values())
+        done = sum(info['done'].values())
+        elapsed = time.monotonic() - info['started']
+        head = f"{info['current'] or '準備中'}"
+        if not total:
+            progress_text.set(f'{head}　取得済み {done} サンプル　経過 {duration_text(elapsed)}'
+                              '（前回の記録が無いので、残り時間は分かりません）　' + info['detail'])
+            return
+        rate = min(done / total, 0.99) if done < total else 0.99
+        progress.configure(value=rate * 100)
+        text = f'{head}　{done}/{total} サンプル（{rate * 100:.0f}%・前回のサンプル数から）　経過 {duration_text(elapsed)}'
+        if done >= 3 and done < total:
+            left = elapsed / done * (total - done)
+            finish = time.strftime('%H:%M', time.localtime(time.time() + left))
+            text += f'　残り 約{duration_text(left)}（終了予定 {finish}）'
+        elif done >= total:
+            text += '　前回の数に達しました（新しいサンプルがあれば続きます）'
+        else:
+            text += '　残り時間は数サンプル終わると表示します'
+        if info['bnal']:
+            text += '　※BNAL内訳を数えるサンプルは時間がかかります'
+        progress_text.set(text + '\n' + info['detail'])
+
     def poll():
         nonlocal loading
         changed = set()
@@ -396,13 +451,22 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
                     continue
                 if event == 'progress':
                     status.set(data if label is None else f'{label}: {data}')
+                    if scan_info:
+                        if label is None:
+                            scan_info['current'] = data.rstrip('…')
+                        else:
+                            scan_info['detail'] = data[data.index('処理中'):] if '処理中' in data else ''
                     continue
                 if event == 'sample':
                     saved[label][(data['experiment'], data['sample'])] = data
                     changed.add(label)
+                    if scan_info and label in scan_info['done']:
+                        scan_info['done'][label] += 1
                     continue
                 loading = False
                 progress.stop()
+                progress.configure(mode='indeterminate', value=0)
+                scan_info.clear()
                 if scanning:
                     parent.rack_busy = False
                 if event == 'error':
@@ -425,6 +489,7 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
         if changed:
             # Render once per poll so a fast scan does not redraw every table for each sample.
             render(changed)
+        show_scan_progress()
         window.after(150, poll)
 
     selected_button = ttk.Button(controls, text='選択中の共有を更新',

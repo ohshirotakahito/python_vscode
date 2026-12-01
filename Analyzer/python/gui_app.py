@@ -3015,6 +3015,7 @@ class ServerBnalPage(QWidget):
         self.send_to_queue = send_to_queue
         self.samples, self.shown, self.checked = [], [], set()
         self.targets, self.checked_targets, self.bnals, self.live = [], set(), {}, {}
+        self.bnal_numbers = {}
         self.combos = []          # [(sample row, target, sequence)] to analyse
         self.overrides = {}       # edited relative levels {letter: level}
         lay = QVBoxLayout(self)
@@ -3249,6 +3250,7 @@ class ServerBnalPage(QWidget):
         try:
             rows = server_anal.load_samples(path)
             self.bnals = server_bnal.load_bnals(path)
+            self.bnal_numbers = server_bnal.load_bnals(path, "tdms_distinct")
         except Exception as e:
             QMessageBox.warning(self, "BNAL（サーバー）", f"データベースを読めません:\n{e}")
             return
@@ -3839,7 +3841,9 @@ class ServerBnalPage(QWidget):
             bnal = counts.get(name)
             anal, stocked = r["anal_tdms"] or 0, r["anal_stocked_tdms"] or 0
             goal = anal + stocked
-            state = server_bnal.combo_state(r, name, counts)
+            numbers = None if running is not None else self.bnal_numbers.get(
+                (server_anal.identity(r["root"]), r["experiment"], r["sample"]))
+            state = server_bnal.combo_state(r, name, counts, numbers)
             notes = []
             if running is not None:
                 notes.append("解析中の数")

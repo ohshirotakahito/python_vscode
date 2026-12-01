@@ -52,25 +52,42 @@ BNAL_STATES = dict(complete="完了", partial="進行中", excess="超過", unst
 UNSTARTED, UNCONFIRMED, UNCOUNTED, NO_ANAL = "未着手", "未確認", "未計数", "ANALなし"
 
 
-def combo_state(r, name, counts):
-    """State of one sample x target: counts = {target: BNAL tdms count or None} saved for that share."""
+def anal_mixed(r):
+    """ANAL holds two generations (one '#NNN' twice): then a B@@ is made per A@@ file, not per number."""
+    return r.get("anal_distinct") is not None and (r.get("anal_tdms") or 0) > r["anal_distinct"]
+
+
+def combo_state(r, name, counts, numbers=None):
+    """State of one sample x target: counts = {target: BNAL tdms count or None} saved for that share.
+
+    numbers = {target: distinct '#NNN' of its B@@}: a number analysed twice counts once (as the database app),
+    unless the share's ANAL mixes generations."""
     if name not in counts:
         # the T listing saw more BNAL@ folders than the saved names: the folder may exist (update the DB)
         return UNCONFIRMED if progress.bnal_names_missing(r, len(counts)) else UNSTARTED
     anal = None if r["anal_tdms"] is None else r["anal_tdms"] + (r["anal_stocked_tdms"] or 0)
-    _, _, tag = progress.bnal_state(counts[name], anal)
+    count = counts[name]
+    if count is not None and numbers and numbers.get(name) is not None and not anal_mixed(r):
+        count = numbers[name]
+    _, _, tag = progress.bnal_state(count, anal)
     return BNAL_STATES.get(tag) or (UNCOUNTED if counts[name] is None else NO_ANAL)
 
 
-def load_bnals(db_path=DEFAULT_DB):
-    """{(root identity, experiment, sample): {target: tdms count or None}} from the saved database."""
+def load_bnals(db_path=DEFAULT_DB, column="tdms"):
+    """{(root identity, experiment, sample): {target: tdms count or None}} from the saved database.
+
+    column="tdms_distinct": the distinct '#NNN' numbers instead ({} on a database saved before that column)."""
+    if column not in ("tdms", "tdms_distinct"):
+        raise ValueError(column)
     db = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
     try:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='rack_bnals'").fetchone():
             return {}
+        if column not in {row[1] for row in db.execute("PRAGMA table_info(rack_bnals)")}:
+            return {}
         out = {}
         for root, exp, sample, target, tdms in db.execute(
-                "SELECT root, experiment, sample, target, tdms FROM rack_bnals"):
+                f"SELECT root, experiment, sample, target, {column} FROM rack_bnals"):
             out.setdefault((identity(root), exp, sample), {})[target] = tdms
         return out
     finally:

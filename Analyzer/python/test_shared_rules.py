@@ -101,6 +101,13 @@ class JudgmentTests(unittest.TestCase):
         self.assertEqual(server_bnal.combo_state(r, "c", {"a": 12}), server_bnal.UNCONFIRMED)
         self.assertEqual(server_bnal.combo_state(dict(r, anal_tdms=None), "a", {"a": 20, "b": 3}), server_bnal.NO_ANAL)
 
+    def test_bnal_numbers_analysed_twice_count_once_unless_anal_is_mixed(self):
+        r = dict(anal_tdms=58, anal_stocked_tdms=0, bnal_folders=1, anal_distinct=58)
+        self.assertEqual(server_bnal.combo_state(r, "a", {"a": 116}), "超過")
+        self.assertEqual(server_bnal.combo_state(r, "a", {"a": 116}, {"a": 58}), "完了")
+        mixed = dict(r, anal_tdms=250, anal_distinct=137)
+        self.assertEqual(server_bnal.combo_state(mixed, "a", {"a": 250}, {"a": 137}), "完了")
+
 
 if __name__ == "__main__":
     unittest.main()

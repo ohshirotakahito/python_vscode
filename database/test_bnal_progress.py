@@ -145,9 +145,21 @@ class BuildProgressTests(TestCase):
         rows, _, total, warnings = self.build(samples, bnals, ['A', 'B'])
         by_target = {r['target']: r for r in rows}
         self.assertEqual((by_target['A']['anal_tdms'], by_target['A']['bnal_tdms'], by_target['A']['rerun'],
-                          by_target['A']['state']), (90, 153, 16, '超過・要確認'))
+                          by_target['A']['state']), (90, 153, 16, '超過・要確認（重複B@@ 16）'))
         self.assertEqual((by_target['B']['rerun'], by_target['B']['state']), (0, '進行中'))
         self.assertTrue(any('不足 QTserver/backup 47件' in w for w in warnings))
+
+    def test_rerun_b_counts_numbers_and_is_flagged(self):
+        # QTserver/analysis KUHCC21: 58 ANAL, every #番号 analysed twice (116 B@@ = 58 numbers)
+        rows, _, total, warnings = self.build([sample(QT, 58)], [dict(bnal(QT, 'A', 116), tdms_distinct=58)], ['A'])
+        row = rows[0]
+        self.assertEqual((row['bnal_tdms'], row['bnal_count'], row['dup_b'], row['tag']), (116, 58, 58, 'complete'))
+        self.assertIn('重複B@@ 58', row['state'])
+        self.assertIn('B重複', row['flags'])
+        self.assertEqual(total['complete'], 1)
+        self.assertTrue(any('同じ#番号のB@@が複数' in w for w in warnings))
+        cell = bnal_progress._leaf_cell(rows)
+        self.assertEqual((cell['status'], cell['remaining']), ('complete', 0))
 
     def test_mixed_anal_generations_are_flagged_but_bnal_of_every_file_is_complete(self):
         # QTserver/analysis KUHCC10: ANAL holds a 2023 set (#1-137) and a 2026 set (#1-113); BNAL ran on all 250.
