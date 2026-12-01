@@ -4,6 +4,8 @@ Input is a 1st step result file (A@@...tdms: raw data + S/R/B tables).
 Produces the BS, LSP, LCP, LTP, LAP, LL and BR tables; saving is in
 second_step_io.py.  Graphs are not ported.
 """
+from functools import lru_cache
+
 import numpy as np
 import pandas as pd
 from nptdms import TdmsFile
@@ -164,7 +166,7 @@ def right_read(seq, sample):
     }
 
 
-def analyse_burst(x, next_b, bases):
+def analyse_burst(x, next_b, bases, *, levels=None):
     """One burst: levels, per point assignment and the signals (runs of non-B points).
 
     Points whose base probability is NaN (0/0 far from every level, or every point of the last burst, which
@@ -173,7 +175,7 @@ def analyse_burst(x, next_b, bases):
     Returns the kept points as x. LabVIEW still reads the probabilities and Q values from the arrays of the
     whole window, at the indices of the kept points: prob_full / pmax_full keep every point (NaN rows included)
     for that."""
-    lv = burst_levels(x, next_b)
+    lv = burst_levels(x, next_b) if levels is None else levels
     # LabVIEW scales the relative level so that Mx sits at the highest base level (e.g. 1.2 with M = 5mC),
     # while the assigned levels (_AL) stay BL + level * I
     rel = (x - lv["BL"]) / lv["I"] * max(bases.values())
@@ -237,11 +239,14 @@ def condition_from_bc_table(bc):
     }
 
 
-def second_step(raw, tables, cond=None, file_name="", progress=None):
+def second_step(raw, tables, cond=None, file_name="", progress=None, *, level_cache=None):
     """`file_name`: name of the A@@ file, copied into the tables;
     `progress(done, total)` is called for every burst."""
     c = dict(DEFAULT_CONDITION, **(cond or {}))
     fs, bases = c["fs"], c["bases"]
+    sample = c["sample_sequence"]
+    match = lru_cache(maxsize=4096)(lambda seq: right_read(seq, sample))
+    bits = base_bits(bases)
     bt = tables["B Table"]
     f = lambda col: bt[col].astype(float).to_numpy()
     b_start, b_end = f("B Start [s]"), f("B End [s]")
@@ -258,10 +263,16 @@ def second_step(raw, tables, cond=None, file_name="", progress=None):
         x = raw[max(s0, 0):max(s0, 0) + e0 - s0 + 1] * 1000
         next_b = {key: v[k + 1] if k + 1 < len(bt) else 0.0 for key, v in nxt.items()}
         region_points = len(x)
-        lv, x, rel, prob, assigned, pmax, cp_no, signals, prob_full, pmax_full = analyse_burst(x, next_b, bases)
+        levels = None
+        if level_cache is not None:
+            key = fs, k
+            if key not in level_cache:
+                level_cache[key] = burst_levels(x, next_b)
+            levels = level_cache[key]
+        lv, x, rel, prob, assigned, pmax, cp_no, signals, prob_full, pmax_full = analyse_burst(
+            x, next_b, bases, levels=levels)
         # probabilities and Q values are read from the whole-window arrays at the kept-point indices (LabVIEW)
         q = q_value(pmax_full)
-        bits = base_bits(bases)
         levels = {b: lv["BL"] + v * lv["I"] for b, v in bases.items()}
         bursts.append(dict(x=x, lv=lv, rel=rel, prob=prob_full, assigned=assigned, pmax=pmax_full,
                            cp_no=cp_no, q=q, levels=levels, start=b_start[k]))
@@ -302,7 +313,7 @@ def second_step(raw, tables, cond=None, file_name="", progress=None):
                 "Signal Intensity [pA]": lv["I"],
                 "BLX Level [pA]": lv["BL"],
                 "Mx Intensity level [pA]": lv["Mx"],
-                **right_read(seq, c["sample_sequence"]),
+                **match(seq),
                 "B #": k,
             })
     bs = pd.DataFrame(bs_rows) if bs_rows else pd.DataFrame(columns=bs_columns(bases) + ["B #", "_match_at"])

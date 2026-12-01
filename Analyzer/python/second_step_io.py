@@ -152,25 +152,37 @@ class BnalInput:
         self.path = Path(path)
         self.tdms = TdmsFile.read(long_path(self.path))
         self.raw, self.tables = first_step_data(self.tdms)
+        self.level_cache = {}
 
 
-def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source=None):
+def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source=None, timings=None):
     an_time = datetime.now()
     t0 = time.perf_counter()
     c = dict(DEFAULT_CONDITION, **cond)
     if source is None:
         source = BnalInput(a_path)
-    results = second_step(source.raw, source.tables, c, file_name=source.path.name, progress=progress)
+    calc_start = time.perf_counter()
+    try:
+        results = second_step(source.raw, source.tables, c, file_name=source.path.name, progress=progress,
+                              level_cache=source.level_cache)
+    finally:
+        if timings is not None:
+            timings["calculate"] += time.perf_counter() - calc_start
     out = output_path(a_path, c, out_dir, an_time)
     # write under a temporary name so an interrupted run never leaves a half-written B@@ .tdms
     part = out.with_name(out.name + ".part")
+    save_start = time.perf_counter()
     try:
-        write_b_file(part, source.tdms, results, c, time.perf_counter() - t0)
-    except BaseException:
-        if os.path.exists(long_path(part)):
-            os.remove(long_path(part))
-        raise
-    os.replace(long_path(part), long_path(out))
+        try:
+            write_b_file(part, source.tdms, results, c, time.perf_counter() - t0)
+        except BaseException:
+            if os.path.exists(long_path(part)):
+                os.remove(long_path(part))
+            raise
+        os.replace(long_path(part), long_path(out))
+    finally:
+        if timings is not None:
+            timings["save"] += time.perf_counter() - save_start
     if csv:
         for name in ("BS Table", "LSP Table", "LCP Table", "LTP Table", "LAP Table", "LL Table", "BR Table"):
             pd.DataFrame(format_table(name, results[name])).to_csv(

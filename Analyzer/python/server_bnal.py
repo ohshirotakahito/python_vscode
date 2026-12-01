@@ -85,27 +85,41 @@ def _tdms(folder):
         return []
 
 
-def anal_files(t):
-    """{#NNN: newest A@@ path} of T/ANAL (the timestamp in the name decides between generations)."""
+def _anal_entries(t):
+    return sorted(e.name for e in _tdms(Path(t) / "ANAL") if e.name.startswith("A@@"))
+
+
+def _newest_anal(t, names):
     out = {}
-    for e in sorted(_tdms(Path(t) / "ANAL"), key=lambda e: e.name):
-        if e.name.startswith("A@@"):
-            out[anal_key(e.name)] = Path(t) / "ANAL" / e.name
+    for name in names:
+        out[anal_key(name)] = Path(t) / "ANAL" / name
     return out
 
 
-def pending(t, target):
-    """Live listing for one sample x target: dict(todo=[A@@ paths], done, anal, stocked, duplicates)."""
+def anal_files(t):
+    """{#NNN: newest A@@ path} of T/ANAL (the timestamp in the name decides between generations)."""
+    return _newest_anal(t, _anal_entries(t))
+
+
+def scan_anal(t):
+    """Read the shared input inventory once for a group of targets."""
     t = Path(t)
     if not os.path.isdir(long_path(t)):
         raise FileNotFoundError(f"T フォルダが見つかりません: {t}")
-    anal_names = [e.name for e in _tdms(t / "ANAL") if e.name.startswith("A@@")]
-    anal = anal_files(t)
+    names = _anal_entries(t)
+    anal = _newest_anal(t, names)
+    return anal, len(_tdms(t / "ANAL" / "stocked")), len(names) - len(anal)
+
+
+def pending(t, target, *, redo=False, inventory=None):
+    """List pending ANAL for one target, optionally reusing the input inventory."""
+    t = Path(t)
+    anal, stocked, duplicates = scan_anal(t) if inventory is None else inventory
     done = {anal_key(e.name) for e in _tdms(t / f"BNAL@{target}") if e.name.startswith("B@@")}
     todo = [p for k, p in sorted(anal.items(), key=lambda kv: (isinstance(kv[0], str), str(kv[0]).zfill(6)))
-            if k not in done]
+            if redo or k not in done]
     return dict(todo=todo, done=len(done & set(anal)), anal=len(anal), bnal=len(done),
-                stocked=len(_tdms(t / "ANAL" / "stocked")), duplicates=len(anal_names) - len(anal))
+                stocked=stocked, duplicates=duplicates)
 
 
 def move_to_old(t, target):

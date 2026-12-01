@@ -24,7 +24,7 @@ except ImportError:
 
 import numpy as np
 import pandas as pd
-from PyQt6.QtCore import QObject, QProcess, QSettings, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QItemSelectionModel, QObject, QProcess, QSettings, Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QCompleter, QDialog, QDoubleSpinBox,
@@ -3733,13 +3733,22 @@ class ServerBnalPage(QWidget):
         return bool(self.combos)
 
     def remove_combos(self):
-        for i in sorted({i.row() for i in self.status.selectedIndexes()}, reverse=True):
-            del self.combos[i]
-        self.fill_status()
+        self.remove_combo_rows({i.row() for i in self.status.selectedIndexes()})
 
     def clear_combos(self):
-        self.combos = []
-        self.fill_status()
+        self.remove_combo_rows(set(range(len(self.combos))))
+
+    def remove_combo_rows(self, rows):
+        keys = {(self.key(r), name) for i, (r, name, _) in enumerate(self.combos) if i in rows}
+        ctx = getattr(self, "active_run", None)
+        if ctx:
+            with ctx["lock"]:
+                removed = (keys & ctx["seen"]) - ctx["removed"] if ctx["open"] else set()
+                ctx["removed"].update(removed)
+            if removed:
+                self.run.log.appendPlainText(f"− {len(removed)} 組を解析予定から除外しました（処理中のファイルは完了まで続行）")
+        self.combos = [c for i, c in enumerate(self.combos) if i not in rows]
+        self.show_run_counts()
 
     def drop_combos(self, done):
         done = {tuple(d) for d in done}
@@ -3784,6 +3793,9 @@ class ServerBnalPage(QWidget):
         refresh()
         self.combo_view = refresh  # follows the run while the window is open
         row = QHBoxLayout()
+        remove = QPushButton("選択行を削除")
+        remove.clicked.connect(lambda: self.remove_combo_rows({i.row() for i in t.selectedIndexes()}))
+        row.addWidget(remove)
         row.addStretch()
         b_close = QPushButton("閉じる")
         b_close.setObjectName("primary")
@@ -3799,6 +3811,8 @@ class ServerBnalPage(QWidget):
     def fill_combo_table(self, t):
         """Rows of the combinations in table t; returns [BNAL TDMS in the DB, ANAL + stocked TDMS]."""
         scroll = t.verticalScrollBar().value()
+        selected = {t.item(i.row(), 0).data(Qt.ItemDataRole.UserRole)
+                    for i in t.selectedIndexes() if t.item(i.row(), 0) is not None}
         t.setRowCount(0)
         t.setRowCount(len(self.combos))
         colors = self.colors()
@@ -3833,12 +3847,17 @@ class ServerBnalPage(QWidget):
             tint = QColor(BNAL_TINT.get(state, FIELD))
             for c, v in enumerate(vals):
                 item = QTableWidgetItem(str(v))
+                if c == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, (self.key(r), name))
                 item.setBackground(tint)
                 if c == 10 and state in BNAL_TEXT:
                     item.setForeground(QColor(BNAL_TEXT[state]))
                 if c == 11 and notes:
                     item.setForeground(QColor(WARNING))
                 t.setItem(i, c, item)
+            if (self.key(r), name) in selected:
+                t.selectionModel().select(t.model().index(i, 0),
+                                          QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
             label = QLabel(colored_seq(seq, colors, 9))
             label.setStyleSheet(f"background: {tint.name()}; padding-left: 4px")
             t.setCellWidget(i, 5, label)
@@ -4159,8 +4178,11 @@ class ServerBnalPage(QWidget):
 
         # combinations added in (4) while this job runs from the page are handed over here (see hand_to_run)
         made = {}  # (sample key, target) -> B@@ in BNAL@target, counted as the run goes on
-        ctx = {"lock": threading.Lock(), "open": False, "extra": [], "conds": conds, "cond_for": cond_for,
+        ctx = {"lock": threading.Lock(), "open": False, "extra": [], "removed": set(),
+               "conds": conds, "cond_for": cond_for,
                "redo": redo, "seen": {(self.key(r), n) for r, n, _ in pairs}}
+        timings = dict(plan=0.0, check=0.0, read=0.0, calculate=0.0, save=0.0)
+        last_progress = 0.0
 
         def size(a):
             try:
@@ -4189,52 +4211,89 @@ class ServerBnalPage(QWidget):
                 with ctx["lock"]:
                     ctx["open"] = False
                     left, ctx["extra"] = ctx["extra"], []
+                    left = [c for c in left if (self.key(c[0]), c[1]) not in ctx["removed"]]
                 if left:
                     log(f"  解析中に追加された {len(left)} 組は解析していません（④ に残っています）")
 
         def run(log, progress, cancelled):
             started = datetime.now()
             eta = Eta()
-            work = {"total": 0, "done": 0, "files": 0}
+            work = {"total": 0, "done": 0, "files": 0, "started": 0}
             outs, failed, all_pairs, batch = [], 0, [], pairs
+            removed, touched = set(), set()
+
+            def sync_removed(remaining):
+                with ctx["lock"]:
+                    newly_removed = ctx["removed"] - removed
+                    if not newly_removed:
+                        return
+                    removed.update(newly_removed)
+                    scheduled = all_pairs + ctx["extra"]
+                for key in newly_removed:
+                    n_files, n_bytes = remaining.pop(key, (0, 0))
+                    work["files"] -= n_files
+                    work["total"] -= n_bytes
+                remember([c for c in scheduled if (self.key(c[0]), c[1]) not in removed], started)
+                return True
 
             def pct(extra=0):
                 return int(100 * (work["done"] + extra) / work["total"]) if work["total"] else 0
             while batch:
                 all_pairs += batch
-                remember(all_pairs, started)
-                plan = check(batch, log, progress, pct, cancelled)
-                work["total"] += sum(a[4] for a in plan)
-                work["files"] += len(plan)
-                out_batch, failed_batch = analyse(plan, log, progress, cancelled, eta, work, pct)
+                remember([c for c in all_pairs if (self.key(c[0]), c[1]) not in removed], started)
+                remaining = {}
+                plan_start = time.perf_counter()
+                plan = check(batch, log, progress, pct, cancelled, sync_removed, removed)
+                timings["plan"] += time.perf_counter() - plan_start
+                for r, _, name, _, n_bytes in plan:
+                    key = self.key(r), name
+                    if key not in removed:
+                        count, weight = remaining.get(key, (0, 0))
+                        remaining[key] = count + 1, weight + n_bytes
+                        work["files"] += 1
+                        work["total"] += n_bytes
+                out_batch, failed_batch = analyse(plan, log, progress, cancelled, eta, work, pct,
+                                                  remaining, sync_removed, touched)
                 outs += out_batch
                 failed += failed_batch
-                if cancelled():
-                    break
                 with ctx["lock"]:
-                    batch, ctx["extra"] = ctx["extra"], []
+                    batch = []
+                    if not cancelled():
+                        batch, ctx["extra"] = ctx["extra"], []
                     if not batch:
                         ctx["open"] = False
+                sync_removed(remaining)
                 if batch:
                     log(f"■ 解析中に追加された {len(batch)} 組を続けて解析します")
-            history["combinations"] = combos_of(all_pairs)
+            scheduled = [c for c in all_pairs if (self.key(c[0]), c[1]) not in removed]
+            refresh = [c for c in all_pairs if (self.key(c[0]), c[1]) in touched
+                       or (self.key(c[0]), c[1]) not in removed]
+            history["combinations"] = combos_of(refresh)
             history["conditions"]["bases"] = {n: c["bases"] for n, c in sorted(conds.items())}
-            return finish(all_pairs, outs, failed, work["files"], started, log, cancelled)
+            history["timings_seconds"] = {key: round(seconds, 3) for key, seconds in timings.items()}
+            log(f"工程別の累計　予定確認 {timings['plan']:.1f} 秒　既存 B@@ 確認 {timings['check']:.1f} 秒"
+                f"　A@@ 読み込み {timings['read']:.1f} 秒　解析計算 {timings['calculate']:.1f} 秒"
+                f"　B@@ 整形・保存 {timings['save']:.1f} 秒")
+            if not cancelled():
+                progress(100, f"{work['started']}/{work['files']} ファイル")
+            return finish(scheduled, refresh, outs, failed, work["files"], started, log, cancelled)
 
-        def check(batch, log, progress, pct, cancelled):
+        def check(batch, log, progress, pct, cancelled, sync_removed, removed):
             plan = []
+            inventories, sizes = {}, {}
             for i, (r, name, _) in enumerate(batch):
                 if cancelled():
                     break
+                sync_removed({})
+                if (self.key(r), name) in removed:
+                    continue
                 progress(pct(), f"フォルダ確認 {i + 1}/{len(batch)}")
                 t = server_anal.t_dir(r)
                 where = f"{r['group']} / {r['experiment']} / {r['sample']} / {name}"
                 try:
-                    if redo:
-                        moved, skipped = server_bnal.move_to_old(t, name)
-                        log(f"  old へ移動 {moved} 件" + (f"（同名があり移動しない {skipped} 件）" if skipped else "")
-                            + f"  {where}")
-                    p = server_bnal.pending(t, name)
+                    if t not in inventories:
+                        inventories[t] = server_bnal.scan_anal(t)
+                    p = server_bnal.pending(t, name, redo=redo, inventory=inventories[t])
                 except Exception as e:
                     log(f"✖ {where}: {e}")
                     continue
@@ -4242,41 +4301,82 @@ class ServerBnalPage(QWidget):
                 self.run_count.emit(self.key(r), name, p["bnal"])
                 log(f"□ {where}  未解析 {len(p['todo'])} / ANAL {p['anal']}"
                     + (f"　⚠ ANAL/stocked に退避中 {p['stocked']}（解析しません）" if p["stocked"] else ""))
-                plan += [(r, t, name, a, size(a)) for a in p["todo"]]
+                for a in p["todo"]:
+                    if a not in sizes:
+                        sizes[a] = size(a)
+                    plan.append((r, t, name, a, sizes[a]))
             return plan
 
-        def analyse(plan, log, progress, cancelled, eta, work, pct):
+        def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched):
             outs, failed = [], 0
             by_input = {}
             for entry in plan:
                 by_input.setdefault(entry[3], []).append(entry)
             ordered = (entry for entries in by_input.values() for entry in entries)
             source = None
-            for k, (r, t, name, a, n_bytes) in enumerate(ordered):
+            for r, t, name, a, n_bytes in ordered:
                 if cancelled():
                     log("■ 中止しました")
                     break
+                key = self.key(r), name
+                sync_removed(remaining)
+                with ctx["lock"]:
+                    if key in ctx["removed"] or key not in remaining:
+                        continue
+                    count, weight = remaining[key]
+                    remaining[key] = count - 1, weight - n_bytes
                 folder = t / f"BNAL@{name}"
-                if server_anal.anal_key(a.name) in {server_anal.anal_key(e.name) for e in server_bnal._tdms(folder)
-                                                    if e.name.startswith("B@@")}:
+                if redo and key not in touched:
+                    try:
+                        moved, skipped = server_bnal.move_to_old(t, name)
+                        made[key] = max(made[key] - moved, 0)
+                        self.run_count.emit(key[0], name, made[key])
+                        log(f"  old へ移動 {moved} 件、スキップ {skipped} 件  {folder}")
+                    except Exception as e:
+                        log(f"✖ {folder}: {e}")
+                        n_files, weight = remaining.pop(key)
+                        work["files"] -= n_files + 1
+                        work["total"] -= weight + n_bytes
+                        touched.add(key)
+                        continue
+                touched.add(key)
+                check_start = time.perf_counter()
+                already_done = server_anal.anal_key(a.name) in {
+                    server_anal.anal_key(e.name) for e in server_bnal._tdms(folder) if e.name.startswith("B@@")
+                }
+                timings["check"] += time.perf_counter() - check_start
+                if already_done:
                     log(f"  - {a.name}  （ほかで解析済みのため飛ばします）")
                     work["total"] -= n_bytes
+                    work["files"] -= 1
                     continue
                 eta.start()
-                label = f"{k + 1}/{len(plan)} {name}  {a.name[:40]}"
+                work["started"] += 1
 
-                def file_progress(done, total, label=label, n_bytes=n_bytes):
+                def file_progress(done, total):
+                    nonlocal last_progress
+                    removed_now = sync_removed(remaining)
+                    now = time.perf_counter()
+                    if not removed_now and now - last_progress < 0.25:
+                        return
+                    last_progress = now
                     part = n_bytes * done / max(total, 1)
-                    progress(pct(part), f"{label}　{eta.text(work['done'] + part, work['total'])}")
+                    progress(pct(part), f"{work['started']}/{work['files']} {name}  {a.name[:40]}"
+                             f"　{eta.text(work['done'] + part, work['total'])}")
+                file_progress(0, 1)
                 t0 = time.perf_counter()
                 row = dict(group=r["group"], experiment=r["experiment"], sample=r["sample"], target=name, anal=str(a),
                            condition_set=chosen)
                 try:
                     if source is None or source.path != a:
                         source = None
-                        source = second_step_io.BnalInput(a)
+                        read_start = time.perf_counter()
+                        try:
+                            source = second_step_io.BnalInput(a)
+                        finally:
+                            timings["read"] += time.perf_counter() - read_start
                     out, res = second_step_io.process_file(a, conds[name], folder, False, file_progress,
-                                                           source=source)
+                                                           source=source, timings=timings)
                 except Exception as e:
                     work["done"] += n_bytes
                     failed += 1
@@ -4296,14 +4396,14 @@ class ServerBnalPage(QWidget):
                 outs.append(str(out))
             return outs, failed
 
-        def finish(pairs, outs, failed, n_files, started, log, cancelled):
+        def finish(pairs, refresh, outs, failed, n_files, started, log, cancelled):
             result = f"{len(outs)} / {n_files} ファイル" + (f"　失敗 {failed}" if failed else "") \
                 + ("　中止" if cancelled() else "")
             log(f"完了 {result}　記録: {BNAL_LOG}")
             server_bnal.add_history({"time": started.strftime("%Y-%m-%d %H:%M:%S"), **history, "result": result})
             log(f"  条件を履歴に保存しました: {server_bnal.HISTORY}")
             if db_path:
-                for r in {self.key(r): r for r, *_ in pairs}.values():
+                for r in {self.key(r): r for r, *_ in refresh}.values():
                     try:
                         server_anal.refresh_db(db_path, r)
                         log(f"  DB 更新 {r['experiment']} / {r['sample']}")
