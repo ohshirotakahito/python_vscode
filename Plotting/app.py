@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """配列アセンブリ（BNALプロット）: 実験ファイルDBの BNAL@ 一覧から target を選び、TDMS（LAP Table）を読み込んで可視化する。
 
-一覧は DB を読むだけでサーバーにはアクセスしない。読み込みはスレッド1本で順番に行う
+一覧は DB または選んだテスト用共有の結果一覧を参照する。読み込みはスレッド1本で順番に行う
 （サーバー負荷を軽く保つため）。読んだ内容は cache/ に保存し、次回は差分だけ読む。
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ import queue
 import threading
 import tkinter as tk
 from datetime import datetime
-from tkinter import ttk, messagebox
+from tkinter import filedialog, messagebox, ttk
 
 import matplotlib
 matplotlib.use('Agg')  # 画面のグラフは FigureCanvasTkAgg で描く
@@ -29,7 +29,7 @@ OUTPUT_DIR = src.PLOTTING_DIR / 'heat_data'
 
 ACCENT = ui_theme.PLOTTING
 CANDIDATE_COLUMNS = ('group', 'name', 'tdms', 'cache', 'others')
-CANDIDATE_TITLES = ('共有（読込元）', '実験 / サンプル / target', 'TDMS数（DB）', 'キャッシュ', 'ほかの共有')
+CANDIDATE_TITLES = ('共有（読込元）', 'プロジェクト / サンプル / target', 'TDMS数', 'キャッシュ', 'ほかの共有')
 ALL_SHARES = 'すべて'
 LOADED_COLUMNS = ('group', 'experiment', 'sample', 'target', 'files', 'rows', 'missing', 'source', 'note')
 LOADED_TITLES = ('共有', '実験名', 'サンプル名', 'target', 'ファイル数', '行数', '値なし行', '読込元', '備考')
@@ -45,6 +45,7 @@ class LoadPanel(ttk.Frame):
         self.app = app
         self.entries: dict[tuple, src.TargetEntry] = {}
         self.choice: dict[tuple, str] = {}      # (実験, サンプル, target) -> 読む共有
+        self.pilot_root = ''
         self.queue: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
         self.cancel_flag = threading.Event()
@@ -58,6 +59,16 @@ class LoadPanel(ttk.Frame):
 
     # ---------- 画面 ----------
     def build(self):
+        source_bar = ttk.Frame(self)
+        source_bar.pack(fill='x', pady=(0, 6))
+        self.db_button = ttk.Button(source_bar, text='DBを再読込', command=self.reload_db)
+        self.db_button.pack(side='left')
+        ttk.Button(source_bar, text='テスト用共有を開く…', command=self.choose_pilot).pack(side='left', padx=6)
+        self.pilot_refresh = ttk.Button(source_bar, text='テスト結果を再読込',
+                                        command=lambda: self.load_pilot(self.pilot_root))
+        self.source_label = ttk.Label(source_bar, text='読込元　実験ファイルDB', style='Muted.TLabel')
+        self.source_label.pack(side='left', padx=6)
+
         top = ttk.Frame(self)
         top.pack(fill='x')
         ttk.Label(top, text='絞り込み').pack(side='left')
@@ -65,13 +76,12 @@ class LoadPanel(ttk.Frame):
         entry.pack(side='left', padx=(6, 4))
         entry.bind('<Return>', lambda e: self.refresh_candidates())
         self.filter_text.trace_add('write', lambda *a: self.schedule_refresh())
-        ttk.Label(top, text='（実験・サンプル・target名。空白区切りで AND）', style='Muted.TLabel').pack(side='left')
+        ttk.Label(top, text='（プロジェクト・サンプル・target名。空白区切りで AND）', style='Muted.TLabel').pack(side='left')
         ttk.Label(top, text='共有').pack(side='left', padx=(16, 0))
         self.share_box = ttk.Combobox(top, textvariable=self.share_filter, state='readonly', width=22,
                                       values=(ALL_SHARES,))
         self.share_box.pack(side='left', padx=(6, 0))
         self.share_box.bind('<<ComboboxSelected>>', lambda e: self.apply_share_filter())
-        ttk.Button(top, text='DBを再読込', command=self.reload_db).pack(side='right')
         self.count_label = ttk.Label(top, style='Muted.TLabel')
         self.count_label.pack(side='right', padx=10)
 
@@ -79,7 +89,7 @@ class LoadPanel(ttk.Frame):
         panes.pack(fill='both', expand=True, pady=(8, 0))
 
         # 上段: DBの BNAL@ 一覧
-        upper = ttk.Labelframe(panes, text='① 読み込む target を選択（実験・サンプル行を選ぶと配下の target 全部。Ctrl / Shift で複数可）',
+        upper = ttk.Labelframe(panes, text='① 読み込む target を選択（サンプル行を選ぶと配下の target 全部。Ctrl / Shift で複数可）',
                                padding=6)
         panes.add(upper, weight=3)
         # 共有を左端に置くため階層列（#0, 常に左端固定）は使わず、開閉は ▶/▼ で示す
@@ -146,14 +156,57 @@ class LoadPanel(ttk.Frame):
 
     # ---------- 一覧 ----------
     def reload_db(self):
+        if self.worker is not None:
+            return
         try:
             entries = src.load_entries()
         except Exception as exc:
             messagebox.showerror('DBを読めません', f'{src.DEFAULT_DB}\n{exc}', parent=self)
             return
+        self.set_source(entries)
+
+    def choose_pilot(self):
+        if self.worker is not None:
+            return
+        folder = filedialog.askdirectory(title='テスト用共有を選択', parent=self, mustexist=True,
+                                         initialdir=self.pilot_root or None)
+        if folder:
+            self.load_pilot(folder)
+
+    def load_pilot(self, folder):
+        if self.worker is not None or not folder:
+            return
+        try:
+            entries = src.load_pilot_entries(folder)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('テスト結果の一覧を読めません',
+                                 f'{folder}\n{src.PILOT_MANIFEST}\n{exc}', parent=self)
+            return
+        if not entries:
+            messagebox.showinfo('テスト用共有', 'コピーが完了したテスト結果がありません。', parent=self)
+            return
+        self.set_source(entries, entries[0].default_occurrence().root)
+
+    def set_source(self, entries, pilot_root=''):
+        changed_source = self.pilot_root != pilot_root
+        if changed_source and self.app.datasets:
+            if not messagebox.askyesno('読込元の切り替え',
+                                       '読み込み済みデータを一覧から外して、読込元を切り替えますか？', parent=self):
+                return
+            self.remove_all()
+        self.pilot_root = pilot_root
+        if pilot_root:
+            self.pilot_refresh.pack(side='left', before=self.source_label)
+        else:
+            self.pilot_refresh.pack_forget()
+        self.db_button.config(text='実験ファイルDBに戻る' if pilot_root else 'DBを再読込')
+        self.source_label.config(text=f'読込元　テスト用共有 {pilot_root}' if pilot_root else '読込元　実験ファイルDB')
+        if changed_source:
+            self.status.set('')
+            self.share_filter.set(ALL_SHARES)
         self.entries = {e.key: e for e in entries}
         # 変更済みの読込元は、その共有がまだDBにあれば引き継ぐ
-        old = self.choice
+        old = {} if changed_source else self.choice
         self.choice = {key: old[key] if e.occurrence(old.get(key)) else e.default_occurrence().group
                        for key, e in self.entries.items()}
         shares = sorted({o.group for e in entries for o in e.occurrences}, key=lambda g: (src._group_order(g), g))
@@ -200,7 +253,7 @@ class LoadPanel(ttk.Frame):
             tree.insert(parent, 'end', iid=self.iid(key), values=values, tags=tags)
         for parent in samples:
             self.update_sample_row(parent)
-        self.count_label.configure(text=f'{len(samples)} サンプル / {targets:,} target（DB全体 {len(self.entries):,}）')
+        self.count_label.configure(text=f'{len(samples)} サンプル / {targets:,} target（全体 {len(self.entries):,}）')
 
     @staticmethod
     def iid(key):
@@ -346,7 +399,7 @@ class LoadPanel(ttk.Frame):
                     return
         total_tdms = sum(o.tdms or 0 for _, o in jobs)
         if not offline and len(jobs) > 20:
-            if not messagebox.askyesno('読み込み', f'{len(jobs)} target（DB上のTDMS 約{total_tdms:,}件）を読み込みます。'
+            if not messagebox.askyesno('読み込み', f'{len(jobs)} target（TDMS 約{total_tdms:,}件）を読み込みます。'
                                        '\nキャッシュ済みのファイルはサーバーから読み直しません。続けますか？', parent=self):
                 return
         self.cancel_flag.clear()
@@ -420,7 +473,7 @@ class LoadPanel(ttk.Frame):
         if result.old_cache:
             notes.append('古いキャッシュ（q値なし）')
         if result.offline and result.occurrence.tdms is not None and result.files_total < result.occurrence.tdms:
-            notes.append(f'DB上は {result.occurrence.tdms} 件（キャッシュ未更新）')
+            notes.append(f'一覧では {result.occurrence.tdms} 件（キャッシュ未更新）')
         if not result.offline and result.files_read + result.files_cached < result.files_total:
             notes.append('途中で中止')
         values = (result.occurrence.group, result.entry.experiment, result.entry.sample, result.entry.target,

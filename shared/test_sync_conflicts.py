@@ -139,3 +139,28 @@ def test_very_long_copy_names_are_shortened_in_the_archive(tmp_path, monkeypatch
     assert results[0]['status'] == 'done' and not (db / long_name).exists()
     kept = list((session / 'copies').rglob('*.csv'))
     assert len(kept) == 1 and len(kept[0].name) < len(long_name)
+
+
+def test_chip_history_with_different_gap_counter_is_merged_in_time_order(tmp_path):
+    # 2026-11-27: 同じチップを AXN#4 → AXN#8 と続けて測り、同期の前に両方が書き足した（SC86-4609-52）
+    db = tmp_path / 'ChipDB' / 'DB'
+    head = 'SC1-1-1,Status,Date,Operator,EXID,Operation,{},Info1,Info2'
+    old = ['Experiment,○,20261122_2159,Une,e0,GPSET#1,579,a,b']
+    footer = ['Break,-,-,-,,,,,', 'END,-,-,-,,,,,']
+    write(db / 'SC1-1-1.csv', old + ['Experiment,○,20261124_1351,Une,e8,FC#1,582,0.8,1'] + footer, header=head.format(599))
+    copy = db / 'SC1-1-1_OU-NI_11-24-162203-2026_Conflict.csv'
+    write(copy, old + ['Experiment,○,20261124_1221,Une,e4,FC#1,582,0.7,1',
+                       'Experiment,○,20261124_1221,Une,e4,AC#2,607,0.0,4'] + footer, header=head.format(607))
+    [item] = sc.plan(tmp_path, None)
+    assert item.action == 'merge' and item.extra == 2 and '607' in item.reason
+    sc.apply([item], tmp_path)
+    lines = (db / 'SC1-1-1.csv').read_bytes().decode('cp932').split('\r\n')
+    assert lines[0] == head.format(607)
+    assert [line.split(',')[4] for line in lines[1:5]] == ['e0', 'e4', 'e4', 'e8'] and lines[5:7] == footer
+    assert not copy.exists()
+    # 通し番号以外も違う見出しは今までどおり要確認
+    write(db / 'SC2-1-1.csv', old, header=head.format(1))
+    write(db / 'SC2-1-1_PC-1_1-02-030405-2026_Conflict.csv', ['Experiment,○,20261124_1221,Une,x,FC#1,2,0,1'],
+          header=head.format(2).replace('Info2', 'Info9'))
+    [item] = sc.plan(tmp_path, None)
+    assert item.action == 'review'

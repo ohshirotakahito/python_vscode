@@ -35,6 +35,14 @@ class TargetCsvTests(TestCase):
 
 
 class BuildProgressTests(TestCase):
+    def test_pilot_includes_unpublished_analysis_folders_but_not_backup_or_extra_targets(self):
+        samples = [sample(QT, 10), sample(QD, 10)]
+        rows, *_ = self.build(samples, [bnal(QT, 'A', 10), bnal(QD, 'Extra', 10)], ['A', 'B'], show_extra=True)
+        pilot = bnal_progress.pilot_rows(rows, samples, LABELS)
+        self.assertNotIn('Extra', {r['target'] for r in pilot})
+        self.assertEqual([(r['root'], r['target'], r['anal_tdms']) for r in pilot if r.get('pilot_live_only')],
+                         [(QD, 'A', 10), (QD, 'B', 10)])
+
     def test_server_overview_keeps_copies_unknown_counts_and_idle_servers(self):
         rows, *_ = self.build([sample(QT, 10), sample(QD, 10)],
                               [bnal(QT, 'A', 10), bnal(QD, 'A', 4), bnal(QD, 'B', None)],

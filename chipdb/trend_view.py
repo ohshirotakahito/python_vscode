@@ -10,6 +10,7 @@ from datetime import timedelta
 from pathlib import Path
 import math
 import re
+from statistics import mean
 import tkinter as tk
 from tkinter import ttk
 
@@ -370,18 +371,26 @@ class TrendView(ttk.Frame):
         w, h = max(c.winfo_width(), 300), max(c.winfo_height(), 200)
         values = [v for _, _, pts in series for _, _, v in pts]
         low, high = min(values), max(values)
+        averages = []
+        for _, _, pts in series:
+            positive = [v for _, _, v in pts if v > 0]
+            averages.append(mean(positive) if positive else None)
+
+        def average_text(value):
+            return f'平均 {value:.5g}' if value is not None else '平均 —'
+
         title = f'{self.kind.get()} / {self.metric.get()}'
         if len(series) == 1:
-            title += f'     n={len(values)}     min {low:.5g}     max {high:.5g}     mean {sum(values)/len(values):.5g}'
+            title += f'     n={len(values)}     min {low:.5g}     max {high:.5g}     {average_text(averages[0])}'
         else:
             title += f'     {len(series)} チップを比較'
+        title += '     （平均は0より大きい値のみ）'
         c.create_text(24, 18, anchor='nw', text=title, fill=ACCENT)
         top = 60
         if len(series) > 1:                            # 凡例: 色・チップID・回数・平均。幅が足りなければ次の行へ
             x, y = 24, 42
-            for name, colour, pts in series:
-                vals = [v for _, _, v in pts]
-                item = c.create_text(0, 0, anchor='w', text=f'{name}  n={len(vals)}  mean {sum(vals)/len(vals):.4g}',
+            for (name, colour, pts), average in zip(series, averages):
+                item = c.create_text(0, 0, anchor='w', text=f'{name}  n={len(pts)}  {average_text(average)}',
                                      fill=theme.TEXT)
                 width = c.bbox(item)[2] - c.bbox(item)[0]
                 if x > 24 and x + 16 + width > w - 30:
@@ -437,7 +446,11 @@ class TrendView(ttk.Frame):
                 c.create_line(x, top, x, bottom, fill=theme.BORDER, dash=(2, 4))
                 c.create_text(x, bottom + 14, anchor='n', text=f'{number:.0f}', fill=theme.MUTED)
             axis_name = '回数（記録順）→'
-        for name, colour, pts in series:
+        for (_, colour, _), average in zip(series, averages):
+            if average is not None:
+                y = y_of(average)
+                c.create_line(left, y, right, y, fill=colour, dash=(7, 4), tags='mean_line')
+        for _, colour, pts in series:
             coords = [(x_of(p), y_of(p[2])) for p in pts]
             if len(coords) > 1:
                 c.create_line(*[n for xy in coords for n in xy], fill=colour, width=2)

@@ -1288,6 +1288,40 @@ def main():
     workspace.add(panel, text="ANAL読み込み・設定")
     workspace.add(waveform_frame, text="波形")
     workspace.add(preview_frame, text="保存プレビュー")
+
+    def preview_tab_opened(_event):
+        """The preview is built by 「保存プレビューへ」. Opening the tab directly used to show an empty
+        page: build it from the current selection, or explain what to do first."""
+        if workspace.select() != str(preview_frame):
+            return
+        children = preview_frame.winfo_children()
+        placeholder = getattr(preview_frame, "placeholder", None)
+        if children and children != [placeholder]:
+            return  # a preview is already open
+        browser = panel.browser
+        if browser is not None and getattr(browser, "sel_tmin", None) is not None:
+            browser.on_save(None)
+            if preview_frame.winfo_children() not in ([], [placeholder]):
+                return  # the preview was built (a too-short range builds nothing: explain below)
+        for widget in preview_frame.winfo_children():
+            widget.destroy()
+        box = ttk.Frame(preview_frame, padding=24)
+        box.pack(fill="both", expand=True)
+        preview_frame.placeholder = box
+        ttk.Label(box, text="保存プレビューはまだ開いていません", style="Heading.TLabel").pack(anchor="w")
+        ttk.Label(box, wraplength=900, justify="left", text=(
+            "1. 「波形」タブで保存する範囲を選びます（グラフ上をドラッグ、または左の「保存する範囲」で"
+            "開始・長さを入れて「範囲を選択」）。\n"
+            "2. 範囲を選んだ状態でこのタブを開くと、保存内容がここに表示されます"
+            "（左の「保存する範囲」欄の下にある「保存プレビューへ」でも開けます）。"
+            if browser is not None else
+            "先に「ANAL読み込み・設定」または「計測フォルダ・設定」から波形を表示し、"
+            "「波形」タブで保存する範囲を選んでください。")).pack(anchor="w", pady=12)
+        ttk.Button(box, text="波形タブへ" if browser is not None else "ANAL読み込み・設定へ",
+                   command=lambda: workspace.select(waveform_frame if browser is not None else panel)
+                   ).pack(anchor="w")
+
+    workspace.bind("<<NotebookTabChanged>>", preview_tab_opened, add="+")
     saved_panel = SavedFilesPanel(workspace, panel.output)
     panel.saved_panel = saved_panel
     workspace.add(saved_panel, text="保存ファイル")

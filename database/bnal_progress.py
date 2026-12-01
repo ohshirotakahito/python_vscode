@@ -1,6 +1,6 @@
 """BNAL進捗 panel: expected targets from SEQlist CSVs versus saved BNAL@ folders on every analysis server.
 
-Everything here reads the saved DB (rack_samples / rack_bnals); no server is accessed.
+Progress comes from the saved DB (rack_samples / rack_bnals); folder contents are opened on demand.
 Progress of one BNAL@<target> = its direct .tdms count / T/ANAL direct .tdms count on the same share.
 """
 from collections import defaultdict
@@ -13,9 +13,9 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 try:
-    from . import rackstation_view
+    from . import bnal_folder_view, rackstation_view
 except ImportError:
-    import rackstation_view
+    import bnal_folder_view, rackstation_view
 from shared import catalog, ui_theme  # noqa: E402  (rackstation_view puts the repository root on sys.path)
 from shared.seq_targets import DEFAULT_TARGET_DIR, list_target_csvs, read_targets  # noqa: E402,F401
 from shared import naming, progress, sample_plan  # noqa: E402
@@ -35,6 +35,30 @@ def group_labels(configured):
     """root identity -> 'Server/share' label for the registered analysis groups."""
     return {catalog.root_identity(rackstation_view.default_root(configured, server, share)):
             rackstation_view.group_label(server, share) for server, share in rackstation_view.ANALYSIS_GROUPS}
+
+
+def pilot_rows(rows, samples, labels):
+    """Provide live lookup hints for analysis shares whose BNAL names are not saved yet."""
+    rows = [row for row in rows if row['tag'] != 'extra']
+    existing = {(row['experiment'], row['sample'], row['target'], catalog.root_identity(row['root']))
+                for row in rows if row.get('root')}
+    targets = defaultdict(set)
+    for row in rows:
+        targets[(row['experiment'], row['sample'])].add(row['target'])
+    for row in samples:
+        experiment, sample = row['experiment'], row['sample']
+        root, identity = row['root'], catalog.root_identity(row['root'])
+        group = labels.get(identity, '')
+        anal = (row.get('anal_tdms') or 0) + (row.get('anal_stocked_tdms') or 0)
+        if not group.casefold().endswith('/analysis') or not anal:
+            continue
+        for target in sorted(targets.get((experiment, sample), ())):
+            key = experiment, sample, target, identity
+            if key not in existing:
+                rows.append(dict(experiment=experiment, sample=sample, target=target, root=root, group=group,
+                                 anal_tdms=anal, bnal_tdms=None, pilot_live_only=True))
+                existing.add(key)
+    return rows
 
 
 def sample_choices(samples):
@@ -161,7 +185,7 @@ def build_progress(selected, expected, samples, bnals, labels, show_extra=False)
                 elif len(occurrences) > 1:
                     state, tag = state + '／複数サーバー', 'duplicate'
                 rerun = None if b.get('tdms_distinct') is None or b['tdms'] is None else b['tdms'] - b['tdms_distinct']
-                rows.append(dict(experiment=experiment, sample=sample, target=target, group=label(b['root']),
+                rows.append(dict(experiment=experiment, sample=sample, target=target, group=label(b['root']), root=b['root'],
                                  anal_tdms=share_anal, bnal_tdms=b['tdms'], rerun=rerun, progress=progress, state=state,
                                  tdms_checked=b['tdms_checked'], tag=tag, **checks))
                 if not listed:
@@ -586,10 +610,10 @@ def server_overview(rows, expected, servers=()):
     return list(result.values())
 
 
-def create_map_view(frame, jump):
+def create_map_view(frame, jump, pilot=None):
     """Overview canvas: one row per sample (name order, or most remaining work first), one column per target.
 
-    jump(experiment, sample, target_or_None) is called on click to show the matching detail rows."""
+    jump(experiment, sample, target, server, grouped) selects the matching detail row."""
     by_parent = tk.BooleanVar(value=False)
     legend = ttk.Frame(frame, padding=(8, 4))
     legend.pack(fill='x')
@@ -613,13 +637,28 @@ def create_map_view(frame, jump):
     key_canvas.pack(side='left', padx=8)
     ttk.Label(key_row, text='全体＝どれかのサーバーで揃えば完了　サーバー帯＝高さが解析率（空き＝BNAL@なし）',
               style='Muted.TLabel').pack(side='left')
-    board = tk.Canvas(frame, height=40, highlightthickness=0, bg=ui_theme.PANEL)
+    if pilot is not None:
+        ttk.Button(key_row, text='BNALをテスト用にコピー…', command=pilot).pack(side='right', padx=4)
+    overview = ttk.Frame(frame)
+    overview.pack(fill='x')
+    board = tk.Canvas(overview, height=40, highlightthickness=0, bg=ui_theme.PANEL)
     board.pack(fill='x', padx=8, pady=(4, 2))
-    ttk.Label(frame, text='「次に解析すべき順」＝残りTDMSが多い順 → 未着手targetが多い順 → 完了に近い順（上ほど優先）。'
-                          'マスにマウスで詳細、クリックで明細へ移動します。', style='Muted.TLabel', padding=(8, 2)).pack(fill='x')
-    ttk.Label(frame, text=FLAG_LEGEND, style='Muted.TLabel', padding=(8, 0)).pack(fill='x')
+    ttk.Label(overview, text='「次に解析すべき順」＝残りTDMSが多い順 → 未着手targetが多い順 → 完了に近い順（上ほど優先）。'
+                             'マスにマウスで詳細、クリックで明細へ移動します。', style='Muted.TLabel', padding=(8, 2)).pack(fill='x')
+    ttk.Label(overview, text=FLAG_LEGEND, style='Muted.TLabel', padding=(8, 0)).pack(fill='x')
     body = ttk.Frame(frame)
     body.pack(fill='both', expand=True, padx=8, pady=4)
+
+    def toggle_overview():
+        if overview.winfo_manager():
+            overview.pack_forget()
+            overview_button.configure(text='集計を表示')
+        else:
+            overview.pack(fill='x', before=body)
+            overview_button.configure(text='集計を隠す')
+
+    overview_button = ttk.Button(legend, text='集計を隠す', command=toggle_overview)
+    overview_button.pack(side='right', padx=4)
     canvas = tk.Canvas(body, bg=ui_theme.FIELD, highlightthickness=0)
     vertical = ttk.Scrollbar(body, orient='vertical', command=canvas.yview)
     horizontal = ttk.Scrollbar(body, orient='horizontal', command=canvas.xview)
@@ -756,7 +795,7 @@ def create_map_view(frame, jump):
                 canvas.create_rectangle(0, y + 1, 4, y + row_h - 1, fill=warn, outline='')
             name = canvas.create_text(10, y + row_h / 2, anchor='w', text=f"{s['experiment']} / {s['sample']}",
                                       fill=ui_theme.TEXT, font=font)
-            state['hover'][name] = (s, None)
+            state['hover'][name] = (s, None, None)
             for col_index, column in enumerate(columns):
                 x = label_w + col_index * cell_w
                 if column not in s['cells']:
@@ -765,7 +804,7 @@ def create_map_view(frame, jump):
                 # Faint frame per target so the strips of neighbouring targets do not run together.
                 frame_item = canvas.create_rectangle(x + TARGET_GAP / 2, y + 1, x + cell_w - TARGET_GAP / 2, y + row_h - 1,
                                                      fill=empty_fill, outline='')
-                state['hover'][frame_item] = (s, column)
+                state['hover'][frame_item] = (s, column, None)
                 names = [None] + servers
                 for (left, right), cell, name in zip(strips(x + TARGET_GAP / 2 + 1, cell_w - TARGET_GAP - 2,
                                                             len(servers)), parts, names):
@@ -777,7 +816,7 @@ def create_map_view(frame, jump):
                     else:
                         items = server_strip(canvas, left, right - 1, y + MAP_GAP / 2, y + row_h - MAP_GAP / 2, cell, name)
                     for item in items:
-                        state['hover'][item] = (s, column)
+                        state['hover'][item] = (s, column, name)
             canvas.create_text(x0, y + row_h / 2, anchor='w', text=f"{s['complete']}/{s['targets']}",
                                fill=ui_theme.TEXT, font=font)
             bar = MAP_BAR_W * s['remaining'] / most
@@ -825,7 +864,7 @@ def create_map_view(frame, jump):
             for name, value in server_rate.items():
                 text += f"\n  {name}: {'—' if value is None else f'{value * 100:.1f}%'}"
             return text
-        s, column = info
+        s, column, _ = info
         head = (f"{s['experiment']} / {s['sample']}\n完了 {s['complete']}/{s['targets']}　未着手 {s['unstarted']}"
                 f"　残りTDMS {s['remaining']:,}　平均 {s['completion'] * 100:.1f}%")
         if s['flags']:
@@ -873,8 +912,8 @@ def create_map_view(frame, jump):
         x, y = canvas.canvasx(event.x), canvas.canvasy(event.y)
         found = next((state['hover'][i] for i in reversed(canvas.find_overlapping(x, y, x, y)) if i in state['hover']), None)
         if found and found[0] is not None:
-            s, column = found
-            jump(s['experiment'], s['sample'], None if by_parent.get() else column)
+            s, column, server = found
+            jump(s['experiment'], s['sample'], column, server, by_parent.get())
 
     def resized(_):
         if state['pending']:
@@ -1001,6 +1040,14 @@ def create_panel(parent, window):
 
     actions = ttk.Frame(window, padding=(8, 0))
     actions.pack(fill='x')
+
+    def show_settings(visible):
+        if visible and not top.winfo_manager():
+            top.pack(fill='x', before=actions)
+        elif not visible:
+            top.pack_forget()
+        settings_button.configure(text='選択欄を隠す' if visible else '選択欄を表示')
+
     show_extra = tk.BooleanVar(value=False)
     status = tk.StringVar(value='③ Analysis Servers で更新した保存済み情報から集計します（サーバーには接続しません）。')
     ttk.Label(window, textvariable=status, padding=(8, 4), wraplength=1300).pack(side='bottom', fill='x')
@@ -1011,10 +1058,13 @@ def create_panel(parent, window):
     detail_tab = ttk.Frame(views)
     views.add(map_tab, text='全体マップ')
     views.add(detail_tab, text='明細')
-    summary_tree = parent.table(SUMMARY_COLUMNS, SUMMARY_TITLES, 6, parent=detail_tab)
+    detail_actions = ttk.Frame(detail_tab, padding=(8, 4))
+    detail_actions.pack(fill='x')
+    summary = ttk.Frame(detail_tab)
+    summary_tree = parent.table(SUMMARY_COLUMNS, SUMMARY_TITLES, 6, parent=summary)
     summary_tree.tag_configure('total', background=ui_theme.row('violet', 0.2))
     # 警告は件数が多くなるので高さ固定・スクロール（明細の表を押し出さない）
-    warning_frame = ttk.Frame(detail_tab, padding=(8, 2))
+    warning_frame = ttk.Frame(summary, padding=(8, 2))
     warning_frame.pack(fill='x')
     warning_box = tk.Text(warning_frame, height=5, wrap='word', bg=ui_theme.FIELD, fg=ui_theme.MUTED,
                           relief='flat', font=(ui_theme.UI, 9))
@@ -1023,12 +1073,44 @@ def create_panel(parent, window):
     warning_scroll.pack(side='right', fill='y')
     warning_box.pack(fill='x', expand=True)
 
+    warning_count = tk.StringVar(value='警告 0件')
+
     def set_warnings(lines):
+        warning_count.set(f'警告 {len(lines)}件')
         warning_box.config(state='normal')
         warning_box.delete('1.0', 'end')
         warning_box.insert('1.0', '\n'.join(lines) if lines else '警告はありません。')
         warning_box.config(state='disabled')
     detail_tree = parent.table(DETAIL_COLUMNS, naming.screen_titles(DETAIL_TITLES), 18, True, parent=detail_tab)
+    detail_rows = {}
+
+    def toggle_detail_summary():
+        if summary.winfo_manager():
+            summary.pack_forget()
+            summary_button.configure(text='集計・警告を表示')
+        else:
+            summary.pack(fill='x', before=detail_tree.master)
+            summary_button.configure(text='集計・警告を隠す')
+
+    summary_button = ttk.Button(detail_actions, text='集計・警告を表示', command=toggle_detail_summary)
+    summary_button.pack(side='left')
+    ttk.Label(detail_actions, textvariable=warning_count).pack(side='left', padx=8)
+    if not getattr(parent, 'read_only', False):
+        def selected_folder():
+            return next((detail_rows.get(item) for item in detail_tree.selection()), None)
+
+        def open_folder():
+            row = selected_folder()
+            if row and row.get('root'):
+                bnal_folder_view.show_folder_contents(window, row)
+
+        def update_folder_button(_=None):
+            row = selected_folder()
+            folder_button.configure(state='normal' if row and row.get('root') else 'disabled')
+
+        folder_button = ttk.Button(detail_actions, text='選択行のフォルダ内容…', command=open_folder, state='disabled')
+        folder_button.pack(side='left', padx=(8, 0))
+        detail_tree.bind('<<TreeviewSelect>>', update_folder_button)
     for col in DETAIL_COLUMNS:
         detail_tree.column(col, width=240 if col in ('target', 'base_target', 'state', 'tdms_checked') else 140)
     for tag, color in [('unstarted', ui_theme.row('danger')), ('partial', ui_theme.row('warning')),
@@ -1038,25 +1120,42 @@ def create_panel(parent, window):
         detail_tree.tag_configure(tag, background=color)
     detail_tree.bind('<Double-1>', lambda event: parent.show_row_details(detail_tree))
     summary_tree.bind('<Double-1>', lambda event: parent.show_row_details(summary_tree))
-    ttk.Label(detail_tab, text='進捗＝BNAL@直下TDMS数÷同じ共有のANAL（直下＋stocked）TDMS数。全体は各targetの最も進んだ共有の割合（最大100%）の平均。'
-                               '赤：未着手　黄：進行中　緑：完了　紫：超過　青：複数サーバーで重複　灰：未計数・一覧外。'
-                               'TDMS数は③ Analysis Servers の「BNAL内訳のTDMS数も取得」で更新します。',
+    ttk.Label(summary, text='進捗＝BNAL@直下TDMS数÷同じ共有のANAL（直下＋stocked）TDMS数。全体は各targetの最も進んだ共有の割合（最大100%）の平均。'
+                            '赤：未着手　黄：進行中　緑：完了　紫：超過　青：複数サーバーで重複　灰：未計数・一覧外。'
+                            'TDMS数は③ Analysis Servers の「BNAL内訳のTDMS数も取得」で更新します。',
               padding=(8, 2), wraplength=1300).pack(fill='x')
 
-    def jump(experiment, sample, target):
-        """From the map: open the detail tab on the first matching row."""
+    def jump(experiment, sample, target, server, grouped):
+        """Select a matching target and server in the detail tab."""
         views.select(detail_tab)
-        for item in detail_tree.get_children():
-            values = detail_tree.item(item, 'values')
-            if values[0] == experiment and values[1] == sample and (target is None or values[2] == target):
-                detail_tree.selection_set(item)
-                detail_tree.see(item)
-                detail_tree.focus(item)
-                return
+        matches = [(item, row) for item, row in detail_rows.items()
+                   if row['experiment'] == experiment and row['sample'] == sample
+                   and (target is None or (parent_target(row['target']) if grouped else row['target']) == target)]
+        if matches:
+            item = next((item for item, row in matches if server_name(row['group']) == server), matches[0][0])
+            detail_tree.selection_set(item)
+            detail_tree.see(item)
+            detail_tree.focus(item)
 
-    set_map = create_map_view(map_tab, jump)
     choices = []
     saved = dict(samples=[], bnals=[])
+
+    def open_pilot():
+        rows = pilot_rows(detail_rows.values(), saved['samples'], group_labels(parent.configured))
+        if not rows:
+            messagebox.showinfo('BNALテスト用コピー', 'サンプルを選択し、「進捗を表示」を押してください。', parent=window)
+            return
+        try:
+            from .fileops.bnal_pilot_view import show_pilot
+        except ImportError:
+            from fileops.bnal_pilot_view import show_pilot
+        protected = {source['root'] for source in parent.configured if source.get('root')}
+        protected.update(rackstation_view.default_root((), server, share)
+                         for server, share in rackstation_view.ANALYSIS_GROUPS)
+        protected.update(row['root'] for row in saved['samples'])
+        show_pilot(window, rows, protected)
+
+    set_map = create_map_view(map_tab, jump, None if getattr(parent, 'read_only', False) else open_pilot)
 
     def fill_samples(*_):
         query = sample_filter.get().strip().casefold()
@@ -1169,20 +1268,24 @@ def create_panel(parent, window):
         summary_tree.insert('', 'end', values=[parent.cell(summary_values(total), c) for c in SUMMARY_COLUMNS],
                             tags=('total',))
         detail_tree.delete(*detail_tree.get_children())
+        detail_rows.clear()
         for row in rows:
             values = dict(row)
             for key in ('anal_tdms', 'bnal_tdms', 'base_tdms'):
                 values[key] = '—' if row[key] is None else row[key]
             values['rerun'] = row['rerun'] or ''
             values['tdms_checked'] = row['tdms_checked'] or '—'
-            detail_tree.insert('', 'end', values=[parent.cell(values, c) for c in DETAIL_COLUMNS], tags=(row['tag'],))
+            item = detail_tree.insert('', 'end', values=[parent.cell(values, c) for c in DETAIL_COLUMNS],
+                                      tags=(row['tag'],))
+            detail_rows[item] = row
         labels = group_labels(parent.configured)
         set_map(rows, expected, {labels.get(catalog.root_identity(r['root']), r['root']).partition('/')[0]
                                for r in saved['samples']})
         notes = list(warnings)
         if total['uncounted']:
             notes.append(f"TDMS未計数のtarget {total['uncounted']}件は進捗0として数えています。")
-        set_warnings([f'警告 {len(notes)}件（スクロールで確認できます）'] + notes if notes else [])
+        set_warnings(notes)
+        show_settings(False)
         status.set(f"{heading}: "
                    f"着手 {total['started']} / 完了 {total['complete']} / 期待 {total['expected']}　"
                    f"全体の進捗 {rate_text(total['done'], total['goal'])}")
@@ -1205,6 +1308,9 @@ def create_panel(parent, window):
     ttk.Button(folder_bar, text='参照', command=browse).pack(side='left')
     ttk.Button(folder_bar, text='再読込', command=fill_csvs).pack(side='left', padx=4)
     ttk.Button(actions, text='進捗を表示', command=show).pack(side='left')
+    settings_button = ttk.Button(actions, text='選択欄を隠す',
+                                 command=lambda: show_settings(not top.winfo_manager()))
+    settings_button.pack(side='left', padx=(6, 0))
     ttk.Button(actions, text='DBを再読込', command=reload_db).pack(side='left', padx=6)
     ttk.Button(actions, text='台帳の BNAL 対象を選択', command=select_plan_targets).pack(side='left', padx=6)
     ttk.Checkbutton(actions, text='CSVにないBNAL@（一覧外）も表示', variable=show_extra).pack(side='left', padx=6)

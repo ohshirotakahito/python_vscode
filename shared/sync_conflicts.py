@@ -11,7 +11,7 @@
 - 集計の出力（database/Scores）は作り直せるので、本体を正として競合コピーを保管場所へ移す
 
 自動では触らず、報告だけにすること:
-- 見出し（1 行目）が違う、本体がない、名前の形が想定外（CaseConflict・conflict_current・「の競合コピー」など）、
+- 見出し（1 行目）が違う（チップ履歴で GAP の通し番号＝7 列目だけ違うときは統合し、大きい方の番号にする）、本体がない、名前の形が想定外（CaseConflict・conflict_current・「の競合コピー」など）、
   行を書き足すだけのファイルと決められないもの（JSON・設定の CSV など）
 - 本体が直近（既定 30 分以内）に書き込まれている（計測中かもしれない）
 
@@ -170,6 +170,40 @@ def alias_normalizer(header_line, alias_table):
     return normalize
 
 
+CHIP_COUNTER = 6                # チップ履歴の見出しの 7 列目: GAP の通し番号（測定のたびに増える）
+CHIP_DATE = re.compile(rb'\d{8}_\d{4}(?:\d{2})?')
+
+
+def is_chip_log(main, root):
+    return Path(main).relative_to(root).parts[0].casefold() == 'chipdb'
+
+
+def chip_counter_header(main_line, copy_line):
+    """チップ履歴の見出しが GAP の通し番号（7 列目）だけ違うなら、大きい方の番号にした見出しを返す。ほかは None。
+    2 台の装置が同じチップの履歴を書くと、通し番号が違うので見出しが必ず違う（2026-11-27）。"""
+    main_cells, copy_cells = main_line.split(b','), copy_line.split(b',')
+    if len(main_cells) != len(copy_cells) or len(main_cells) <= CHIP_COUNTER:
+        return None
+    if any(a != b for i, (a, b) in enumerate(zip(main_cells, copy_cells)) if i != CHIP_COUNTER):
+        return None
+    counters = [main_cells[CHIP_COUNTER].strip(), copy_cells[CHIP_COUNTER].strip()]
+    if not all(c.isdigit() for c in counters):
+        return None
+    main_cells[CHIP_COUNTER] = str(max(map(int, counters))).encode('ascii')
+    return b','.join(main_cells)
+
+
+def chip_chronological(lines):
+    """チップ履歴の Experiment の行を日時（3 列目）の順に並べ直す（ほかの行の位置と、同じ日時の行の順は保つ）。
+    Chip Atlas は行の順で最初・最後の測定を決めるため（chipdb.cleanup.merge_files と同じ）。日時の形が違う行があれば並べない。"""
+    dated = [line for line in lines if line.startswith(b'Experiment,')]
+    dates = [(line.split(b',') + [b''] * 3)[2] for line in dated]
+    if not all(CHIP_DATE.fullmatch(d) for d in dates):
+        return lines
+    ordered = iter([line for _, line in sorted(zip(dates, dated), key=lambda pair: pair[0])])
+    return [next(ordered) if line.startswith(b'Experiment,') else line for line in lines]
+
+
 def merge_lines(main_lines, copy_lines):
     """競合コピーにしかない行を、競合コピーで次に来る行（本体にもある行）の直前に差し込む。
     後ろに本体にもある行がなければ、最後に一致した行の直後（一致が 1 つもなければ見出しの直後）。
@@ -238,7 +272,14 @@ def plan_item(copy, root, alias_table=None, now=None, min_age_s=MIN_AGE_S):
     if headed != (not is_data_line(copies[0][0])):
         item.action, item.reason = 'review', '見出しの有無が違う'
         return item
+    chip = is_chip_log(main, root)
+    header = mains[0][0] if headed else None
+    joined = None
     if headed and header_key(mains[0][0]) != header_key(copies[0][0]):
+        # チップ履歴で GAP の通し番号だけ違う見出しは同じ見出しとみなし、統合後は大きい方の番号にする
+        joined = chip_counter_header(mains[0][0], copies[0][0]) if chip else None
+        header = joined or header
+    if headed and header_key(mains[0][0]) != header_key(copies[0][0]) and joined is None:
         # 列が足された新しい形の本体など: 先頭から共通の列で見て、競合コピーの行がすべて本体にあれば片付ける（戻しはしない）
         names = lambda line: [h.strip().casefold() for h in line.decode('cp932', errors='replace').split(',')]  # noqa: E731
         main_cols, copy_cols = names(mains[0][0]), names(copies[0][0])
@@ -275,11 +316,15 @@ def plan_item(copy, root, alias_table=None, now=None, min_age_s=MIN_AGE_S):
                        f'同じ行が何度も書き足された可能性があるので自動では戻さない')
         return item
     merged, added = merge_lines(main_body, copy_body)
+    if chip:
+        merged = chip_chronological(merged)
     eol = mains[0][1] or b'\r\n'
     last_eol = mains[-1][1]
-    lines = ([mains[0][0]] if headed else []) + merged
+    lines = ([header] if headed else []) + merged
     item.body = b''.join(line + eol for line in lines[:-1]) + lines[-1] + (last_eol if last_eol else b'')
     item.action, item.reason = 'merge', f'競合コピーにしかない {added} 行を本体に戻す'
+    if joined:
+        item.reason += f'（見出しは GAP の通し番号だけ違うので大きい方 {joined.split(b",")[CHIP_COUNTER].decode()} にする）'
     return item
 
 

@@ -237,6 +237,39 @@ class SelectionTests(unittest.TestCase):
             trend.plot()
             self.assertTrue(trend.chart.find_all())
 
+    def test_trend_average_lines_exclude_nonpositive_values_but_keep_points(self):
+        trend = self.app.trend
+        trend.x_axis.current(0)
+        chart = trend.chart
+        mixed = ('chip-a', '#dfb86b', [(1, None, 2), (2, None, 0), (3, None, -12), (4, None, 6)])
+        positive = ('chip-b', '#5b9dff', [(1, None, 8), (2, None, 12)])
+        excluded = ('chip-c', '#5fbf77', [(1, None, 0), (2, None, -3)])
+
+        def plot_text(series):
+            with mock.patch.object(trend, 'series', return_value=series):
+                trend.plot()
+            return [chart.itemcget(item, 'text') for item in chart.find_all() if chart.type(item) == 'text']
+
+        texts = plot_text([mixed])
+        self.assertTrue(any('平均 4' in text for text in texts))
+        self.assertEqual(sum(chart.type(item) == 'oval' for item in chart.find_all()), 4)
+        self.assertEqual(len(chart.find_withtag('mean_line')), 1)
+
+        texts = plot_text([mixed, positive, excluded])
+        self.assertTrue(any('chip-a' in text and '平均 4' in text for text in texts))
+        self.assertTrue(any('chip-b' in text and '平均 10' in text for text in texts))
+        self.assertTrue(any('chip-c' in text and '平均 —' in text for text in texts))
+        lines = chart.find_withtag('mean_line')
+        self.assertEqual({chart.itemcget(item, 'fill') for item in lines}, {mixed[1], positive[1]})
+        for item in lines:
+            left, y1, right, y2 = chart.coords(item)
+            self.assertEqual(y1, y2)
+            self.assertLess(left, right)
+
+        texts = plot_text([excluded])
+        self.assertTrue(any('平均 —' in text for text in texts))
+        self.assertEqual(chart.find_withtag('mean_line'), ())
+
     def test_clicking_a_chosen_chip_takes_it_out_of_the_comparison(self):
         trend = self.app.trend
         first, second = (str(p) for p in self.paths)

@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """BNAL@<target> の TDMS（LAP Table）を読み込むためのコア部分（Tk非依存）。
 
-- 一覧: 実験ファイルDB（database/inventory.sqlite3 の rack_bnals）を読み取り専用で参照する。
-  一覧のためにサーバーへはアクセスしない。
+- 一覧: 実験ファイルDB（database/inventory.sqlite3 の rack_bnals）または選んだテスト用共有の結果一覧を参照する。
 - 読み込み: //server/share/<ex>/<sample>/<sample>_10k_Sample/T/BNAL@<target>/*.tdms
 - キャッシュ: 読んだ内容を cache/ に target 単位で保存し、次回はフォルダ一覧を1回取るだけで
   追加・更新されたファイルだけを読み直す（サーバー負荷を軽くするため）。
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -28,6 +28,7 @@ from shared import catalog, rack_store  # noqa: E402
 PLOTTING_DIR = Path(__file__).resolve().parent
 CACHE_DIR = PLOTTING_DIR / 'cache'
 DEFAULT_DB = catalog.DEFAULT_DB
+PILOT_MANIFEST = 'bnal_pilot_manifest.json'
 
 TARGET_GROUP = 'LAP Table'
 REQUIRED_CHANNELS = ('Relative Averaged Data', 'MS_IDX')
@@ -63,11 +64,12 @@ def _group_order(label):
 
 @dataclass
 class Occurrence:
-    """1つの共有上の BNAL@<target> フォルダ（DBの1行）"""
+    """1つの共有上の BNAL@<target> フォルダ"""
     root: str
     group: str
     tdms: int | None
     last_seen: str | None
+    pilot_files: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -117,6 +119,42 @@ def load_entries(db_path=DEFAULT_DB) -> list[TargetEntry]:
     return sorted(entries.values(), key=lambda e: (e.experiment.casefold(), e.sample.casefold(), e.target.casefold()))
 
 
+def _pilot_component(name):
+    """Validate a single Windows-compatible path component read from the manifest."""
+    return (isinstance(name, str) and bool(name) and name == name.rstrip(' .')
+            and re.search(r'[\x00-\x1f<>:"/\\|?*]', name) is None
+            and re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?', name, re.I) is None)
+
+
+def load_pilot_entries(directory) -> list[TargetEntry]:
+    """Read the completed targets and exact TDMS filenames published by the test copy."""
+    root = Path(directory).resolve(strict=True)
+    data = json.loads((root / PILOT_MANIFEST).read_text(encoding='utf-8-sig'))
+    if (not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1
+            or not isinstance(data.get('targets'), list)):
+        raise ValueError('テスト結果の一覧形式を確認してください。')
+    entries, seen = [], set()
+    for row in data['targets']:
+        if not isinstance(row, dict):
+            raise ValueError('テスト結果の一覧に不正な行があります。')
+        key = tuple(row.get(field) for field in ('project', 'sample', 'target'))
+        if not all(_pilot_component(part) for part in key):
+            raise ValueError('テスト結果のプロジェクト・サンプル・target名を確認してください。')
+        normalized_key = tuple(part.casefold() for part in key)
+        files, tdms = row.get('files'), row.get('tdms')
+        if (normalized_key in seen or not isinstance(files, list) or not files or type(tdms) is not int
+                or tdms != len(files)
+                or not all(_pilot_component(name) and name.startswith('B@@') and name.lower().endswith('.tdms')
+                           for name in files)
+                or len({name.casefold() for name in files}) != tdms
+                or len({str(rack_store.measurement_key(name)).casefold() for name in files}) != tdms):
+            raise ValueError(f'テスト結果のファイル一覧を確認してください。{" / ".join(key)}')
+        seen.add(normalized_key)
+        occurrence = Occurrence(str(root), 'テスト用共有', tdms, None, tuple(files))
+        entries.append(TargetEntry(*key, [occurrence]))
+    return entries
+
+
 # ============= パス =============
 def bnal_dir(root, experiment, sample, target) -> Path:
     return Path(root) / experiment / sample / f'{sample}_10k_Sample' / 'T' / f'BNAL@{target}'
@@ -130,6 +168,13 @@ def cache_paths(group, experiment, sample, target, cache_dir=None):
     base = Path(cache_dir or CACHE_DIR) / _safe(group.replace('/', '_')) / _safe(experiment) / _safe(sample)
     stem = _safe(target)
     return base / f'{stem}.parquet', base / f'{stem}.json'
+
+
+def _occurrence_cache_paths(entry, occurrence, cache_dir):
+    if occurrence.pilot_files is not None:
+        digest = hashlib.sha256(os.fsencode(catalog.root_identity(occurrence.root))).hexdigest()
+        cache_dir = Path(cache_dir or CACHE_DIR) / '.pilot' / digest
+    return cache_paths(occurrence.group, *entry.key, cache_dir=cache_dir)
 
 
 # ============= TDMS =============
@@ -224,6 +269,25 @@ def list_tdms(folder) -> dict[str, tuple[int, float]]:
                 if e.is_file() and e.name.lower().endswith('.tdms')}
 
 
+def _list_pilot_tdms(folder, occurrence):
+    """Check the published filenames without reading other contents of the test directory."""
+    folder = folder.resolve(strict=True)
+    if not folder.is_relative_to(occurrence.root):
+        raise ValueError('テスト用共有の外を参照しているフォルダは読み込めません。')
+    pending = set(occurrence.pilot_files)
+    current = {}
+    with os.scandir(folder) as it:
+        for e in it:
+            if e.name in pending and e.is_file(follow_symlinks=False):
+                stat = e.stat(follow_symlinks=False)
+                current[e.name] = (stat.st_size, stat.st_mtime)
+                pending.remove(e.name)
+    if pending:
+        first = sorted(pending)[0]
+        raise FileNotFoundError(f'一覧にあるTDMSが {len(pending)} 件見つかりません。{first}')
+    return current
+
+
 # ============= 読み込み（キャッシュ付き） =============
 @dataclass
 class LoadResult:
@@ -271,8 +335,11 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
     progress(done, total, name): ファイルごとの進捗通知（任意）
     cancel(): True を返したら途中で止める（それまでの読み込み分はキャッシュに残す）
     """
-    data_path, meta_path = cache_paths(occurrence.group, *entry.key, cache_dir=cache_dir)
+    data_path, meta_path = _occurrence_cache_paths(entry, occurrence, cache_dir)
     cached, cached_files, current_format, cached_kind = _load_cache(data_path, meta_path)
+    if occurrence.pilot_files is not None:
+        cached_files = {name: cached_files[name] for name in occurrence.pilot_files if name in cached_files}
+        cached = cached[cached[FILE_COLUMN].isin(cached_files)]
     result = LoadResult(entry, occurrence, cached, offline=offline, old_cache=not current_format,
                         list_kind=cached_kind)
 
@@ -283,7 +350,8 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
         cached, cached_files = cached.iloc[0:0], {}
         result.old_cache = False
 
-    current = list_tdms(bnal_dir(occurrence.root, *entry.key))
+    folder = bnal_dir(occurrence.root, *entry.key)
+    current = (list_tdms(folder) if occurrence.pilot_files is None else _list_pilot_tdms(folder, occurrence))
     result.files_total = len(current)
     # 変化なし（同名・同サイズ・同更新時刻）はキャッシュを使い、それ以外を読み直す
     keep = {name for name, stat in current.items() if cached_files.get(name) == list(stat)}
@@ -292,7 +360,6 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
     files = {name: list(current[name]) for name in keep}
     result.files_cached = len(keep)
 
-    folder = bnal_dir(occurrence.root, *entry.key)
     for i, name in enumerate(todo):
         if cancel is not None and cancel():
             break
@@ -325,14 +392,16 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
 
 def cache_info(entry: TargetEntry, occurrence: Occurrence, cache_dir=None) -> tuple[int, bool] | None:
     """(キャッシュ済みファイル数, 現行形式か)。未キャッシュなら None。サーバーにはアクセスしない。"""
-    _, meta_path = cache_paths(occurrence.group, *entry.key, cache_dir=cache_dir)
+    _, meta_path = _occurrence_cache_paths(entry, occurrence, cache_dir)
     if not meta_path.exists():
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
     except (OSError, ValueError):
         return None
-    return len(meta.get('files', {})), meta.get('version', 1) == CACHE_VERSION
+    files = meta.get('files', {})
+    count = len(files) if occurrence.pilot_files is None else sum(name in files for name in occurrence.pilot_files)
+    return count, meta.get('version', 1) == CACHE_VERSION
 
 
 def cache_state(entry: TargetEntry, occurrence: Occurrence, cache_dir=None) -> int | None:
