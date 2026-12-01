@@ -241,7 +241,14 @@ class RunPanel(QWidget):
         self.button = QPushButton("▶  解析を実行")
         self.button.setObjectName("primary")
         self.bar = QProgressBar()
-        self.bar.setFormat("待機中")
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.progress_label = QLabel("待機中")
+        self.progress_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        progress_layout = QVBoxLayout()
+        progress_layout.setSpacing(3)
+        progress_layout.addWidget(self.progress_label)
+        progress_layout.addWidget(self.bar)
         row.addWidget(self.button)
         if on_send:
             send = QPushButton("＋  キューに送る")
@@ -253,7 +260,7 @@ class RunPanel(QWidget):
         self.stop.setEnabled(False)
         self.stop.clicked.connect(self._stop)
         row.addWidget(self.stop)
-        row.addWidget(self.bar, 1)
+        row.addLayout(progress_layout, 1)
         lay.addLayout(row)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
@@ -276,6 +283,8 @@ class RunPanel(QWidget):
         self.stop.setEnabled(True)
         self.cancel.clear()
         self.bar.setValue(0)
+        self.progress_label.setText("解析を準備中")
+        self.progress_label.setToolTip("")
         self.thread = QThread()
         self.worker = Worker(lambda log, progress: job(log, progress, self.cancel.is_set))
         self.worker.moveToThread(self.thread)
@@ -290,12 +299,15 @@ class RunPanel(QWidget):
 
     def _progress(self, value, text):
         self.bar.setValue(value)
-        self.bar.setFormat(f"{text}  %p%")
+        summary = f"{value}%　{text}"
+        self.progress_label.setText(summary)
+        self.progress_label.setToolTip(summary)
 
     def _done(self, outputs):
         self.button.setEnabled(True)
         self.stop.setEnabled(False)
-        self.bar.setFormat(f"{'中止' if self.cancel.is_set() else '完了'} ({len(outputs)} ファイル)")
+        self.progress_label.setText(f"{'中止' if self.cancel.is_set() else '完了'} ({len(outputs)} ファイル)")
+        self.progress_label.setToolTip("")
         if outputs:
             self.bar.setValue(100)
         if self.on_finished:
