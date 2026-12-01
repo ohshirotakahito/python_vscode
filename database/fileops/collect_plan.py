@@ -122,7 +122,13 @@ def plan_collect(rows, mains, include_partial=False, scope=None):
             notes.append(f"コピー元に重複B@@ {best['rerun']}件（同じ#番号が2つ以上。両方コピーされます）")
         base['note'] = '　'.join(notes)
         bnal, anal = distinct(best), best.get('anal_tdms')
-        if bnal is not None and anal and bnal > anal:
+        main_count = distinct(main_row) if main_row is not None else None
+        if main_count:
+            # メインにも途中までの（または超過の）B@@ がある: 同じ #番号を別の時刻で作ったものが重なり、
+            # analysis へ移すときに重複になる。どちらを使うか決めてから扱う
+            plan.append(dict(base, action='skip',
+                             reason=f"メインにも B@@ {main_count}/{main_row.get('anal_tdms') or '?'} あり（#番号が重なるため要確認）"))
+        elif bnal is not None and anal and bnal > anal:
             plan.append(dict(base, action='skip', reason='超過・要確認'))
         elif is_complete(best):
             plan.append(dict(base, action='copy', reason='完了 → メインへ'))

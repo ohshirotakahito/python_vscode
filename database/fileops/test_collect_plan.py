@@ -31,7 +31,7 @@ class PlanTest(unittest.TestCase):
 
     def test_complete_elsewhere_is_copied_and_main_complete_skipped(self):
         rows = [row('QTserver', 'a', 30), row('QDserver', 'a', 30),
-                row('QDserver', 'b', 30), row('QTserver', 'b', 10),
+                row('QDserver', 'b', 30), row('QTserver', 'b', 0),
                 row('Rackstation', 'c', 12), unstarted('d')]
         plan = {r['target']: r for r in cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'})}
         self.assertEqual((plan['a']['action'], plan['a']['reason']), ('skip', 'メインで完了済み'))
@@ -46,10 +46,19 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan['c']['action'], 'copy')
 
     def test_prefers_complete_source_and_flags_anal_difference(self):
-        rows = [row('QTserver', 't', 5, anal=31), row('Rackstation', 't', 20), row('QDserver', 't', 30)]
+        rows = [row('QTserver', 't', 0, anal=31), row('Rackstation', 't', 20), row('QDserver', 't', 30)]
         plan = cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'})[0]
-        self.assertEqual(plan['source_server'], 'QDserver')
+        self.assertEqual((plan['action'], plan['source_server']), ('copy', 'QDserver'))
         self.assertIn('ANAL数が違う', plan['note'])
+
+    def test_main_with_some_b_is_not_overwritten_by_copies(self):
+        # KUHCC26: main 26/108, Rackstation 26/26 (the same numbers); KUHCC27: main 114/113 (excess)
+        rows = [row('QTserver', 'a', 26, anal=108), row('Rackstation', 'a', 26, anal=26, share='archive'),
+                row('QTserver', 'b', 114, anal=113), row('Rackstation', 'b', 41, anal=41, share='archive')]
+        plan = {r['target']: r for r in cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'})}
+        self.assertEqual(plan['a']['action'], 'skip')
+        self.assertIn('メインにも B@@ 26/108', plan['a']['reason'])
+        self.assertIn('メインにも B@@ 114/113', plan['b']['reason'])
 
     def test_same_server_other_share_and_excess(self):
         rows = [row('QTserver', 'a', 30, share='backup'), row('QDserver', 'e', 40)]
