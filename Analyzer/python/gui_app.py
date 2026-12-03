@@ -328,17 +328,31 @@ class Eta:
     """Expected finish from the work done so far (bytes of TDMS analysed): redone on every update, so it follows
     the real speed of this run and the work added while it runs."""
 
-    def __init__(self, settle=20):
-        self.t0, self.settle = None, settle
+    def __init__(self, settle=20, window=900):
+        self.t0, self.settle, self.window = None, settle, window
+        self.points = collections.deque()  # (time, done) every few seconds over the last `window` seconds
 
     def start(self):
         if self.t0 is None:
             self.t0 = time.time()
 
+    def rate(self, done):
+        """Work per second over the last `window` seconds (the speed of the files now being analysed);
+        the whole run's average until that window has some data."""
+        now = time.time()
+        if not self.points or now - self.points[-1][0] >= 5:
+            self.points.append((now, done))
+        while len(self.points) > 2 and now - self.points[1][0] >= self.window:
+            self.points.popleft()
+        then, done_then = self.points[0]
+        if now - then >= self.settle and done > done_then:
+            return (done - done_then) / (now - then)
+        return done / max(now - self.t0, 1e-9)
+
     def text(self, done, total):
         if self.t0 is None or done <= 0 or total <= 0 or time.time() - self.t0 < self.settle:
             return "終了予定 計算中"
-        left = (time.time() - self.t0) * max(total - done, 0) / done
+        left = max(total - done, 0) / self.rate(done)
         finish = datetime.now() + timedelta(seconds=left)
         when = finish.strftime("%H:%M" if finish.date() == datetime.now().date() else "%m/%d %H:%M")
         mins = round(left / 60)
@@ -2345,6 +2359,7 @@ class ServerAnalPage(QWidget):
 # 2nd step on the analysis servers (BNAL@<target> for a list of sample x target combinations)
 # ---------------------------------------------------------------------------
 BNAL_LOG = Path(__file__).resolve().parent.parent / "logs" / "bnal_runs.csv"
+EXTRA_CHUNK = 20  # combinations added during a run that are checked at once between submissions
 BNAL_TINT = {"未確認": ui_theme.row("info"), "未計数": ui_theme.row("info"), "ANALなし": ui_theme.row("violet"),
              "未着手": ui_theme.row("danger"), "進行中": ui_theme.row("warning"), "完了": ui_theme.row("success"),
              "超過": ui_theme.row("violet"), "対象なし": ui_theme.row("neutral", 0.1)}
@@ -4290,12 +4305,14 @@ class ServerBnalPage(QWidget):
 
             def pct(extra=0):
                 return int(100 * (work["done"] + extra) / work["total"]) if work["total"] else 0
-            while batch:
-                all_pairs += batch
+
+            def plan_for(some, remaining):
+                """Check the folders of some combinations and count their pending A@@ into the work
+                (file count, %, remaining time)."""
+                all_pairs.extend(some)
                 remember([c for c in all_pairs if (self.key(c[0]), c[1]) not in removed], started)
-                remaining = {}
                 plan_start = time.perf_counter()
-                plan = check(batch, log, progress, pct, cancelled, sync_removed, removed)
+                plan = check(some, log, progress, pct, cancelled, sync_removed, removed)
                 timings["plan"] += time.perf_counter() - plan_start
                 for r, _, name, _, n_bytes in plan:
                     key = self.key(r), name
@@ -4304,8 +4321,26 @@ class ServerBnalPage(QWidget):
                         remaining[key] = count + 1, weight + n_bytes
                         work["files"] += 1
                         work["total"] += n_bytes
+                return plan
+
+            def take_extra(remaining):
+                """Combinations added in (4) while this run goes: checked right away, a few at a time, and queued
+                after the current ones, so the file count and the remaining time include them at once."""
+                with ctx["lock"]:
+                    if cancelled() or not ctx["extra"]:
+                        return []
+                    some, ctx["extra"] = ctx["extra"][:EXTRA_CHUNK], ctx["extra"][EXTRA_CHUNK:]
+                    waiting = len(ctx["extra"])
+                plan = plan_for(some, remaining)
+                log(f"＋ 追加の {len(some)} 組を確認しました：未解析 {len(plan)} ファイルを今の解析の後に加えます"
+                    + (f"（確認待ち {waiting} 組）" if waiting else ""))
+                return plan
+
+            while batch:
+                remaining = {}
+                plan = plan_for(batch, remaining)
                 out_batch, failed_batch = analyse(plan, log, progress, cancelled, eta, work, pct,
-                                                  remaining, sync_removed, touched)
+                                                  remaining, sync_removed, touched, take_extra)
                 outs += out_batch
                 failed += failed_batch
                 with ctx["lock"]:
@@ -4363,14 +4398,17 @@ class ServerBnalPage(QWidget):
                     plan.append((r, t, name, a, sizes[a]))
             return plan
 
-        def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched):
+        def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched, take_extra):
             """Run the plan in parallel processes (second_step_io.worker_count), one A@@ x target per task.
             Tasks go out in A@@ order so each process reuses the A@@ it loaded for the next targets."""
             outs, failed = [], 0
-            by_input = {}
-            for entry in plan:
-                by_input.setdefault(entry[3], []).append(entry)
-            ordered = iter([entry for entries in by_input.values() for entry in entries])
+
+            def by_input(entries):
+                groups = {}
+                for entry in entries:
+                    groups.setdefault(entry[3], []).append(entry)
+                return [entry for group in groups.values() for entry in group]
+            queue = collections.deque(by_input(plan))
             n_workers = second_step_io.worker_count()
             in_flight = {}  # future -> (r, t, key, name, a, n_bytes, t0, row)
             busy = {}  # key -> tasks in flight
@@ -4406,7 +4444,8 @@ class ServerBnalPage(QWidget):
                 status()
 
             def submit_next(pool):
-                for r, t, name, a, n_bytes in ordered:
+                while queue:
+                    r, t, name, a, n_bytes = queue.popleft()
                     key = self.key(r), name
                     sync_removed(remaining)
                     with ctx["lock"]:
@@ -4485,16 +4524,19 @@ class ServerBnalPage(QWidget):
             context = multiprocessing.get_context("spawn")
             with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=context) as pool:
                 log(f"  {n_workers} 並列で解析します")
-                exhausted, stopping = False, False
+                broken, stopping = False, False
                 while True:
-                    while not (exhausted or stopping) and len(in_flight) < 2 * n_workers:
+                    if not (broken or stopping or cancelled()):
+                        queue.extend(by_input(take_extra(remaining)))
+                    while not (broken or stopping) and len(in_flight) < 2 * n_workers:
                         if cancelled():
                             break
                         try:
-                            exhausted = not submit_next(pool)
+                            if not submit_next(pool):
+                                break
                         except concurrent.futures.BrokenExecutor as e:
                             log(f"✖ 解析プロセスが止まりました: {e}")
-                            exhausted = True
+                            broken = True
                     if cancelled() and not stopping:
                         stopping = True
                         log("■ 中止しました（解析中のファイルが終わるのを待っています）")
