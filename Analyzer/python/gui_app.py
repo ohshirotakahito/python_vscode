@@ -2,6 +2,7 @@
 
 Run:  python gui_app.py
 """
+import collections
 import concurrent.futures
 import csv
 import multiprocessing
@@ -4381,11 +4382,28 @@ class ServerBnalPage(QWidget):
                     return "checked"
                 return "running" if remaining.get(key, (0, 0))[0] or busy.get(key) else "pending"
 
-            def show(name, a):
+            recent = collections.deque()  # (finished at, seconds in its process) of the files of the last 5 min
+
+            def speed():
+                """Files per second over the last 5 minutes, as seconds per file (all processes together)
+                and seconds one process spent on a file."""
+                now = time.perf_counter()
+                while recent and now - recent[0][0] > 300:
+                    recent.popleft()
+                if len(recent) < 2:
+                    return f"{n_workers} 並列"
+                span = max(now - recent[0][0], 1.0)
+                each = sum(sec for _, sec in recent) / len(recent)
+                return f"{span / len(recent):.2f} 秒/ファイル（1件 {each:.1f} 秒 × {n_workers} 並列・直近5分）"
+
+            def status():
                 forecast = eta.text(work["done"], work["total"])
                 live.set_eta(forecast)
+                progress(pct(), f"{last['text']}　{speed()}　{forecast}")
+
+            def show(name, a):
                 last["text"] = f"{work['started']}/{work['files']} {name}  {a.name[:40]}"
-                progress(pct(), f"{last['text']}　（{n_workers} 並列）　{forecast}")
+                status()
 
             def submit_next(pool):
                 for r, t, name, a, n_bytes in ordered:
@@ -4453,6 +4471,7 @@ class ServerBnalPage(QWidget):
                     return
                 for part, seconds in spent.items():
                     timings[part] += seconds
+                recent.append((time.perf_counter(), sum(spent.values())))
                 counts[key] += 1
                 made[key] = made.get(key, 0) + 1
                 live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
@@ -4490,9 +4509,7 @@ class ServerBnalPage(QWidget):
                     for future in done:
                         collect(future)
                     if not done and last["text"]:
-                        forecast = eta.text(work["done"], work["total"])
-                        live.set_eta(forecast)
-                        progress(pct(), f"{last['text']}　（{n_workers} 並列）　{forecast}")
+                        status()
             return outs, failed
 
         def finish(pairs, refresh, outs, failed, n_files, started, log, cancelled):
