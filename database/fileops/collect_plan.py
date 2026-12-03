@@ -59,26 +59,71 @@ def _done_text(row):
 
 
 def default_mains(rows):
-    """サンプルごとのメインサーバーの初期値: BNAL TDMS が最も多いサーバー（同数なら名前順）。"""
-    totals = defaultdict(lambda: defaultdict(int))
+    """サンプルごとのメインサーバーの初期値: analysis 共有の ANAL が最も多いサーバー（解析ファイルが揃っている所）。
+
+    同じなら BNAL（#番号）が多いサーバー、それも同じなら名前順。"""
+    anal = defaultdict(lambda: defaultdict(int))
+    bnal = defaultdict(lambda: defaultdict(int))
     for occurrences in _occurrences(rows).values():
         for row in occurrences:
             if row['server']:
-                totals[(row['experiment'], row['sample'])][row['server']] += distinct(row) or 0
-    return {key: sorted(by_server.items(), key=lambda item: (-item[1], item[0]))[0][0]
-            for key, by_server in totals.items()}
+                key = row['experiment'], row['sample']
+                if row['share'].casefold() == MAIN_SHARE:
+                    anal[key][row['server']] = max(anal[key][row['server']], row.get('anal_tdms') or 0)
+                bnal[key][row['server']] += distinct(row) or 0
+    return {key: sorted(by_server, key=lambda s: (-anal[key].get(s, 0), -by_server[s], s))[0]
+            for key, by_server in bnal.items()}
 
 
-def plan_collect(rows, mains, include_partial=False, scope=None):
+def anal_by_share(samples):
+    """(experiment, sample, server) -> ANAL (+ANAL/stocked) of that server's analysis share, from rack_samples rows."""
+    out = {}
+    for r in samples:
+        server, share = split_root(r.get('root'))
+        if server and share.casefold() == MAIN_SHARE and r.get('anal_tdms') is not None:
+            out[(r['experiment'], r['sample'], server)] = r['anal_tdms'] + (r.get('anal_stocked_tdms') or 0)
+    return out
+
+
+def overall_main(rows, keys=None, anal=None):
+    """One main server for every shown sample: the one whose analysis share holds the most ANAL in all
+    (解析ファイルが最も集まっている所; anal = anal_by_share()), then the most finished targets, then the name.
+    keys limits the samples ((experiment, sample)). None when nothing is found."""
+    keys = keys if keys is not None else {(r['experiment'], r['sample']) for r in rows}
+    total = defaultdict(int)
+    for (experiment, sample, server), count in (anal or {}).items():
+        if (experiment, sample) in keys:
+            total[server] += count
+    finished = defaultdict(set)
+    for occurrences in _occurrences(rows).values():
+        for row in occurrences:
+            key = row['experiment'], row['sample']
+            if row['server'] and key in keys:
+                total.setdefault(row['server'], 0)
+                if is_complete(row):
+                    finished[row['server']].add((key, row['target']))
+    if not total:
+        return None
+    return sorted(total, key=lambda s: (-total[s], -len(finished[s]), s))[0]
+
+
+def plan_collect(rows, mains, include_partial=False, scope=None, anal=None, in_progress=()):
     """BNAL@ ごとの予定行。
 
     mains: (experiment, sample) -> メインサーバー名。
     scope: 対象を絞る述語 f(experiment, sample, target)（None は全部）。
+    anal: anal_by_share() の結果（保存済みのサンプル情報）。あれば、メインの analysis にそのサンプルが無いときは送らない。
+    in_progress: File Ops の同期・移動タスクに入っている (experiment, sample, target)。二重に送らない。
     戻り値の各行: action='copy'（コピー予定）または 'skip'（理由つき）。"""
     order = {}
     for row in rows:
         order.setdefault((row['experiment'], row['sample'], row['target']), len(order))
     found = _occurrences(rows)
+    share_anal = dict(anal or {})   # (experiment, sample, server) -> ANAL of its analysis share
+    for occurrences in found.values():
+        for o in occurrences:
+            if o['server'] and o['share'].casefold() == MAIN_SHARE and o.get('anal_tdms'):
+                share_anal.setdefault((o['experiment'], o['sample'], o['server']), o['anal_tdms'])
     plan = []
     for key in sorted(order, key=order.get):
         experiment, sample, target = key
@@ -86,6 +131,11 @@ def plan_collect(rows, mains, include_partial=False, scope=None):
             continue
         main = mains.get((experiment, sample))
         occurrences = found.get(key, [])
+        if key in in_progress:
+            plan.append(dict(experiment=experiment, sample=sample, target=target, main=main or '', source='',
+                             source_server='', source_share='', bnal=None, anal=None, note='', action='skip',
+                             reason='タスク進行中（File Ops の同期・移動）'))
+            continue
         base = dict(experiment=experiment, sample=sample, target=target, main=main or '',
                     source='', source_server='', source_share='', bnal=None, anal=None, note='')
         if main is None:
@@ -105,6 +155,9 @@ def plan_collect(rows, mains, include_partial=False, scope=None):
         if not occurrences:
             plan.append(dict(base, action='skip', reason='未着手'))
             continue
+        if anal is not None and not share_anal.get((experiment, sample, main)):
+            plan.append(dict(base, action='skip', reason=f'メインの analysis にこのサンプルの ANAL が無い（{main}）'))
+            continue
         movable = [o for o in others if o['server']]
         if not movable:
             reason = ('メインの別共有にあり（同じサーバー内で移動）' if same_server
@@ -115,15 +168,24 @@ def plan_collect(rows, mains, include_partial=False, scope=None):
         base.update(source=f"{best['server']}/{best['share']}", source_server=best['server'],
                     source_share=best['share'], bnal=distinct(best), anal=best.get('anal_tdms'))
         notes = []
-        if main_row is not None and main_row.get('anal_tdms') and best.get('anal_tdms') \
-                and main_row['anal_tdms'] != best['anal_tdms']:
-            notes.append(f"ANAL数が違う（元 {best['anal_tdms']} / メイン {main_row['anal_tdms']}）")
+        main_anal_count = share_anal.get((experiment, sample, main))
+        if main_anal_count and best.get('anal_tdms') and main_anal_count != best['anal_tdms']:
+            notes.append(f"ANAL数が違う（元 {best['anal_tdms']} / メイン {main_anal_count}）")
         if best.get('rerun'):
             notes.append(f"コピー元に重複B@@ {best['rerun']}件（同じ#番号が2つ以上。両方コピーされます）")
         base['note'] = '　'.join(notes)
         bnal, anal = distinct(best), best.get('anal_tdms')
         main_count = distinct(main_row) if main_row is not None else None
-        if main_count:
+        main_anal = share_anal.get((experiment, sample, main))
+        if main_count and bnal is not None and main_count >= bnal:
+            # メインにコピー元と同じ数以上の B@@ がある（集めた後）: 足りない番号はメインで BNAL を解析する
+            plan.append(dict(base, action='skip',
+                             reason=f"メインに集約済み（{main_count}/{main_row.get('anal_tdms') or main_anal or '?'}・足りない番号はメインで BNAL）"))
+        elif main_anal and anal and anal > main_anal:
+            # コピー元の ANAL の方が多い: メインの ANAL に無い #番号の B@@ ができる（メインの選び方を確認）
+            plan.append(dict(base, action='skip',
+                             reason=f'コピー元の ANAL の方が多い（元 {anal} / メイン {main_anal}）：メインを確認'))
+        elif main_count:
             # メインにも途中までの（または超過の）B@@ がある: 同じ #番号を別の時刻で作ったものが重なり、
             # analysis へ移すときに重複になる。どちらを使うか決めてから扱う
             plan.append(dict(base, action='skip',

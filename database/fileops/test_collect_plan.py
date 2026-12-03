@@ -51,14 +51,63 @@ class PlanTest(unittest.TestCase):
         self.assertEqual((plan['action'], plan['source_server']), ('copy', 'QDserver'))
         self.assertIn('ANAL数が違う', plan['note'])
 
+    def test_overall_main_is_one_server_for_every_sample(self):
+        rows = [row('QTserver', 'a', 30), row('QTserver', 'b', 30, sample='KSN2'), row('QTserver', 'c', 30, sample='KSN2'),
+                row('QDserver', 'a', 30, sample='KSN3'), row('Rackstation', 'a', 30, share='archive', sample='KSN2')]
+        self.assertEqual(cp.overall_main(rows), 'QTserver')   # most finished targets when ANAL is not known
+        self.assertEqual(cp.overall_main(rows, {('Kumamoto', 'KSN3')}), 'QDserver')
+        # with the saved ANAL: QD analysis holds more ANAL in all, although QT finished more targets
+        anal = {('Kumamoto', 'KSN1', 'QTserver'): 30, ('Kumamoto', 'KSN2', 'QTserver'): 30,
+                ('Kumamoto', 'KSN1', 'QDserver'): 50, ('Kumamoto', 'KSN2', 'QDserver'): 40}
+        self.assertEqual(cp.overall_main(rows, None, anal), 'QDserver')
+
+    def test_main_without_the_sample_is_not_sent(self):
+        rows = [row('QDserver', 'a', 30), row('QTserver', 'z', 30, sample='KSN2')]
+        samples = [dict(root='\\\\QDserver\\analysis\\', experiment='Kumamoto', sample='KSN1', anal_tdms=30),
+                   dict(root='\\\\QTserver\\analysis\\', experiment='Kumamoto', sample='KSN2', anal_tdms=30)]
+        anal = cp.anal_by_share(samples)
+        self.assertEqual(anal[('Kumamoto', 'KSN1', 'QDserver')], 30)
+        plan = cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'}, anal=anal)
+        self.assertIn('ANAL が無い', plan[0]['reason'])
+        # with the saved ANAL the main's count is known even without any BNAL@ there
+        samples.append(dict(root='\\\\QTserver\\analysis\\', experiment='Kumamoto', sample='KSN1', anal_tdms=30))
+        plan = cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'}, anal=cp.anal_by_share(samples))
+        self.assertEqual(plan[0]['action'], 'copy')
+
+    def test_default_main_is_the_server_with_most_anal(self):
+        # KUHCC33: QD analysis has ANAL 219 but more BNAL@; QT analysis has the full ANAL 365
+        rows = [row('QDserver', f't{i}', 219, anal=219) for i in range(10)] + \
+               [row('QTserver', 'a', 365, anal=365)]
+        self.assertEqual(cp.default_mains(rows), {('Kumamoto', 'KSN1'): 'QTserver'})
+
+    def test_source_with_more_anal_than_the_main_is_held_back(self):
+        # main QD (ANAL 219, empty BNAL@a) <- QT 365/365 would leave B@@ for numbers QD's ANAL lacks
+        rows = [row('QDserver', 'a', 0, anal=219), row('QTserver', 'a', 365, anal=365),
+                row('QDserver', 'b', 219, anal=219), row('QTserver', 'c', 365, anal=365)]
+        plan = {r['target']: r for r in cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QDserver'})}
+        self.assertEqual(plan['a']['action'], 'skip')
+        self.assertIn('コピー元の ANAL の方が多い（元 365 / メイン 219）', plan['a']['reason'])
+        self.assertIn('コピー元の ANAL の方が多い', plan['c']['reason'])   # main has no BNAL@c folder
+
     def test_main_with_some_b_is_not_overwritten_by_copies(self):
         # KUHCC26: main 26/108, Rackstation 26/26 (the same numbers); KUHCC27: main 114/113 (excess)
         rows = [row('QTserver', 'a', 26, anal=108), row('Rackstation', 'a', 26, anal=26, share='archive'),
                 row('QTserver', 'b', 114, anal=113), row('Rackstation', 'b', 41, anal=41, share='archive')]
         plan = {r['target']: r for r in cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'})}
         self.assertEqual(plan['a']['action'], 'skip')
-        self.assertIn('メインにも B@@ 26/108', plan['a']['reason'])
-        self.assertIn('メインにも B@@ 114/113', plan['b']['reason'])
+        self.assertIn('メインに集約済み（26/108', plan['a']['reason'])      # the same 26 numbers are there already
+        self.assertIn('メインに集約済み（114/113', plan['b']['reason'])
+        # the main has fewer than the source: a mix of numbers, decide by hand
+        rows = [row('QTserver', 'c', 10, anal=30), row('QDserver', 'c', 30)]
+        plan = cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'})[0]
+        self.assertIn('メインにも B@@ 10/30', plan['reason'])
+
+    def test_targets_in_a_running_task_are_not_sent_twice(self):
+        rows = [row('QDserver', 'a', 30), row('QDserver', 'b', 30), row('QTserver', 'z', 30)]
+        plan = {r['target']: r for r in cp.plan_collect(rows, {('Kumamoto', 'KSN1'): 'QTserver'},
+                                                         in_progress={('Kumamoto', 'KSN1', 'a')})}
+        self.assertEqual((plan['a']['action'], plan['b']['action']), ('skip', 'copy'))
+        self.assertIn('タスク進行中', plan['a']['reason'])
 
     def test_same_server_other_share_and_excess(self):
         rows = [row('QTserver', 'a', 30, share='backup'), row('QDserver', 'e', 40)]

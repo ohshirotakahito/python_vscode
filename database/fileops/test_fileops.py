@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -130,10 +131,23 @@ class AppTests(unittest.TestCase):
             self.assertEqual(progress[-1]['skipped'], 1)
             self.assertEqual((dest / 'existing.tdms').read_bytes(), b'keep')
             (source / 'failure.tdms').write_bytes(b'content')
-            with patch.object(jobs.shutil, 'copymode', side_effect=PermissionError('denied')), contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(jobs, '_copy_file', side_effect=PermissionError('denied')), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(PermissionError):
                     jobs.copy_with_progress([(str(source), str(dest), '.tdms')])
             self.assertFalse((dest / 'failure.tdms').exists())
+            self.assertFalse(list(dest.glob('*.part')))
+            # ShareSync takes the temporary file away once; the next try copies it
+            real, calls = jobs._copy_file, []
+
+            def flaky(src, dst):
+                real(src, dst)
+                calls.append(dst)
+                if len(calls) == 1:
+                    os.remove(dst)
+            with patch.object(jobs, '_copy_file', side_effect=flaky), patch.object(jobs.time, 'sleep'), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                jobs.copy_with_progress([(str(source), str(dest), '.tdms')])
+            self.assertEqual(((dest / 'failure.tdms').read_bytes(), len(calls)), (b'content', 2))
             self.assertFalse(list(dest.glob('*.part')))
         window = make_window()
         try:
@@ -349,7 +363,7 @@ class AppTests(unittest.TestCase):
     def test_gui_preview_gate(self):
         window = make_window()
         try:
-            self.assertEqual(len(window.tabs.tabs()), 4)
+            self.assertEqual(len(window.tabs.tabs()), 5)   # コピー・同期と移動・サンプル名・名前変更・フォルダ作成
             fields = window.fields['rename']
             fields['root'].set('C:/fixture')
             fields['old'].set('old')

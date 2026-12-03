@@ -62,8 +62,30 @@ def format_file_size(size):
         value /= 1024
 
 
+COPY_WORKERS = 3   # 同時にコピーするファイル数（サーバー 1 台あたりの同時アクセスの目安 3 まで）
+
+
+def _copy_file(source, target):
+    """Copy one file without overwriting.
+
+    Windows: CopyFileW. Between two shares of the same NAS the SMB server can copy by itself (the data does
+    not go through this PC); measured 3-4 times faster than reading and writing here, ~10 times with 3 at once."""
+    if os.name == 'nt':
+        import ctypes
+        if not ctypes.windll.kernel32.CopyFileW(str(source), str(target), True):
+            raise ctypes.WinError()
+    else:
+        if os.path.exists(target):
+            raise FileExistsError(errno.EEXIST, 'コピー先に同名があります', target)
+        shutil.copyfile(source, target)
+
+
 def copy_with_progress(plans):
-    """一時ファイルへ分割転送し、転送バイト数をGUIへ通知する。"""
+    """一時ファイルへコピーしてから正式名にし（上書きしない）、件数と転送バイト数をGUIへ通知する。
+
+    COPY_WORKERS 本を同時に進める。中止はファイルの切れ目で効く（コピー中のファイルは終わるまで待つ）。"""
+    import threading
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     files = []
     skipped = 0
     for source, destination, extension in plans:
@@ -80,6 +102,7 @@ def copy_with_progress(plans):
     done = completed = copied = 0
     started = time.monotonic()
     last = started
+    lock = threading.Lock()
 
     def report(force=False):
         nonlocal last
@@ -89,49 +112,87 @@ def copy_with_progress(plans):
                   count=len(files), skipped=skipped, elapsed=now-started)), flush=True)
             last = now
 
-    report(True)
-    for source, target, size in files:
-        check_cancel()
-        if os.path.exists(target):
-            total -= size
-            completed += 1
-            skipped += 1
-            report(True)
-            continue
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        temporary = None
-        transferred = 0
+    def arrived(target, size):
         try:
-            with open(source, 'rb') as reader, tempfile.NamedTemporaryFile(
-                    dir=os.path.dirname(target), prefix='.fileops-', suffix='.part', delete=False) as writer:
-                temporary = writer.name
-                while True:
-                    check_cancel()
-                    chunk = reader.read(4 * 1024 * 1024)
-                    if not chunk:
-                        break
-                    writer.write(chunk)
-                    transferred += len(chunk)
-                    done += len(chunk)
-                    report()
-            total += transferred - size
-            shutil.copymode(source, temporary)
+            return os.path.getsize(target) == size
+        except OSError:
+            return False
+
+    def attempt(source, target, size):
+        if os.path.exists(target):
+            return False, None
+        with lock:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+        temporary = os.path.join(os.path.dirname(target), f'.fileops-{os.urandom(4).hex()}-{os.path.basename(target)}.part')
+        try:
+            _copy_file(source, temporary)
+            if os.path.getsize(temporary) != size:
+                raise OSError(errno.EIO, 'コピー後のサイズが一致しません', temporary)
             # Windowsのrenameは既存の宛先を上書きしない。
             if os.path.exists(target):
-                skipped += 1
-            else:
-                try:
-                    os.rename(temporary, target)
-                except FileExistsError:
-                    skipped += 1
-                else:
-                    copied += 1
-                    print(f'コピー完了: {target}')
+                return False, None
+            try:
+                os.rename(temporary, target)
+            except FileExistsError:
+                return False, None
+            return True, f'コピー完了: {target}'
         finally:
-            if temporary and os.path.exists(temporary):
-                os.unlink(temporary)
-        completed += 1
-        report(True)
+            try:
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            except OSError:
+                pass
+
+    def one(source, target, size):
+        """Returns (copied?, message).
+
+        On a sync share (Synology ShareSync) the sync service can pick up the temporary file and it may vanish
+        between the copy and the rename (FileNotFoundError on the .part). Then: if the file is already there under
+        its own name with the right size, it counts as copied; otherwise try again (3 times in all)."""
+        for tries in range(3):
+            try:
+                return attempt(source, target, size)
+            except FileNotFoundError:
+                if not os.path.exists(source):
+                    raise
+                if arrived(target, size):
+                    return True, f'コピー完了: {target}'
+                if tries == 2:
+                    raise
+                time.sleep(1 + tries * 2)
+
+    report(True)
+    pending = iter(files)
+    running = {}
+    with ThreadPoolExecutor(max_workers=COPY_WORKERS) as pool:
+        def submit():
+            item = next(pending, None)
+            if item is not None:
+                running[pool.submit(one, *item)] = item
+        try:
+            for _ in range(COPY_WORKERS):
+                submit()
+            while running:
+                finished, _ = wait(running, timeout=0.25, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    _, _, size = running.pop(future)
+                    ok, message = future.result()      # an error stops the copy (the rest is not started)
+                    completed += 1
+                    if ok:
+                        copied += 1
+                        done += size
+                        print(message)
+                    else:
+                        skipped += 1
+                        total -= size
+                    report(True)
+                    check_cancel()
+                    submit()
+                report()
+        except BaseException:
+            for future in running:
+                future.cancel()
+            raise
     report(True)
     print(f'コピーしたファイル: {copied}件 / スキップ: {skipped}件')
 

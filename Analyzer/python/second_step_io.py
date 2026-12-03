@@ -191,6 +191,28 @@ def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source
     return out, results
 
 
+_WORKER_SOURCE = None  # the A@@ loaded last in this worker process, reused for the next targets of the same file
+
+
+def worker_count():
+    """Processes for parallel BNAL: half the logical CPUs (leaves room for the GUI and the server I/O), max 12."""
+    return max(1, min(12, (os.cpu_count() or 2) // 2))
+
+
+def process_in_worker(a_path, cond, out_dir):
+    """One A@@ x target in a pool process (picklable in and out): (B@@ path, long signals, MAX Right Read, timings)."""
+    global _WORKER_SOURCE
+    timings = dict(read=0.0, calculate=0.0, save=0.0)
+    if _WORKER_SOURCE is None or _WORKER_SOURCE.path != Path(a_path):
+        _WORKER_SOURCE = None
+        start = time.perf_counter()
+        _WORKER_SOURCE = BnalInput(a_path)
+        timings["read"] += time.perf_counter() - start
+    out, res = process_file(a_path, cond, out_dir, False, source=_WORKER_SOURCE, timings=timings)
+    br = res["BR Table"].iloc[0]
+    return str(out), int(br["Long Signal Number # [n]"]), int(br["MAX Right Read # [n]"]), timings
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("path", help="A@@ file (1st step result) or a folder of them")

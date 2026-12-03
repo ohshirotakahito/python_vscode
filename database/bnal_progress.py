@@ -1324,7 +1324,11 @@ def create_panel(parent, window):
         show_cleanup(parent, window, rows, title, after_moves)
 
     def open_collect(experiment, sample, column, grouped):
-        """「メインサーバーへ集める」: 表示中の明細から予定を作り、⑤ File Ops のファイルコピーへ渡す。"""
+        """「メインサーバーへ集める」: 表示中の明細から予定を作り、⑤ File Ops のファイルコピーへ渡す。
+
+        開くたびに DB を読み直して表示し直す（③ で集めた後の件数を使う。サーバーには接続しない）。"""
+        if detail_rows:
+            show()
         rows = list(detail_rows.values())
         if not rows:
             messagebox.showinfo('メインサーバーへ集める', 'サンプルを選択し、「進捗を表示」を押してください。', parent=window)
@@ -1332,9 +1336,18 @@ def create_panel(parent, window):
         scope, title = map_scope(experiment, sample, column, grouped)
         try:
             from .fileops.collect_view import show_collect
+            from .fileops.collect_plan import anal_by_share
+            from .fileops.collect_tasks import TaskStore
         except ImportError:
             from fileops.collect_view import show_collect
-        show_collect(window, rows, parent.send_to_fileops, scope, title)
+            from fileops.collect_plan import anal_by_share
+            from fileops.collect_tasks import TaskStore
+        try:
+            tasks = TaskStore().load()['tasks']
+        except (OSError, ValueError):
+            tasks = []
+        in_progress = {(t['experiment'], sample, folder[len('BNAL@'):]) for t in tasks for sample, folder in t['pairs']}
+        show_collect(window, rows, parent.send_to_fileops, scope, title, anal_by_share(saved['samples']), in_progress)
 
     read_only = getattr(parent, 'read_only', False)
     set_map = create_map_view(map_tab, jump, None if read_only else open_pilot,

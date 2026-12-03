@@ -46,6 +46,17 @@ class FileOpsPanel(ttk.Frame):
         self.paned = paned
         self.queue_jobs, self.queue_index, self.queue_done = [], 0, {}
         self.queue_bar = None
+        self.copy_ready = None        # (入力の signature, 予定の要約): 今の入力で「コピー予定を確認」が済んでいる
+        self.preview_counts = {}
+        style = ttk.Style(self)
+        for name, hue in (('FileOpsNext.TButton', ui_theme._ROW_HUES['info']),
+                          ('FileOpsGo.TButton', ui_theme._ROW_HUES['success'])):
+            fill = ui_theme.mix(ui_theme.PANEL, hue, 0.55)
+            style.configure(name, background=fill, lightcolor=fill, darkcolor=fill, foreground='#ffffff',
+                            bordercolor=hue, font=(ui_theme.UI_BOLD, 11), padding=(14, 6))
+            style.map(name, background=[('disabled', ui_theme.PANEL), ('active', ui_theme.mix(ui_theme.PANEL, hue, 0.7))],
+                      lightcolor=[('disabled', ui_theme.PANEL)], darkcolor=[('disabled', ui_theme.PANEL)],
+                      foreground=[('disabled', ui_theme.DIM)])
         self.tabs = ttk.Notebook(paned)
         bottom = ttk.Frame(paned)
         paned.add(self.tabs, weight=3)
@@ -60,6 +71,7 @@ class FileOpsPanel(ttk.Frame):
             self.after_idle(lambda: paned.sashpos(0, tab_bar + frames[0].winfo_reqheight() + 4))
         paned.bind('<Map>', place_sash)
         self.copy_tab()
+        self.task_tab()
         self.sample_rename_tab()
         # ANAL・BNAL・Data（T ⇄ T/stocked）の整理は、シグナル解析の ANAL（サーバー）・BNAL（サーバー）の
         # 「現状」と「整理の履歴…」にある（記録は database/file_logs の anal_logs・bnal_logs・t_stock_logs）
@@ -111,10 +123,13 @@ class FileOpsPanel(ttk.Frame):
         ttk.Label(frame, text=note, wraplength=1100).grid(row=row, column=0, columnspan=3, sticky='w', pady=6)
         bar = ttk.Frame(frame)
         bar.grid(row=row + 1, column=0, columnspan=3, sticky='w')
+        made = []
         for label, command in pairs:
             button = ttk.Button(bar, text=label, command=command)
             button.pack(side='left', padx=(0, 8))
             self.buttons.append(button)
+            made.append(button)
+        return made
 
     def shared(self, frame, group):
         server = self.field(frame, group, 'server', 'サーバー名', 'Rackstation', values=COPY_SERVERS)
@@ -129,74 +144,125 @@ class FileOpsPanel(ttk.Frame):
 
     def copy_tab(self):
         f = self.tab('copy', 'ファイルコピー')
-        server = self.field(f, 'copy', 'server', 'コピー元サーバー', 'Rackstation', values=COPY_SERVERS)
-        self.field(f, 'copy', 'share', 'コピー元共有フォルダ', 'analysis',
-                   browse=lambda: self.select_copy_folder('share'))
-        self.field(f, 'copy', 'experiment', 'プロジェクトフォルダ名',
-                   browse=lambda: self.select_copy_folder('experiment'))
-        self.field(f, 'copy', 'samples', 'サンプル名（カンマ区切り）',
-                   browse=lambda: self.select_copy_folder('samples'))
+        fields = self.fields['copy']
+        # 横に 3 つのまとまり（コピー元・コピー先・データ区分）を並べて縦を詰める。下の状態・ログに高さを残すため
+        top = ttk.Frame(f)
+        top.grid(row=0, column=0, columnspan=3, sticky='ew')
+        for col, weight in ((0, 5), (1, 3), (2, 2)):
+            top.columnconfigure(col, weight=weight, uniform='copy')
+        src = ttk.LabelFrame(top, text='コピー元', padding=(8, 4))
+        dst = ttk.LabelFrame(top, text='コピー先（コピー元サーバー上の同期用共有）', padding=(8, 4))
+        kind = ttk.LabelFrame(top, text='データ', padding=(8, 4))
+        for col, box in enumerate((src, dst, kind)):
+            box.grid(row=0, column=col, sticky='nsew', padx=(0 if col == 0 else 6, 0))
+            box.columnconfigure(1, weight=1)
+
+        def put(box, row, key, label, default='', values=None, browse=None):
+            var = tk.StringVar(value=default)
+            fields[key] = var
+            ttk.Label(box, text=label).grid(row=row, column=0, sticky='w', padx=(0, 8), pady=2)
+            widget = (ttk.Combobox(box, textvariable=var, values=values, state='readonly', width=14)
+                      if values else ttk.Entry(box, textvariable=var, width=14))
+            widget.grid(row=row, column=1, sticky='ew', pady=2)
+            if browse:
+                ttk.Button(box, text='一覧…', command=browse).grid(row=row, column=2, padx=(4, 0))
+            return widget
+
+        server = put(src, 0, 'server', 'サーバー', 'Rackstation', values=COPY_SERVERS)
+        put(src, 1, 'share', '共有フォルダ', 'analysis', browse=lambda: self.select_copy_folder('share'))
+        put(src, 2, 'experiment', 'プロジェクト', browse=lambda: self.select_copy_folder('experiment'))
+        put(src, 3, 'samples', 'サンプル（カンマ区切り）', browse=lambda: self.select_copy_folder('samples'))
         server.bind('<<ComboboxSelected>>', self.copy_server_changed)
-        self.fields['copy']['share'].trace_add(
-            'write', lambda *_: self.fields['copy']['experiment'].set(''))
-        self.dest_server_box = self.field(f, 'copy', 'dest_server', '同期先サーバー', 'QTserver',
-                                          values=COPY_SERVERS[1:])
-        mode = self.field(f, 'copy', 'destination_mode', 'コピー先共有名の指定方法', '自動入力',
-                          values=('自動入力', '直接入力'))
-        self.destination_entry = self.field(f, 'copy', 'destination', 'コピー先共有名', 'RT_server')
+        fields['share'].trace_add('write', lambda *_: fields['experiment'].set(''))
+        self.dest_server_box = put(dst, 0, 'dest_server', '同期先サーバー', 'QTserver', values=COPY_SERVERS[1:])
+        mode = put(dst, 1, 'destination_mode', '共有名の指定', '自動入力', values=('自動入力', '直接入力'))
+        self.destination_entry = put(dst, 2, 'destination', '同期用共有名', 'RT_server')
         self.dest_server_box.bind('<<ComboboxSelected>>', self.update_copy_destination)
         mode.bind('<<ComboboxSelected>>', self.update_copy_destination)
         self.update_copy_destination()
-        frequency = self.field(f, 'copy', 'frequency', 'サンプリング周波数', '10kHz', values=('10kHz', '100kHz'))
-        sample_kind = self.field(f, 'copy', 'sample_kind', 'データ区分', 'Sample', values=('Sample', 'Blank'))
-        suffix = self.field(f, 'copy', 'suffix', 'サンプル接尾辞（自動）', '_10k_Sample')
+        frequency = put(kind, 0, 'frequency', '周波数', '10kHz', values=('10kHz', '100kHz'))
+        sample_kind = put(kind, 1, 'sample_kind', '区分', 'Sample', values=('Sample', 'Blank'))
+        suffix = put(kind, 2, 'suffix', '接尾辞（自動）', '_10k_Sample')
         suffix.configure(state='readonly')
+
         def update_suffix(_event=None):
-            fields = self.fields['copy']
             fields['suffix'].set('_' + fields['frequency'].get().replace('Hz', '') + '_' + fields['sample_kind'].get())
         frequency.bind('<<ComboboxSelected>>', update_suffix)
         sample_kind.bind('<<ComboboxSelected>>', update_suffix)
-        for key, label, _, _ in COPY_TARGETS:
-            row = len(self.fields['copy'])
+
+        # コピー対象（左）と BNAL@ の選択（右）を 1 段に
+        middle = ttk.Frame(f)
+        middle.grid(row=1, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+        middle.columnconfigure(1, weight=1)
+        targets = ttk.LabelFrame(middle, text='コピー対象（複数可）', padding=(8, 4))
+        targets.grid(row=0, column=0, sticky='nsew')
+        for index, (key, label, _, _) in enumerate(COPY_TARGETS):
             var = tk.BooleanVar(value=key == 'anal')
-            self.fields['copy']['target_' + key] = var
-            if key == 'text':
-                ttk.Label(f, text='コピー対象（複数選択可）').grid(row=row, column=0, sticky='w')
-            ttk.Checkbutton(f, text=label, variable=var).grid(row=row, column=1, sticky='w')
-        row = len(self.fields['copy'])
-        self.fields['copy']['bnal_mode'] = tk.StringVar(value='すべて')
-        self.fields['copy']['bnal_selection'] = tk.StringVar(value='[]')
-        panel = ttk.LabelFrame(f, text='BNAL@ フォルダの対象確認・選択', padding=8)
-        panel.grid(row=row, column=0, columnspan=3, sticky='ew', pady=6)
+            fields['target_' + key] = var
+            ttk.Checkbutton(targets, text=label, variable=var).grid(row=index // 2, column=index % 2, sticky='w',
+                                                                   padx=(0, 12), pady=1)
+        fields['bnal_mode'] = tk.StringVar(value='すべて')
+        fields['bnal_selection'] = tk.StringVar(value='[]')
+        panel = ttk.LabelFrame(middle, text='BNAL@ フォルダの対象確認・選択', padding=(8, 4))
+        panel.grid(row=0, column=1, sticky='nsew', padx=(6, 0))
+        panel.columnconfigure(3, weight=1)
         self.bnal_summary = tk.StringVar()
-        mode = self.fields['copy']['bnal_mode']
-        ttk.Radiobutton(panel, text='すべてのBNAL@フォルダ', variable=mode, value='すべて').grid(row=0, column=0, sticky='w')
-        ttk.Radiobutton(panel, text='一部のフォルダを選択', variable=mode, value='一覧から選択').grid(row=0, column=1, padx=12)
+        mode = fields['bnal_mode']
+        ttk.Radiobutton(panel, text='すべてのBNAL@', variable=mode, value='すべて').grid(row=0, column=0, sticky='w')
+        ttk.Radiobutton(panel, text='一部を選択', variable=mode, value='一覧から選択').grid(row=0, column=1, padx=10)
         ttk.Button(panel, text='対象フォルダを確認・選択…', command=self.select_bnal).grid(row=0, column=2)
-        ttk.Label(panel, textvariable=self.bnal_summary, wraplength=850).grid(row=1, column=0, columnspan=3, sticky='w', pady=(6, 0))
+        summary = ttk.Label(panel, textvariable=self.bnal_summary, wraplength=900)
+        summary.grid(row=1, column=0, columnspan=4, sticky='w', pady=(4, 0))
+        panel.bind('<Configure>', lambda e: summary.configure(wraplength=max(300, e.width - 24)))
+
         def show_bnal(*_):
-            fields = self.fields['copy']
             if not fields['target_bnal'].get():
-                text = 'BNALはコピー対象外です。上のBNALチェックを入れてください。'
+                text = 'BNALはコピー対象外です。左の「T / BNAL@＊」にチェックを入れてください。'
             elif mode.get() == 'すべて':
                 text = 'コピー対象：各サンプルのT内にある、すべてのBNAL@フォルダ'
             else:
                 pairs = json.loads(fields['bnal_selection'].get())
-                text = ('コピー対象：' + '、'.join(f'{s}/{n}' for s, n in pairs)
-                        if pairs else '対象未選択：「対象フォルダを確認・選択…」から選んでください。')
+                if pairs:
+                    # 長い一覧はボタンを画面の外へ押し出すので、件数と先頭だけを出す（全部は「対象フォルダを確認・選択…」）
+                    samples = list(dict.fromkeys(s for s, _ in pairs))
+                    head = '、'.join(f'{s}/{n}' for s, n in pairs[:3])
+                    text = (f'コピー対象：{len(samples)}サンプル・BNAL@ {len(pairs)}フォルダ（{head}'
+                            + (f' ほか{len(pairs) - 3}' if len(pairs) > 3 else '') + '）')
+                else:
+                    text = '対象未選択：「対象フォルダを確認・選択…」から選んでください。'
             self.bnal_summary.set(text)
         for name in ('target_bnal', 'bnal_mode', 'bnal_selection'):
-            self.fields['copy'][name].trace_add('write', show_bnal)
+            fields[name].trace_add('write', show_bnal)
         show_bnal()
+
         def reset_bnal(*_):
-            self.fields['copy']['bnal_selection'].set('[]')
+            fields['bnal_selection'].set('[]')
         for name in ('server', 'share', 'experiment', 'samples', 'frequency', 'sample_kind'):
-            self.fields['copy'][name].trace_add('write', reset_bnal)
-        self.actions(f, 'copy', [('コピー予定を確認', lambda: self.submit('copy', True)),
-                                ('stockedを確認・取り出し', self.select_stocked),
-                                ('コピー実行', lambda: self.submit('copy'))],
-                     '標準フォルダ構造を同期用共有に作成します。既存ファイルはスキップします。\n'
-                     'サンプル名が空欄なら全サンプルが対象です。同期後のanalysisへの移動は手動です。')
+            fields[name].trace_add('write', reset_bnal)
+
+        # ボタンと注意を 1 段、その下に「次に押すボタン／準備できました」
+        bar = ttk.Frame(f)
+        bar.grid(row=2, column=0, columnspan=3, sticky='ew', pady=(8, 0))
+        made = []
+        for label, command in (('① コピー予定を確認', lambda: self.submit('copy', True)),
+                               ('stockedを確認・取り出し', self.select_stocked),
+                               ('② コピー実行', lambda: self.submit('copy'))):
+            button = ttk.Button(bar, text=label, command=command)
+            button.pack(side='left', padx=(0, 8))
+            self.buttons.append(button)
+            made.append(button)
+        self.copy_preview_button, _, self.copy_run_button = made
+        ttk.Label(bar, style='Muted.TLabel',
+                  text='同期用共有に標準フォルダを作ってコピーします（既存ファイルはスキップ）。サンプル名が空欄なら全サンプル。'
+                  ).pack(side='left', padx=(12, 0))
+        self.copy_step = tk.StringVar()
+        self.copy_step_label = tk.Label(f, textvariable=self.copy_step, anchor='w', justify='left',
+                                        font=(ui_theme.UI_BOLD, 12), bg=ui_theme.PANEL, fg=ui_theme.TEXT,
+                                        padx=10, pady=5, wraplength=1500)
+        self.copy_step_label.grid(row=3, column=0, columnspan=3, sticky='ew', pady=(6, 0))
+        for var in fields.values():
+            var.trace_add('write', lambda *_: self.after_idle(self.update_copy_step))
+        self.after_idle(self.update_copy_step)
 
     # ---- ④ Progress から受け取った「メインサーバーへ集める」入力の順番待ち ----
     QUEUE_KEYS = ('server', 'share', 'experiment', 'samples', 'dest_server', 'destination', 'suffix',
@@ -280,6 +346,8 @@ class FileOpsPanel(ttk.Frame):
             '「コピー予定を確認」で件数を見てから「コピー実行」→ 終わったら「次へ ▶」。'
             f"　書き込み先: //{job['server']}/{fields['destination'].get()}/{job['experiment']}"
             f"（{job['dest_server']} へ同期）。同期の確認と analysis への移動はまだ手動です。")
+        # 受け取った入力は、そのまま予定の確認まで進める（何も変更しない）。済んだら「② コピー実行」を押すだけ
+        self.after(150, lambda: None if self.busy else self.submit('copy', True))
 
     def clear_queue(self):
         if self.busy:
@@ -287,6 +355,36 @@ class FileOpsPanel(ttk.Frame):
         self.queue_jobs, self.queue_index, self.queue_done = [], 0, {}
         if self.queue_bar is not None:
             self.queue_bar.pack_forget()
+
+    def update_copy_step(self):
+        """Colour the button to press next and say whether the current input is ready to copy."""
+        if not hasattr(self, 'copy_run_button'):
+            return
+        ready = self.copy_ready is not None and self.copy_ready[0] == self.copy_signature()
+        if self.busy and getattr(self, 'active_kind', '') == 'copy':
+            text, color = ('予定を確認しています…（サーバーのファイル一覧を読んでいます。何も変更しません）'
+                           if self.active_preview else
+                           'コピーしています… ' + (getattr(self, 'copy_eta', '') or '残り時間を計算中…')), 'info'
+            preview_style = run_style = 'TButton'
+        elif getattr(self, 'last_copy_done', None) and self.last_copy_done[0] == self.copy_signature():
+            text, color, preview_style, run_style = self.last_copy_done[1], 'success', 'TButton', 'TButton'
+        elif ready:
+            summary = self.copy_ready[1]
+            if summary.get('copy'):
+                text = (f"✔ 準備できました：コピー {summary['copy']}件 / {summary.get('size', '?')}"
+                        f"　スキップ {summary.get('skip', 0)}件（同名あり）　→ 緑の「② コピー実行」を押してください")
+                color, preview_style, run_style = 'success', 'TButton', 'FileOpsGo.TButton'
+            else:
+                text = (f"コピーするファイルはありません（スキップ {summary.get('skip', 0)}件・すべてコピー先にあります）。"
+                        'キューなら「次へ ▶」へ進んでください')
+                color, preview_style, run_style = 'neutral', 'TButton', 'TButton'
+        else:
+            text = '次に押すボタン：青の「① コピー予定を確認」（何も変更しません）→ 準備ができたら緑の「② コピー実行」'
+            color, preview_style, run_style = 'info', 'FileOpsNext.TButton', 'TButton'
+        self.copy_step.set(text)
+        self.copy_step_label.configure(bg=ui_theme.row(color))
+        self.copy_preview_button.configure(style=preview_style)
+        self.copy_run_button.configure(style=run_style)
 
     def select_stocked(self):
         if self.busy:
@@ -805,6 +903,12 @@ class FileOpsPanel(ttk.Frame):
                            f'\n同期先サーバー: {data["dest_server"]}')
                 if data.get('target_bnal'):
                     detail += '\n\n' + self.bnal_summary.get()
+                if self.copy_ready is not None and self.copy_ready[0] == self.copy_signature():
+                    summary = self.copy_ready[1]
+                    detail += (f"\n\n確認済みの予定: コピー {summary.get('copy', '?')}件 / {summary.get('size', '?')}"
+                               f"　スキップ {summary.get('skip', 0)}件")
+                else:
+                    detail += '\n\n※この入力ではまだ「① コピー予定を確認」をしていません。'
             if not messagebox.askyesno('実行の確認', f'{detail}\n\nこの設定で実行しますか？', parent=self):
                 return
         self.start(data, signature if kind in ('rename', 'sample_rename') and preview else None)
@@ -826,6 +930,10 @@ class FileOpsPanel(ttk.Frame):
         self.active_queue = (self.queue_index if data['kind'] == 'copy' and self.queue_jobs
                              and self.copy_signature() == getattr(self, 'queue_signature', None) else None)
         self.active_copy_run = data['kind'] == 'copy' and not data.get('preview') and not data.get('stocked_action')
+        self.preview_counts = {}
+        self.copy_eta = ''
+        if data['kind'] == 'copy':
+            self.copy_ready = None
         self.active_kind = data['kind']
         self.active_sample_preview = bool(data.get('preview'))
         self.cancel_event = threading.Event()
@@ -928,6 +1036,16 @@ class FileOpsPanel(ttk.Frame):
                 break
             if event == 'log':
                 self.append(value)
+                if getattr(self, 'active_kind', '') == 'copy':
+                    found = re.match(r'\s*コピー予定: (\d+)件 / (.+)', value)
+                    if found:
+                        self.preview_counts.update(copy=int(found[1]), size=found[2].strip())
+                    found = re.match(r'\s*スキップ予定: (\d+)件', value)
+                    if found:
+                        self.preview_counts['skip'] = int(found[1])
+                    found = re.match(r'コピーしたファイル: (\d+)件 / スキップ: (\d+)件', value)
+                    if found:
+                        self.preview_counts.update(copied=int(found[1]), skipped=int(found[2]))
             elif event == 'progress':
                 self.show_copy_progress(value)
             elif event == 'sample_plan':
@@ -953,10 +1071,25 @@ class FileOpsPanel(ttk.Frame):
                                                    + ' — 表は実行前の予定です。再実行には予定の再取得が必要です。')
                 for button in self.buttons:
                     button.state(['!disabled'])
+                if self.active_kind == 'copy':
+                    if code == 0 and not self.active_copy_run:
+                        self.copy_ready = (self.copy_signature(), dict(self.preview_counts))
+                    elif code == 0:
+                        counts = self.preview_counts
+                        self.copy_ready = None
+                        self.last_copy_done = (self.copy_signature(),
+                                               f"✔ コピー完了：{counts.get('copied', '?')}件コピー・"
+                                               f"スキップ {counts.get('skipped', '?')}件（{datetime.now():%H:%M}）。"
+                                               '同期先に届くまで待ってから analysis へ移します'
+                                               + ('。キューの次があれば「次へ ▶」' if len(self.queue_jobs) > 1 else ''))
+                    self.after_idle(self.update_copy_step)
                 if code == 0 and self.active_queue is not None and self.active_queue < len(self.queue_jobs):
                     finished = self.active_copy_run
                     if finished or self.queue_done.get(self.active_queue) != 'コピー済み':
                         self.queue_done[self.active_queue] = 'コピー済み' if finished else '予定確認済み'
+                    if finished:   # ステップ1が終わった: 同期・移動のタスクとして控える
+                        self.register_task(dict(self.queue_jobs[self.active_queue],
+                                                sync_share=self.fields['copy']['destination'].get()))
                     self.queue_box.configure(values=self.queue_labels())
                     self.queue_box.current(self.queue_index)
                 self.status.set('処理終了 — ログを確認してください' if code == 0 else
@@ -971,6 +1104,15 @@ class FileOpsPanel(ttk.Frame):
     def duration(seconds):
         seconds = max(0, int(seconds))
         return f'{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}'
+
+    @staticmethod
+    def left_text(seconds):
+        """'残り 約1時間5分（終了予定 18:40）'."""
+        seconds = max(0, int(seconds))
+        hours, rest = divmod(seconds, 3600)
+        minutes, secs = divmod(rest, 60)
+        span = f'{hours}時間{minutes}分' if hours else f'{minutes}分{secs:02d}秒' if minutes else f'{secs}秒'
+        return f"残り 約{span}（終了予定 {datetime.now() + timedelta(seconds=seconds):%H:%M}）"
 
     def show_copy_progress(self, progress):
         done, total = progress['done'], progress['total']
@@ -988,8 +1130,387 @@ class FileOpsPanel(ttk.Frame):
             eta = datetime.now() + timedelta(seconds=remaining)
             self.timing.set(prefix + f' / 残り約 {self.duration(remaining)} / 終了見込み: {eta:%m/%d %H:%M:%S}'
                             f' ({speed / 1024**2:.1f} MiB/s)')
+            self.copy_eta = (f"{percent:.0f}%（{progress['completed']}/{progress['count']}件・"
+                             f"{speed / 1024**2:.0f} MB/s）　{self.left_text(remaining)}")
         else:
             self.timing.set(prefix + (' / 転送完了' if finished else ' / 残り時間・終了見込み: 計算中…'))
+            self.copy_eta = f"{percent:.0f}%（{progress['completed']}/{progress['count']}件）"
+        if getattr(self, 'active_kind', '') == 'copy' and not self.active_preview:
+            self.update_copy_step()
+
+    # ---- ステップ2・3: 同期の確認と analysis への移動（collect_tasks.py） ----
+    TASK_COLUMNS = ('created', 'route', 'experiment', 'samples', 'bnal', 'state', 'check', 'checked')
+    TASK_TITLES = ('登録', 'コピー元 → メイン（同期用共有）', 'プロジェクト', 'サンプル', 'BNAL@ / B@@', '状態', '同期の照合', '最終確認')
+    TASK_WIDTHS = (130, 280, 120, 200, 110, 110, 260, 130)
+    AUTO_CHECK_MIN = 10
+
+    def task_tab(self):
+        from .collect_tasks import TaskStore
+        f = ttk.Frame(self.tabs, padding=(12, 8))
+        self.tabs.add(f, text='同期・移動（ステップ2・3）')
+        self.task_store = TaskStore()
+        self.task_events = queue.Queue()
+        self.task_rows = {}
+        ttk.Label(f, wraplength=1500, justify='left', text=(
+            'ステップ1（ファイルコピー）が終わると、ここにタスクとして載ります。'
+            '② 同期の確認：同期先サーバーの同じ同期用共有に、コピーした B@@ が同じサイズで全部届いたかを数えます。'
+            '③ analysis へ移す：届いたら、メインの analysis に無い #番号の B@@ だけを入れ、両側の同期用共有に残った一時コピーを消します'
+            '（メインに同じ #番号があるものは入れません。コピー元の analysis の元ファイルはそのまま）。'
+            '終わったタスクは一覧から外れ、履歴に残ります。')).pack(anchor='w')
+        opts = ttk.Frame(f)
+        opts.pack(fill='x', pady=(6, 0))
+        self.task_auto_check = tk.BooleanVar(value=True)
+        self.task_auto_finish = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, variable=self.task_auto_check,
+                        text=f'開いている間 {self.AUTO_CHECK_MIN} 分ごとに同期を確認').pack(side='left')
+        ttk.Checkbutton(opts, variable=self.task_auto_finish,
+                        text='同期が終わり、問題がなければ自動で analysis へ移す').pack(side='left', padx=16)
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=6)
+        for text, command in (('② 同期を確認（全タスク）', lambda: self.check_tasks(None)),
+                              ('③ 選んだタスクを analysis へ移す…', self.finish_selected),
+                              ('今の入力をタスクに登録', self.register_current),
+                              ('選んだタスクを外す…', self.drop_task),
+                              ('履歴…', self.show_task_history)):
+            button = ttk.Button(bar, text=text, command=command)
+            button.pack(side='left', padx=(0, 8))
+            self.buttons.append(button)
+        self.task_status = tk.StringVar(value='')
+        ttk.Label(bar, textvariable=self.task_status).pack(side='left', padx=12)
+        frame = ttk.Frame(f)
+        frame.pack(fill='both', expand=True)
+        self.task_tree = ttk.Treeview(frame, columns=self.TASK_COLUMNS, show='headings', height=6, selectmode='browse')
+        for col, title, width in zip(self.TASK_COLUMNS, self.TASK_TITLES, self.TASK_WIDTHS):
+            self.task_tree.heading(col, text=title)
+            self.task_tree.column(col, width=width, stretch=col in ('route', 'check'))
+        for tag, hue in (('wait', 'warning'), ('ready', 'success'), ('problem', 'danger')):
+            self.task_tree.tag_configure(tag, background=ui_theme.row(hue))
+        self.task_tree.pack(side='left', fill='both', expand=True)
+        scroll = ttk.Scrollbar(frame, command=self.task_tree.yview)
+        scroll.pack(side='right', fill='y')
+        self.task_tree.configure(yscrollcommand=scroll.set)
+        self.task_detail = ScrolledText(f, height=7, wrap='word', state='disabled')
+        ui_theme.style_text(self.task_detail)
+        self.task_detail.pack(fill='both', expand=True, pady=(6, 0))
+        self.task_tree.bind('<<TreeviewSelect>>', lambda _: self.show_task_detail())
+        self.refresh_tasks()
+        self.after(200, self.task_poll)
+        self.after(60_000, self.task_timer)
+
+    def task_by_id(self, task_id):
+        return next((t for t in self.task_store.load()['tasks'] if t['id'] == task_id), None)
+
+    def refresh_tasks(self):
+        from .collect_tasks import describe
+        selected = self.task_tree.selection()
+        self.task_tree.delete(*self.task_tree.get_children())
+        self.task_rows.clear()
+        for task in self.task_store.load()['tasks']:
+            check = task.get('check') or {}
+            samples = sorted({p[0] for p in task['pairs']})
+            files = sum(len(v) for v in task['manifest'].values())
+            if check:
+                rate = check['arrived'] / check['expected'] * 100 if check['expected'] else 0
+                text = (f"{check['arrived']}/{check['expected']} 件（{rate:.0f}%）"
+                        f"{'・揃いました' if check['done'] else ''}")
+                if not check['done'] and check.get('left_seconds') is not None:
+                    text += '　' + self.left_text(check['left_seconds'] - (
+                        datetime.now() - datetime.fromisoformat(check['at'])).total_seconds())
+                elif not check['done'] and check.get('arrived') and not check.get('left_seconds'):
+                    text += '　（次の確認で残り時間を見積もります）'
+            else:
+                text = '未確認'
+            tag = ('problem' if task['state'] == '要確認' else 'ready' if task['state'] == '同期済み' else 'wait')
+            item = self.task_tree.insert('', 'end', iid=task['id'], tags=(tag,), values=(
+                task['created'].replace('T', ' ')[:16], f"{task['server']} → {task['dest_server']}（{task['sync_share']}）",
+                task['experiment'], '、'.join(samples[:3]) + (f' ほか{len(samples) - 3}' if len(samples) > 3 else ''),
+                f"{len(task['pairs'])} / {files}", task['state'], text,
+                (check.get('at') or '').replace('T', ' ')[5:16]))
+            self.task_rows[item] = task
+        if selected and selected[0] in self.task_rows:
+            self.task_tree.selection_set(selected[0])
+        count = len(self.task_rows)
+        self.tabs.tab(1, text=f'同期・移動（ステップ2・3）{f"・{count}件" if count else ""}')
+        self.show_task_detail()
+
+    def show_task_detail(self):
+        item = next(iter(self.task_tree.selection()), None)
+        task = self.task_rows.get(item)
+        lines = []
+        if task:
+            check = task.get('check') or {}
+            lines.append(f"同期先: //{task['dest_server']}/{task['sync_share']}/{task['experiment']}/…　"
+                         f"メイン: //{task['dest_server']}/analysis/{task['experiment']}/…")
+            for row in check.get('rows', []):
+                lines.append(f"  {row['pair'][0]} / {row['pair'][1]}: {row['status']}"
+                             + (f"（同期中の一時ファイル {row['temp']}）" if row['temp'] else ''))
+            if not check:
+                lines.append('  まだ確認していません。「② 同期を確認」を押してください。')
+            for problem in task.get('problems', []):
+                lines.append('  ⚠ ' + problem)
+        self.task_detail.configure(state='normal')
+        self.task_detail.delete('1.0', 'end')
+        self.task_detail.insert('1.0', '\n'.join(lines) or 'タスクを選ぶと、BNAL@ ごとの照合結果を表示します。')
+        self.task_detail.configure(state='disabled')
+
+    def register_task(self, job):
+        """Record a finished step-1 copy as a task (reads the sync share once per BNAL@)."""
+        from .collect_tasks import describe, new_task
+
+        def work():
+            try:
+                task = new_task(job)
+                data = self.task_store.load()
+                same = next((t for t in data['tasks'] if (t['server'], t['experiment'], t['dest_server'], t['pairs'])
+                             == (task['server'], task['experiment'], task['dest_server'], task['pairs'])), None)
+                if same:
+                    task['id'], task['created'] = same['id'], same['created']
+                    self.task_store.update(task)
+                else:
+                    self.task_store.add(task)
+                self.task_events.put(('status', 'タスクに登録しました：' + describe(task)))
+            except Exception as exc:
+                self.task_events.put(('status', f'タスクに登録できませんでした: {exc}'))
+            self.task_events.put(('refresh', None))
+        threading.Thread(target=work, daemon=True).start()
+
+    def register_current(self):
+        fields = self.fields['copy']
+        pairs = json.loads(fields['bnal_selection'].get() or '[]')
+        if not (fields['target_bnal'].get() and fields['bnal_mode'].get() == '一覧から選択' and pairs):
+            messagebox.showinfo('タスクに登録', 'BNAL@ を「一部のフォルダを選択」で選んだコピーの入力だけ登録できます。', parent=self)
+            return
+        job = dict(server=fields['server'].get(), share=fields['share'].get(), experiment=fields['experiment'].get(),
+                   dest_server=fields['dest_server'].get(), sync_share=fields['destination'].get(), pairs=pairs)
+        if messagebox.askyesno('タスクに登録', 'すでにコピーした次の入力を、同期・移動のタスクに登録します。\n\n'
+                               f"//{job['server']}/{job['sync_share']}/{job['experiment']}　→ {job['dest_server']}\n"
+                               + '、'.join(f'{s}/{n}' for s, n in pairs[:8]) + ('…' if len(pairs) > 8 else ''), parent=self):
+            self.register_task(job)
+
+    def drop_task(self):
+        from .collect_tasks import describe
+        item = next(iter(self.task_tree.selection()), None)
+        task = self.task_rows.get(item)
+        if task and not self.busy and messagebox.askyesno(
+                'タスクを外す', 'このタスクを一覧から外して履歴に残します（サーバーのファイルは何も変更しません）。\n\n'
+                + describe(task), parent=self):
+            self.task_store.archive(task, '外した（手動）')
+            self.refresh_tasks()
+
+    def show_task_history(self):
+        history = self.task_store.load()['history']
+        dialog = tk.Toplevel(self)
+        dialog.title('同期・移動タスクの履歴')
+        dialog.geometry('1100x420')
+        text = ScrolledText(dialog, wrap='word')
+        ui_theme.style_text(text)
+        text.pack(fill='both', expand=True)
+        from .collect_tasks import describe
+        lines = [f"{h.get('closed', '')[:16].replace('T', ' ')}　{h.get('outcome', '')}　{describe(h)}"
+                 + (f"　記録 {h['journal']}" if h.get('journal') else '') for h in history]
+        text.insert('1.0', '\n'.join(lines) or '履歴はまだありません。')
+        text.configure(state='disabled')
+
+    def task_busy(self):
+        owner = self.owner
+        return self.busy or (owner is not None and (getattr(owner, 'busy', False) or getattr(owner, 'rack_busy', False)))
+
+    def run_task_work(self, work, label):
+        """Run task work in a thread with the panel marked busy (no copies or DB updates meanwhile)."""
+        self.busy = True
+        for button in self.buttons:
+            button.state(['disabled'])
+        self.status.set(label)
+        self.progress.configure(mode='indeterminate')
+        self.progress.start(12)
+
+        def runner():
+            try:
+                work()
+            except Exception as exc:
+                self.task_events.put(('status', f'エラー: {exc}'))
+            self.task_events.put(('idle', None))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def check_tasks(self, ids, automatic=False):
+        """② for the given task ids (None: all). With auto finish, ③ runs for tasks that are complete and clean."""
+        from . import collect_tasks as ct
+        if self.task_busy():
+            if not automatic:
+                messagebox.showinfo('処理中', 'ほかの処理が終わってから実行してください。', parent=self)
+            return
+        auto_finish = self.task_auto_finish.get()
+        tasks = [t for t in self.task_store.load()['tasks'] if ids is None or t['id'] in ids]
+        if not tasks:
+            if not automatic:
+                messagebox.showinfo('同期を確認', 'タスクはありません。', parent=self)
+            return
+
+        def work():
+            finished = closed = 0
+            for n, task in enumerate(tasks, 1):
+                self.task_events.put(('status', f'② 同期を確認しています {n}/{len(tasks)}: {ct.describe(task)}'))
+                state = ct.settled(task)
+                if state['done']:
+                    # ③ や手動で片付いている: タスクを閉じて履歴へ
+                    errors = self.refresh_main_counts(task)
+                    self.task_store.archive(task, f"完了（処理済みを確認）：analysis に {state['in_main']}件"
+                                                  + (f"・同期用共有から手動で消されたもの {state['gone']}件" if state['gone'] else '')
+                                                  + (f"・DB 未反映（{errors[0]}）" if errors else ''))
+                    task['state'] = '完了'
+                    closed += 1
+                    self.task_events.put(('refresh', None))
+                    continue
+                result = ct.check(task)
+                ct.estimate(task.get('check'), result)   # 前回の確認からの届く速さで残り時間を見積もる
+                task['check'] = result
+                task['state'] = '同期済み' if result['done'] else '同期待ち'
+                task.pop('problems', None)
+                if result['done']:
+                    plan = ct.plan_finish(task)
+                    if plan['problems']:
+                        task['state'], task['problems'] = '要確認', plan['problems']
+                    elif auto_finish:
+                        self.task_store.update(task)
+                        self.finish_task(task, plan)
+                        finished += 1
+                        continue
+                self.task_store.update(task)
+                self.task_events.put(('refresh', None))
+            waiting = sum(t['state'] == '同期待ち' for t in tasks)
+            problems = sum(t['state'] == '要確認' for t in tasks)
+            ready = sum(t['state'] == '同期済み' for t in tasks) - finished
+            parts = [f'③ まで完了 {finished}件'] if finished else []
+            parts += [f'処理済みを確認して閉じた {closed}件'] if closed else []
+            parts += [f'同期済み（③ 待ち）{ready}件'] if ready > 0 else []
+            parts += [f'同期待ち {waiting}件'] if waiting else []
+            parts += [f'要確認 {problems}件'] if problems else []
+            self.task_events.put(('status', f'② 確認しました（{datetime.now():%H:%M}）：{len(tasks)}件中 '
+                                            + '・'.join(parts)))
+        self.run_task_work(work, '② 同期を確認しています…')
+
+    def finish_task(self, task, plan):
+        """③ in the worker thread: move into analysis, clear the sync shares, update the DB, close the task."""
+        from . import collect_tasks as ct
+        self.task_events.put(('status', f"③ analysis へ入れています（{plan['moves']}件）: {ct.describe(task)}"))
+        record = ct.finish(task, plan, progress=lambda text: self.task_events.put(('status', '③ ' + text)),
+                           left=self.left_text)
+        errors = self.refresh_main_counts(task)
+        task['journal'] = record.get('journal')
+        task['db_errors'] = errors
+        db_note = (f"・DB 未反映（{errors[0]}。③ Analysis Servers で {task['dest_server']}/analysis を"
+                   '「BNAL内訳のTDMS数も取得」付きで更新してください）') if errors else '・DB 更新済み'
+        if record['status'] == '完了':
+            self.task_store.archive(task, f"完了：{len(record['moved'])}件を analysis へ・"
+                                          f"同期用共有から {len(record['deleted'])}件を削除" + db_note)
+            self.task_events.put(('status', f"③ 完了：{len(record['moved'])}件を analysis へ入れ、"
+                                            f"同期用共有の一時コピー {len(record['deleted'])}件を消しました"
+                                            + (f"（DB 更新できず: {errors[0]}）" if errors else '')))
+        elif record['status'] == '一部残し':
+            task['state'] = '要確認'
+            task['problems'] = [f"同期用共有に残したもの {len(record['kept'])}件（問題のため analysis へ入れていません）："
+                                + '、'.join(record['kept'][:4]) + ('…' if len(record['kept']) > 4 else '')]
+            self.task_store.update(task)
+            self.task_events.put(('status', f"③ {len(record['moved'])}件を analysis へ入れました。問題の {len(record['kept'])}件は"
+                                            '同期用共有に残しています（タスクに残します。直したら③をもう一度、不要なら「外す」）'))
+        else:
+            task['state'], task['problems'] = '要確認', record['errors'][:5]
+            self.task_store.update(task)
+            self.task_events.put(('status', f"③ 一部できませんでした（{len(record['errors'])}件）。詳細はタスクの下の欄と記録 {record.get('journal')}"))
+        self.task_events.put(('refresh', None))
+
+    def refresh_main_counts(self, task):
+        """Re-read the main samples into the local DB so ④ Progress shows the new counts."""
+        from shared import catalog, rack_store
+        owner = self.owner
+        if owner is None or Path(getattr(owner, 'db_path', '')) != Path(catalog.DEFAULT_DB):
+            return []
+        errors = []
+        for sample in sorted({p[0] for p in task['pairs']}):
+            for attempt in range(4):   # the DB may be busy for a moment (hourly publish, another update)
+                try:
+                    rack_store.refresh_sample(owner.db_path, f"\\\\{task['dest_server']}\\analysis\\",
+                                              task['experiment'], sample)
+                    break
+                except Exception as exc:
+                    if attempt == 3:
+                        errors.append(f'{sample}: {exc}')
+                    else:
+                        time.sleep(5 * (attempt + 1))
+        return errors
+
+    def finish_selected(self):
+        from . import collect_tasks as ct
+        item = next(iter(self.task_tree.selection()), None)
+        task = self.task_rows.get(item)
+        if task is None:
+            messagebox.showinfo('analysis へ移す', 'タスクを選んでください。', parent=self)
+            return
+        if self.task_busy():
+            messagebox.showinfo('処理中', 'ほかの処理が終わってから実行してください。', parent=self)
+            return
+        result = {}
+
+        def survey():
+            result['check'] = ct.check(task)
+            result['plan'] = ct.plan_finish(task) if result['check']['done'] else None
+            self.task_events.put(('ask_finish', (task, result)))
+        self.run_task_work(survey, '③ の前に同期と移動予定を確認しています…')
+
+    def ask_finish(self, task, result):
+        from . import collect_tasks as ct
+        check, plan = result['check'], result['plan']
+        task['check'] = check
+        self.task_store.update(task)
+        if plan is None:
+            messagebox.showinfo('analysis へ移す', f"まだ同期が終わっていません（{check['arrived']}/{check['expected']} 件）。"
+                                '揃ってから実行してください。', parent=self)
+            return
+        skipped = sum(len(r['same']) + len(r['duplicate']) for r in plan['rows'])
+        text = (f"{ct.describe(task)}\n\n"
+                f"analysis へ入れる B@@: {plan['moves']}件\n"
+                f"入れないもの: {skipped}件（メインに同じ名前・同じ #番号あり）\n")
+        if plan['problems']:
+            text += ('\n⚠ 問題（そのファイルだけ入れず、同期用共有に残します。ほかは入れます）:\n'
+                     + '\n'.join(plan['problems'][:8]) + '\n')
+        text += ('\n終わったら、両側の同期用共有に残った一時コピーを消し、DB の件数を更新して、タスクを履歴へ移します。'
+                 '\nコピー元の analysis の元ファイルはそのままです。\n\n実行しますか？')
+        if messagebox.askyesno('③ analysis へ移す', text, parent=self):
+            self.run_task_work(lambda: self.finish_task(task, plan), '③ analysis へ移しています…')
+
+    def task_poll(self):
+        if not self.winfo_exists():
+            return
+        try:
+            while True:
+                kind, value = self.task_events.get_nowait()
+                if kind == 'status':
+                    self.task_status.set(value)
+                    self.status.set(value)
+                elif kind == 'refresh':
+                    self.refresh_tasks()
+                elif kind == 'ask_finish':
+                    self.ask_finish(*value)
+                elif kind == 'idle':
+                    self.busy = False
+                    self.progress.stop()
+                    for button in self.buttons:
+                        button.state(['!disabled'])
+                    self.refresh_tasks()
+                    self.after_idle(self.update_copy_step)
+        except queue.Empty:
+            pass
+        self.after(200, self.task_poll)
+
+    def task_timer(self):
+        """Every minute: run the automatic check when it is due."""
+        if not self.winfo_exists():
+            return
+        due = getattr(self, 'next_auto_check', 0)
+        if self.task_auto_check.get() and time.monotonic() >= due and self.task_rows and not self.task_busy():
+            self.next_auto_check = time.monotonic() + self.AUTO_CHECK_MIN * 60
+            self.check_tasks(None, automatic=True)
+        self.after(60_000, self.task_timer)
 
     def can_close(self):
         """処理中なら知らせて False。実験ファイルDBの画面を閉じる前に呼ぶ。"""

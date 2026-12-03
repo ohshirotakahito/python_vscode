@@ -2,7 +2,9 @@
 
 Run:  python gui_app.py
 """
+import concurrent.futures
 import csv
+import multiprocessing
 import os
 import re
 import sys
@@ -3826,11 +3828,18 @@ class ServerBnalPage(QWidget):
 
     def fill_combo_table(self, t):
         """Rows of the combinations in table t; returns [BNAL TDMS in the DB, ANAL + stocked TDMS]."""
+        keys = [(self.key(r), name) for r, name, _ in self.combos]
+        # Same rows as last time (the 1.5 s redraw during a run): change only the cells whose text or colour
+        # changed, so scrolling a long list is not interrupted by rebuilding thousands of items and widgets.
+        in_place = getattr(t, "combo_keys", None) == keys and t.rowCount() == len(keys)
         scroll = t.verticalScrollBar().value()
-        selected = {t.item(i.row(), 0).data(Qt.ItemDataRole.UserRole)
-                    for i in t.selectedIndexes() if t.item(i.row(), 0) is not None}
-        t.setRowCount(0)
-        t.setRowCount(len(self.combos))
+        selected = set() if in_place else {
+            t.item(i.row(), 0).data(Qt.ItemDataRole.UserRole)
+            for i in t.selectedIndexes() if t.item(i.row(), 0) is not None}
+        if not in_place:
+            t.setUpdatesEnabled(False)
+            t.setRowCount(0)
+            t.setRowCount(len(self.combos))
         colors = self.colors()
         totals = [0, 0]
         for i, (r, name, seq) in enumerate(self.combos):
@@ -3864,23 +3873,40 @@ class ServerBnalPage(QWidget):
                     self.live.get((self.key(r), name), "")]
             tint = QColor(BNAL_TINT.get(state, FIELD))
             for c, v in enumerate(vals):
+                fg = (QColor(BNAL_TEXT[state]) if c == 10 and state in BNAL_TEXT
+                      else QColor(WARNING) if c == 11 and notes else None)
+                item = t.item(i, c) if in_place else None
+                if item is not None:
+                    if item.text() != str(v):
+                        item.setText(str(v))
+                    if item.background().color() != tint:
+                        item.setBackground(tint)
+                    if fg is not None and item.foreground().color() != fg:
+                        item.setForeground(fg)
+                    elif fg is None and item.data(Qt.ItemDataRole.ForegroundRole) is not None:
+                        item.setData(Qt.ItemDataRole.ForegroundRole, None)
+                    continue
                 item = QTableWidgetItem(str(v))
                 if c == 0:
                     item.setData(Qt.ItemDataRole.UserRole, (self.key(r), name))
                 item.setBackground(tint)
-                if c == 10 and state in BNAL_TEXT:
-                    item.setForeground(QColor(BNAL_TEXT[state]))
-                if c == 11 and notes:
-                    item.setForeground(QColor(WARNING))
+                if fg is not None:
+                    item.setForeground(fg)
                 t.setItem(i, c, item)
             if (self.key(r), name) in selected:
                 t.selectionModel().select(t.model().index(i, 0),
                                           QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
-            label = QLabel(colored_seq(seq, colors, 9))
-            label.setStyleSheet(f"background: {tint.name()}; padding-left: 4px")
-            t.setCellWidget(i, 5, label)
-        t.resizeColumnsToContents()
-        t.verticalScrollBar().setValue(scroll)
+            label = t.cellWidget(i, 5) if in_place else None
+            if label is None or label.property("tint") != tint.name():
+                label = QLabel(colored_seq(seq, colors, 9))
+                label.setStyleSheet(f"background: {tint.name()}; padding-left: 4px")
+                label.setProperty("tint", tint.name())
+                t.setCellWidget(i, 5, label)
+        if not in_place:
+            t.combo_keys = keys
+            t.resizeColumnsToContents()
+            t.verticalScrollBar().setValue(scroll)
+            t.setUpdatesEnabled(True)
         return totals
 
     # -- live check -------------------------------------------------------------
@@ -4202,7 +4228,6 @@ class ServerBnalPage(QWidget):
         live = ctx["live"]
         input_keys = {}
         timings = dict(plan=0.0, check=0.0, read=0.0, calculate=0.0, save=0.0)
-        last_progress = 0.0
 
         def size(a):
             try:
@@ -4338,98 +4363,136 @@ class ServerBnalPage(QWidget):
             return plan
 
         def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched):
+            """Run the plan in parallel processes (second_step_io.worker_count), one A@@ x target per task.
+            Tasks go out in A@@ order so each process reuses the A@@ it loaded for the next targets."""
             outs, failed = [], 0
             by_input = {}
             for entry in plan:
                 by_input.setdefault(entry[3], []).append(entry)
-            ordered = (entry for entries in by_input.values() for entry in entries)
-            source = None
-            for r, t, name, a, n_bytes in ordered:
-                if cancelled():
-                    log("■ 中止しました")
-                    break
-                key = self.key(r), name
-                sync_removed(remaining)
-                with ctx["lock"]:
-                    if key in ctx["removed"] or key not in remaining:
-                        continue
-                    count, weight = remaining[key]
-                    remaining[key] = count - 1, weight - n_bytes
-                folder = t / f"BNAL@{name}"
-                if redo and key not in touched:
-                    try:
-                        moved, skipped = server_bnal.move_to_old(t, name)
-                        made[key] = max(made[key] - moved, 0)
-                        self.run_count.emit(key[0], name, made[key])
-                        log(f"  old へ移動 {moved} 件、スキップ {skipped} 件  {folder}")
-                    except Exception as e:
-                        log(f"✖ {folder}: {e}")
-                        n_files, weight = remaining.pop(key)
-                        work["files"] -= n_files + 1
-                        work["total"] -= weight + n_bytes
-                        touched.add(key)
-                        continue
-                touched.add(key)
-                check_start = time.perf_counter()
-                existing = {
-                    server_anal.anal_key(e.name) for e in server_bnal._tdms(folder) if e.name.startswith("B@@")
-                }
-                timings["check"] += time.perf_counter() - check_start
-                count = len(existing & input_keys[t])
-                state = "running" if remaining[key][0] else "pending"
-                if server_anal.anal_key(a.name) in existing:
-                    live.update(key, count=count, state="checked" if count == len(input_keys[t]) else state)
-                    log(f"  - {a.name}  （ほかで解析済みのため飛ばします）")
-                    work["total"] -= n_bytes
-                    work["files"] -= 1
-                    continue
-                eta.start()
-                work["started"] += 1
-                live.update(key, count=count, state="running")
+            ordered = iter([entry for entries in by_input.values() for entry in entries])
+            n_workers = second_step_io.worker_count()
+            in_flight = {}  # future -> (r, t, key, name, a, n_bytes, t0, row)
+            busy = {}  # key -> tasks in flight
+            counts = {}  # key -> B@@ known in BNAL@target
+            last = {"text": ""}
 
-                def file_progress(done, total):
-                    nonlocal last_progress
-                    removed_now = sync_removed(remaining)
-                    now = time.perf_counter()
-                    if not removed_now and now - last_progress < 0.25:
-                        return
-                    last_progress = now
-                    part = n_bytes * done / max(total, 1)
-                    forecast = eta.text(work['done'] + part, work['total'])
-                    live.set_eta(forecast)
-                    progress(pct(part), f"{work['started']}/{work['files']} {name}  {a.name[:40]}　{forecast}")
-                file_progress(0, 1)
-                t0 = time.perf_counter()
-                row = dict(group=r["group"], experiment=r["experiment"], sample=r["sample"], target=name, anal=str(a),
-                           condition_set=chosen)
-                try:
-                    if source is None or source.path != a:
-                        source = None
-                        read_start = time.perf_counter()
+            def state_of(key, t, count):
+                if count >= len(input_keys[t]):
+                    return "checked"
+                return "running" if remaining.get(key, (0, 0))[0] or busy.get(key) else "pending"
+
+            def show(name, a):
+                forecast = eta.text(work["done"], work["total"])
+                live.set_eta(forecast)
+                last["text"] = f"{work['started']}/{work['files']} {name}  {a.name[:40]}"
+                progress(pct(), f"{last['text']}　（{n_workers} 並列）　{forecast}")
+
+            def submit_next(pool):
+                for r, t, name, a, n_bytes in ordered:
+                    key = self.key(r), name
+                    sync_removed(remaining)
+                    with ctx["lock"]:
+                        if key in ctx["removed"] or key not in remaining:
+                            continue
+                        count, weight = remaining[key]
+                        remaining[key] = count - 1, weight - n_bytes
+                    folder = t / f"BNAL@{name}"
+                    if redo and key not in touched:
                         try:
-                            source = second_step_io.BnalInput(a)
-                        finally:
-                            timings["read"] += time.perf_counter() - read_start
-                    out, res = second_step_io.process_file(a, conds[name], folder, False, file_progress,
-                                                           source=source, timings=timings)
+                            moved, skipped = server_bnal.move_to_old(t, name)
+                            made[key] = max(made[key] - moved, 0)
+                            self.run_count.emit(key[0], name, made[key])
+                            log(f"  old へ移動 {moved} 件、スキップ {skipped} 件  {folder}")
+                        except Exception as e:
+                            log(f"✖ {folder}: {e}")
+                            n_files, weight = remaining.pop(key)
+                            work["files"] -= n_files + 1
+                            work["total"] -= weight + n_bytes
+                            touched.add(key)
+                            continue
+                    touched.add(key)
+                    check_start = time.perf_counter()
+                    existing = {
+                        server_anal.anal_key(e.name) for e in server_bnal._tdms(folder) if e.name.startswith("B@@")
+                    }
+                    timings["check"] += time.perf_counter() - check_start
+                    counts[key] = max(counts.get(key, 0), len(existing & input_keys[t]))
+                    if server_anal.anal_key(a.name) in existing:
+                        live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
+                        log(f"  - {a.name}  （ほかで解析済みのため飛ばします）")
+                        work["total"] -= n_bytes
+                        work["files"] -= 1
+                        continue
+                    eta.start()
+                    work["started"] += 1
+                    live.update(key, count=counts[key], state="running")
+                    row = dict(group=r["group"], experiment=r["experiment"], sample=r["sample"], target=name,
+                               anal=str(a), condition_set=chosen)
+                    future = pool.submit(second_step_io.process_in_worker, a, conds[name], folder)
+                    in_flight[future] = (r, t, key, name, a, n_bytes, time.perf_counter(), row)
+                    busy[key] = busy.get(key, 0) + 1
+                    show(name, a)
+                    return True
+                return False
+
+            def collect(future):
+                nonlocal failed
+                r, t, key, name, a, n_bytes, t0, row = in_flight.pop(future)
+                busy[key] -= 1
+                if future.cancelled():
+                    return
+                work["done"] += n_bytes
+                try:
+                    out, n_long, max_rr, spent = future.result()
                 except Exception as e:
-                    work["done"] += n_bytes
                     failed += 1
                     log(f"  ✖ {name}  {a.name}\n    {e}")
                     server_anal.log_run(BNAL_LOG, **row, out="", seconds=f"{time.perf_counter() - t0:.1f}",
                                         status="error", error=str(e))
-                    continue
-                work["done"] += n_bytes
-                k_live = (self.key(r), name)
-                made[k_live] = made.get(k_live, 0) + 1
-                live.update(k_live, count=count + 1, state="checked" if count + 1 == len(input_keys[t]) else state)
-                self.run_count.emit(self.key(r), name, made[k_live])
-                br = res["BR Table"].iloc[0]
-                log(f"  ● {name}  {out.name}  長い信号 {int(br['Long Signal Number # [n]'])}"
-                    f"  MAX Right Read {int(br['MAX Right Read # [n]'])}")
-                server_anal.log_run(BNAL_LOG, **row, out=str(out), seconds=f"{time.perf_counter() - t0:.1f}",
+                    live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
+                    return
+                for part, seconds in spent.items():
+                    timings[part] += seconds
+                counts[key] += 1
+                made[key] = made.get(key, 0) + 1
+                live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
+                self.run_count.emit(key[0], name, made[key])
+                log(f"  ● {name}  {Path(out).name}  長い信号 {n_long}  MAX Right Read {max_rr}")
+                server_anal.log_run(BNAL_LOG, **row, out=out, seconds=f"{sum(spent.values()):.1f}",
                                     status="ok", error="")
-                outs.append(str(out))
+                outs.append(out)
+                show(name, a)
+
+            context = multiprocessing.get_context("spawn")
+            with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=context) as pool:
+                log(f"  {n_workers} 並列で解析します")
+                exhausted, stopping = False, False
+                while True:
+                    while not (exhausted or stopping) and len(in_flight) < 2 * n_workers:
+                        if cancelled():
+                            break
+                        try:
+                            exhausted = not submit_next(pool)
+                        except concurrent.futures.BrokenExecutor as e:
+                            log(f"✖ 解析プロセスが止まりました: {e}")
+                            exhausted = True
+                    if cancelled() and not stopping:
+                        stopping = True
+                        log("■ 中止しました（解析中のファイルが終わるのを待っています）")
+                        for future in list(in_flight):
+                            if future.cancel():
+                                collect(future)
+                    if not in_flight:
+                        break
+                    done, _ = concurrent.futures.wait(list(in_flight), timeout=1.0,
+                                                      return_when=concurrent.futures.FIRST_COMPLETED)
+                    sync_removed(remaining)
+                    for future in done:
+                        collect(future)
+                    if not done and last["text"]:
+                        forecast = eta.text(work["done"], work["total"])
+                        live.set_eta(forecast)
+                        progress(pct(), f"{last['text']}　（{n_workers} 並列）　{forecast}")
             return outs, failed
 
         def finish(pairs, refresh, outs, failed, n_files, started, log, cancelled):

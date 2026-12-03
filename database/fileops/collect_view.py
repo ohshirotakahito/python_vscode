@@ -3,36 +3,59 @@
 保存済みの件数だけで予定を作り（サーバーには接続しない）、選んだ行を File Ops のファイルコピーへ
 1回分ずつの入力として渡す。コピーの実行・予定確認は File Ops 側で行う。
 """
+from fnmatch import fnmatchcase
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from . import collect_plan
 
-AUTO = 'サンプルごとに自動（BNAL TDMSが最多のサーバー）'
+OVERALL = '全体で解析ファイル（ANAL）が最多のサーバーに集める（自動）'
+AUTO = 'サンプルごとに自動（ANAL が最多のサーバー）'
 COLUMNS = ('send', 'sample', 'target', 'source', 'main', 'count', 'reason', 'note')
 TITLES = ('送る', 'プロジェクト / サンプル', 'target', 'コピー元', 'メイン（同期先）', 'BNAL / ANAL', '判定', '注意')
 WIDTHS = (50, 230, 220, 160, 110, 100, 230, 260)
 ON, OFF = '☑', '☐'
+# 送らない理由をまとめる（数字の入った理由は同じ見出しにまとめる）
+SKIP_GROUPS = (('メインで完了済み', 'メインで完了済み'), ('メインに集約済み', 'メインに集約済み（残りはメインで BNAL）'),
+               ('タスク進行中', 'File Ops のタスク進行中'), ('メインにも B@@', 'メインにも途中の B@@ あり（要確認）'),
+               ('コピー元も未完了', 'コピー元も未完了'), ('コピー元の ANAL の方が多い', 'コピー元の ANAL の方が多い'),
+               ('メインの analysis にこのサンプル', 'メインにサンプルの ANAL なし'), ('未着手', '未着手'),
+               ('未計数', '未計数（③ で要更新）'), ('メインだけにあり', 'メインだけにあり（未完了）'),
+               ('メインの別共有', 'メインの別共有にあり'), ('超過', '超過・要確認'), ('登録外', '登録外の共有'),
+               ('メインサーバー未定', 'メイン未定'))
 
 
-def show_collect(window, rows, send, scope=None, title=''):
+def skip_group(reason):
+    return next((label for head, label in SKIP_GROUPS if reason.startswith(head)), reason)
+
+
+def matches(row, words):
+    """All words (case-insensitive) in 'project/sample target'; * and ? work as wildcards."""
+    text = f"{row['experiment']}/{row['sample']} {row['target']}".casefold()
+    return all(fnmatchcase(text, f'*{w}*') if any(c in w for c in '*?') else w in text for w in words)
+
+
+def show_collect(window, rows, send, scope=None, title='', anal=None, in_progress=()):
     """rows: BNAL進捗の明細行。send(jobs): File Ops へ渡す。scope: f(experiment, sample, target) で初期の対象を絞る。"""
     owner = window.winfo_toplevel()
     opened = getattr(owner, '_bnal_collect_dialog', None)
     if opened is not None and opened.winfo_exists():
         opened.destroy()
-    owner._bnal_collect_dialog = CollectDialog(owner, rows, send, scope, title)
+    owner._bnal_collect_dialog = CollectDialog(owner, rows, send, scope, title, anal, in_progress)
 
 
 class CollectDialog(tk.Toplevel):
-    def __init__(self, owner, rows, send, scope, title):
+    def __init__(self, owner, rows, send, scope, title, anal=None, in_progress=()):
         super().__init__(owner)
         self.title('BNALをメインサーバーへ集める（ステップ1：同期用共有へコピー）')
         self.geometry('1350x720')
         self.minsize(900, 500)
         self.transient(owner)
-        self.rows, self.send, self.scope = rows, send, scope
+        self.rows, self.send, self.scope, self.anal, self.in_progress = rows, send, scope, anal, set(in_progress)
         self.mains = collect_plan.default_mains(rows)
+        shown = {(r['experiment'], r['sample']) for r in rows
+                 if scope is None or scope(r['experiment'], r['sample'], r['target'])}
+        self.overall = collect_plan.overall_main(rows, shown, anal)
         self.plan, self.items = [], {}
         self.checked = None   # 送る行のキー（初回の表示でコピー予定を全部チェック）
         top = ttk.Frame(self, padding=10)
@@ -46,9 +69,9 @@ class CollectDialog(tk.Toplevel):
         options = ttk.Frame(top)
         options.pack(fill='x')
         ttk.Label(options, text='メインサーバー').pack(side='left')
-        self.main_mode = tk.StringVar(value=AUTO)
+        self.main_mode = tk.StringVar(value=OVERALL)
         box = ttk.Combobox(options, textvariable=self.main_mode, state='readonly', width=40,
-                           values=(AUTO,) + collect_plan.COPY_SERVERS)
+                           values=(OVERALL, AUTO) + collect_plan.COPY_SERVERS)
         box.pack(side='left', padx=6)
         box.bind('<<ComboboxSelected>>', lambda _: self.refresh())
         self.partial = tk.BooleanVar(value=False)
@@ -60,6 +83,19 @@ class CollectDialog(tk.Toplevel):
         self.mains_text = tk.StringVar()
         ttk.Label(top, textvariable=self.mains_text, wraplength=1300).pack(anchor='w', pady=(6, 0))
 
+        search = ttk.Frame(self, padding=(10, 4, 10, 4))
+        search.pack(fill='x')
+        ttk.Label(search, text='絞り込み').pack(side='left')
+        self.query = tk.StringVar()
+        entry = ttk.Entry(search, textvariable=self.query, width=40)
+        entry.pack(side='left', padx=6)
+        ttk.Button(search, text='クリア', command=lambda: self.query.set('')).pack(side='left')
+        ttk.Label(search, style='Muted.TLabel',
+                  text='プロジェクト・サンプル・target の名前（スペースで区切ると全部を含む行、* も使えます。例: KUHCC01　Kumamoto_N2 miR-17）'
+                  ).pack(side='left', padx=10)
+        self.shown_text = tk.StringVar()
+        ttk.Label(search, textvariable=self.shown_text).pack(side='right')
+        self.query.trace_add('write', lambda *_: self.after_filter())
         frame = ttk.Frame(self, padding=(10, 0))
         frame.pack(fill='both', expand=True)
         self.tree = ttk.Treeview(frame, columns=COLUMNS, show='headings', selectmode='extended')
@@ -81,18 +117,21 @@ class CollectDialog(tk.Toplevel):
         self.tree.bind('<Button-1>', self.clicked)
         self.tree.bind('<space>', lambda _: self.check_selection(None))
         ttk.Label(self, style='Muted.TLabel', padding=(10, 4, 10, 0),
-                  text='行をクリックすると「送る」のチェックが切り替わります。'
-                       'Shift / Ctrl＋クリックで複数行を選び、「選択行をチェック／外す」（またはスペースキー）でまとめて切り替えられます。'
-                  ).pack(fill='x', before=frame)
+                  text='行をクリックすると「送る」のチェックが切り替わります。絞り込んでから「表示中をチェック／外す」、'
+                       'または Shift / Ctrl＋クリックで行を選んで「選択行をチェック／外す」（スペースキー）でまとめて切り替えられます。'
+                  ).pack(fill='x', before=search)
 
         bottom = ttk.Frame(self, padding=10)
         bottom.pack(fill='x')
         self.summary = tk.StringVar()
-        ttk.Label(bottom, textvariable=self.summary, wraplength=1300).pack(anchor='w')
+        self.summary_label = ttk.Label(bottom, textvariable=self.summary, wraplength=1300, justify='left')
+        self.summary_label.pack(anchor='w', fill='x')
+        bottom.bind('<Configure>', lambda e: self.summary_label.configure(wraplength=max(400, e.width - 30)))
         bar = ttk.Frame(bottom)
         bar.pack(fill='x', pady=(6, 0))
-        ttk.Button(bar, text='すべてチェック', command=lambda: self.check_all(True)).pack(side='left')
-        ttk.Button(bar, text='すべて外す', command=lambda: self.check_all(False)).pack(side='left', padx=6)
+        ttk.Button(bar, text='表示中をチェック', command=lambda: self.check_all(True)).pack(side='left')
+        ttk.Button(bar, text='表示中を外す', command=lambda: self.check_all(False)).pack(side='left', padx=6)
+        ttk.Button(bar, text='全部外す（隠れた行も）', command=self.uncheck_everything).pack(side='left')
         ttk.Button(bar, text='選択行をチェック', command=lambda: self.check_selection(True)).pack(side='left', padx=(18, 0))
         ttk.Button(bar, text='選択行を外す', command=lambda: self.check_selection(False)).pack(side='left', padx=6)
         ttk.Button(bar, text='チェックした行を File Ops に送る', style='Primary.TButton',
@@ -104,11 +143,14 @@ class CollectDialog(tk.Toplevel):
         mode = self.main_mode.get()
         if mode == AUTO:
             return dict(self.mains)
-        return {key: mode for key in self.mains}
+        server = self.overall if mode == OVERALL else mode
+        keys = {(r['experiment'], r['sample']) for r in self.rows}
+        return {key: server for key in keys} if server else {}
 
     def refresh(self):
         mains = self.chosen_mains()
-        self.plan = collect_plan.plan_collect(self.rows, mains, self.partial.get(), self.scope)
+        self.plan = collect_plan.plan_collect(self.rows, mains, self.partial.get(), self.scope, self.anal,
+                                              self.in_progress)
         if self.checked is None:
             self.checked = {self.key(row) for row in self.plan if row['action'] == 'copy'}
         else:   # 設定を変えても、前に外した行は外したまま。新しくコピー予定になった行はチェックする
@@ -117,21 +159,29 @@ class CollectDialog(tk.Toplevel):
         self.seen = getattr(self, 'seen', set()) | {self.key(row) for row in self.plan if row['action'] == 'copy'}
         self.tree.delete(*self.tree.get_children())
         self.items.clear()
+        words = self.query.get().casefold().split()
+        visible = 0
         for row in self.plan:
             if self.copy_only.get() and row['action'] != 'copy':
                 continue
+            if words and not matches(row, words):
+                continue
+            visible += 1
             count = '—' if row['bnal'] is None and row['anal'] is None else f"{row['bnal'] if row['bnal'] is not None else '?'} / {row['anal'] or '?'}"
             item = self.tree.insert('', 'end', values=(
                 '', f"{row['experiment']} / {row['sample']}", row['target'], row['source'] or '—', row['main'] or '—',
                 count, row['reason'], row['note']))
             self.items[item] = row
             self.paint(item)
+        self.shown_text.set(f'表示 {visible} 行' + ('（絞り込み中）' if words else ''))
         shown = {(r['experiment'], r['sample']) for r in self.plan}
         by_main = {}
         for key in sorted(shown):
             if key in mains:
                 by_main.setdefault(mains[key], []).append(key[1])
-        self.mains_text.set('メイン: ' + '　'.join(f"{server} ← {len(names)}サンプル" for server, names in sorted(by_main.items()))
+        head = (f'全体で最多：{self.overall}　' if self.main_mode.get() == OVERALL and self.overall else '')
+        self.mains_text.set(head + 'メイン: ' + '　'.join(f"{server} ← {len(names)}サンプル"
+                                                       for server, names in sorted(by_main.items()))
                             if by_main else 'メイン: —')
         self.update_summary()
 
@@ -170,7 +220,19 @@ class CollectDialog(tk.Toplevel):
         return 'break'
 
     def check_all(self, value):
+        """Check / uncheck the rows shown now (after the filter)."""
         self.set_checked(list(self.items), value)
+
+    def uncheck_everything(self):
+        self.checked.clear()
+        for item in self.items:
+            self.paint(item)
+        self.update_summary()
+
+    def after_filter(self):
+        if getattr(self, 'filter_job', None):
+            self.after_cancel(self.filter_job)
+        self.filter_job = self.after(250, self.refresh)
 
     def check_selection(self, value):
         self.set_checked(self.tree.selection(), value)
@@ -183,18 +245,24 @@ class CollectDialog(tk.Toplevel):
     def update_summary(self):
         rows = self.selected()
         jobs = collect_plan.copy_jobs(rows)
-        counts = {}
-        for row in self.plan:
-            counts[row['reason'] if row['action'] == 'skip' else 'コピー予定'] = \
-                counts.get(row['reason'] if row['action'] == 'skip' else 'コピー予定', 0) + 1
         total = sum(row['action'] == 'copy' for row in self.plan)
-        text = f"チェック {len(rows)}/{total} BNAL@ → File Ops のコピー {len(jobs)} 回分"
-        text += '　（全体: ' + '、'.join(f'{k} {v}' for k, v in sorted(counts.items(), key=lambda kv: -kv[1])) + '）'
-        for job in jobs[:6]:
-            text += '\n  ' + collect_plan.describe_job(job)
-        if len(jobs) > 6:
-            text += f'\n  … ほか {len(jobs) - 6} 回分'
-        self.summary.set(text)
+        shown = sum(self.items[i]['action'] == 'copy' and self.key(self.items[i]) in self.checked for i in self.items)
+        lines = [f"送る：チェック {len(rows):,} / コピー予定 {total:,} BNAL@（うち表示中 {shown:,}）"
+                 f" → File Ops のコピー {len(jobs)} 回分"]
+        for job in jobs[:4]:
+            lines.append('　・' + collect_plan.describe_job(job))
+        if len(jobs) > 4:
+            lines.append(f'　・… ほか {len(jobs) - 4} 回分')
+        groups = {}
+        for row in self.plan:
+            if row['action'] == 'skip':
+                label = skip_group(row['reason'])
+                groups[label] = groups.get(label, 0) + 1
+        if groups:
+            lines.append('送らない（理由別）：' + '　'.join(
+                f'{label} {count:,}' for label, count in sorted(groups.items(), key=lambda kv: -kv[1])))
+            lines.append('　理由ごとの行は「コピー予定の行だけ表示」を外すと表で見られます。')
+        self.summary.set('\n'.join(lines))
 
     def submit(self):
         jobs = collect_plan.copy_jobs(self.selected())
