@@ -4,7 +4,6 @@ Input is a 1st step result file (A@@...tdms: raw data + S/R/B tables).
 Produces the BS, LSP, LCP, LTP, LAP, LL and BR tables; saving is in
 second_step_io.py.  Graphs are not ported.
 """
-from functools import lru_cache
 
 import numpy as np
 import pandas as pd
@@ -239,13 +238,16 @@ def condition_from_bc_table(bc):
     }
 
 
-def second_step(raw, tables, cond=None, file_name="", progress=None, *, level_cache=None):
-    """`file_name`: name of the A@@ file, copied into the tables;
-    `progress(done, total)` is called for every burst."""
-    c = dict(DEFAULT_CONDITION, **(cond or {}))
+# columns of right_read, which alone of the BS Table depend on the target (sample sequence)
+MATCH_COLUMNS = ["Mx Right Read Seq", "Mx Right No", "Direction", "Front Seq", "Seq", "Later Seq", "Seq SNo",
+                 "Seq ENo", "MSeq_SNo", "MSeq_ENo", "M_RRead_Seq", "M_MxRight_No", "_match_at"]
+BURST_CACHE_SIZE = 2  # base sets kept per A@@ (a run normally uses one)
+
+
+def _bursts(raw, tables, c, file_name, progress, level_cache):
+    """The target independent part of the 2nd step: per burst analysis and the BS Table without the right read
+    columns. Returns (bursts, BS rows as a DataFrame or None without signals, B End of the bursts)."""
     fs, bases = c["fs"], c["bases"]
-    sample = c["sample_sequence"]
-    match = lru_cache(maxsize=4096)(lambda seq: right_read(seq, sample))
     bits = base_bits(bases)
     bt = tables["B Table"]
     f = lambda col: bt[col].astype(float).to_numpy()
@@ -313,10 +315,36 @@ def second_step(raw, tables, cond=None, file_name="", progress=None, *, level_ca
                 "Signal Intensity [pA]": lv["I"],
                 "BLX Level [pA]": lv["BL"],
                 "Mx Intensity level [pA]": lv["Mx"],
-                **match(seq),
                 "B #": k,
             })
-    bs = pd.DataFrame(bs_rows) if bs_rows else pd.DataFrame(columns=bs_columns(bases) + ["B #", "_match_at"])
+    return bursts, (pd.DataFrame(bs_rows) if bs_rows else None), b_end
+
+
+def second_step(raw, tables, cond=None, file_name="", progress=None, *, level_cache=None, burst_cache=None):
+    """`file_name`: name of the A@@ file, copied into the tables;
+    `progress(done, total)` is called for every burst.
+    `burst_cache`: a dict kept with the loaded A@@; the target independent part (_bursts) is computed once per
+    base set and reused for the next targets, which then only match their sequence (same result)."""
+    c = dict(DEFAULT_CONDITION, **(cond or {}))
+    bases = c["bases"]
+    sample = c["sample_sequence"]
+    key = c["fs"], tuple(bases.items()), file_name
+    if burst_cache is not None and key in burst_cache:
+        bursts, base_bs, b_end = burst_cache[key]
+    else:
+        bursts, base_bs, b_end = _bursts(raw, tables, c, file_name, progress, level_cache)
+        if burst_cache is not None:
+            while len(burst_cache) >= BURST_CACHE_SIZE:
+                del burst_cache[next(iter(burst_cache))]
+            burst_cache[key] = bursts, base_bs, b_end
+    if base_bs is None:
+        bs = pd.DataFrame(columns=bs_columns(bases) + ["B #", "_match_at"])
+    else:
+        seqs = base_bs["Assinged Sequence"]
+        found = {seq: right_read(seq, sample) for seq in dict.fromkeys(seqs)}
+        matches = [found[seq] for seq in seqs]
+        match_df = pd.DataFrame({col: [m[col] for m in matches] for col in MATCH_COLUMNS})
+        bs = pd.concat([base_bs.drop(columns="B #"), match_df, base_bs[["B #"]]], axis=1)
     # long signals: right read of at least Right Read MIN bases get an LSP number.
     # Inside a burst they are numbered by right read length, longest first; ties
     # newest first (LabVIEW sorts ascending and reverses).

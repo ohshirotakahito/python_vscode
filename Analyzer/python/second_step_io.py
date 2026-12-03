@@ -198,6 +198,7 @@ class BnalInput:
         self.tdms = TdmsFile.read(long_path(self.path))
         self.raw, self.tables = first_step_data(self.tdms)
         self.level_cache = {}
+        self.burst_cache = {}  # target independent 2nd step results (second_step burst_cache)
         self.first = None  # 1st step tables as bytes (first_tables), made on the first write
         self.format_cache = {}  # formatted columns reused between targets (encoded_table)
 
@@ -211,7 +212,7 @@ def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source
     calc_start = time.perf_counter()
     try:
         results = second_step(source.raw, source.tables, c, file_name=source.path.name, progress=progress,
-                              level_cache=source.level_cache)
+                              level_cache=source.level_cache, burst_cache=source.burst_cache)
     finally:
         if timings is not None:
             timings["calculate"] += time.perf_counter() - calc_start
