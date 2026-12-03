@@ -572,6 +572,8 @@ def summary_values(row):
 
 
 MAP_GAP = 2
+MIN_CELL_W = 5     # 1 target のマスの最小幅（列が多いときは隙間なしの色の面にする）
+MIN_SPLIT_W = 7    # サーバー帯を出すときの 1 本あたりの最小幅
 TARGET_GAP = 6   # target同士の間隔（1マス内のサーバー帯より広く）
 MAP_BAR_W = 120   # 残りTDMSバーの最大長（px）
 MAP_ORDERS = {'サンプル名順': 'name', '次に解析すべき順': 'work'}
@@ -648,7 +650,7 @@ def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
     jump(experiment, sample, target, server, grouped) selects the matching detail row.
     collect(experiment, sample, target, grouped) opens「メインサーバーへ集める」(None = every shown sample);
     cleanup(...) the same way opens「重複B@@を整理」."""
-    by_parent = tk.BooleanVar(value=False)
+    by_parent = tk.BooleanVar(value=True)  # 派生を全部並べると数百列になり読めないため、親targetにまとめて始める
     legend = ttk.Frame(frame, padding=(8, 4))
     legend.pack(fill='x')
     for status in ('unstarted', 'partial', 'complete', 'excess', 'unknown'):
@@ -669,8 +671,8 @@ def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
     ttk.Label(key_row, text='1マスの中身（左から）').pack(side='left')
     key_canvas = tk.Canvas(key_row, height=24, highlightthickness=0, bg=ui_theme.PANEL)
     key_canvas.pack(side='left', padx=8)
-    ttk.Label(key_row, text='全体＝どれかのサーバーで揃えば完了　サーバー帯＝高さが解析率（空き＝BNAL@なし）',
-              style='Muted.TLabel').pack(side='left')
+    key_note = tk.StringVar(value='全体＝どれかのサーバーで揃えば完了　サーバー帯＝高さが解析率（空き＝BNAL@なし）')
+    ttk.Label(key_row, textvariable=key_note, style='Muted.TLabel').pack(side='left')
     if pilot is not None:
         ttk.Button(key_row, text='BNALをテスト用にコピー…', command=pilot).pack(side='right', padx=4)
     if collect is not None:
@@ -858,8 +860,16 @@ def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
         number_w = max(small.measure(f"{s['remaining']:,}") for s in samples) + 18
         right_w = done_w + MAP_BAR_W + number_w + small.measure('⚠ 退避・混在・不足・未取得　差異')
         width = max(canvas.winfo_width(), 900)
+        room = (width - label_w - right_w) // max(len(columns), 1)
+        # Server strips only when each one gets a few pixels; otherwise one overall block per target
+        # (the per-server rates stay in the hover text).
+        split = bool(servers) and room >= MIN_SPLIT_W * (len(servers) + 1) + TARGET_GAP + 2
+        all_servers, servers = servers, (servers if split else [])
+        key_note.set('全体＝どれかのサーバーで揃えば完了　サーバー帯＝高さが解析率（空き＝BNAL@なし）' if split or not all_servers
+                     else '列が多いため「全体」だけを表示（サーバー別はマウスで表示。派生を親targetにまとめると帯も出ます）')
         parts_n = len(servers) + 1
-        cell_w = max(4 * parts_n, min(22 * parts_n, (width - label_w - right_w) // max(len(columns), 1)))
+        cell_w = max(MIN_CELL_W, min(22 * parts_n, room))
+        gap = TARGET_GAP if cell_w >= 16 else 0  # 狭いときは隙間をなくし、マスを詰めた色の面に
         row_h = 28 if len(samples) <= 60 else 22
         header_h = 130 if cell_w >= 14 else 34
         grid_right = label_w + cell_w * len(columns)
@@ -875,7 +885,7 @@ def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
         for index in range(len(columns)):
             x = label_w + index * cell_w
             names = [None] + servers
-            for (left, right), name in zip(strips(x + TARGET_GAP / 2 + 1, cell_w - TARGET_GAP - 2, len(servers)), names):
+            for (left, right), name in zip(strips(x + gap / 2 + 1, cell_w - gap - 2, len(servers)), names):
                 fill = map_color(dict(status='complete', ratio=1)) if name is None else server_color(name)
                 canvas.create_rectangle(left, top - 7, right - 1, top - 2, fill=fill, outline='')
         x0 = grid_right + 12
@@ -902,11 +912,11 @@ def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
                     continue
                 parts = [s['cells'][column]] + [s['by_server'][n].get(column) for n in servers]
                 # Faint frame per target so the strips of neighbouring targets do not run together.
-                frame_item = canvas.create_rectangle(x + TARGET_GAP / 2, y + 1, x + cell_w - TARGET_GAP / 2, y + row_h - 1,
+                frame_item = canvas.create_rectangle(x + gap / 2, y + 1, x + cell_w - gap / 2, y + row_h - 1,
                                                      fill=empty_fill, outline='')
                 state['hover'][frame_item] = (s, column, None)
                 names = [None] + servers
-                for (left, right), cell, name in zip(strips(x + TARGET_GAP / 2 + 1, cell_w - TARGET_GAP - 2,
+                for (left, right), cell, name in zip(strips(x + gap / 2 + 1, cell_w - gap - 2,
                                                             len(servers)), parts, names):
                     if cell is None:
                         continue
@@ -946,8 +956,8 @@ def create_map_view(frame, jump, pilot=None, collect=None, cleanup=None):
             x = label_w + col_index * cell_w
             here = [s for s in samples if column in s['cells']]
             server_rate = {n: sum(min(s['by_server'][n][column]['ratio'] or 0, 1) for s in here
-                                  if column in s['by_server'][n]) / len(here) if here else None for n in servers}
-            spans = strips(x + TARGET_GAP / 2 + 1, cell_w - TARGET_GAP - 2, len(servers))
+                                  if column in s['by_server'][n]) / len(here) if here else None for n in all_servers}
+            spans = strips(x + gap / 2 + 1, cell_w - gap - 2, len(servers))
             (left, right), rest = spans[0], spans[1:]
             fill = (ui_theme.FIELD if rate is None else ui_theme.mix(ui_theme.FIELD, ui_theme._ROW_HUES['success'],
                                                                      0.15 + 0.5 * rate))
