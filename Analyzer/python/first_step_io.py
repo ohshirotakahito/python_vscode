@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from nptdms import ChannelObject, GroupObject, RootObject, TdmsWriter, types
+from nptdms import writer as _tdms_writer
 
 from first_step import DEFAULT_CONDITION, first_step, long_path, read_raw
 from result_folder import write_result_folder
@@ -249,12 +250,61 @@ def output_name(raw_name, an_time):
     return f"A@@{an_time.strftime('%Y_%m%d_%H%M_%S')}_{sample}.tdms"
 
 
+def _encoded(strings):
+    return [s.encode("utf-8") if isinstance(s, str) else s for s in strings]
+
+
+class EncodedStrings(np.ndarray):
+    """UTF-8 strings (object array of bytes) with their byte lengths, so npTDMS sizes and writes them without
+    encoding every string again."""
+
+    lengths = None
+
+
+def encoded_strings(values):
+    data = _encoded(values)
+    arr = np.empty(len(data), dtype=object)
+    arr[:] = data
+    arr = arr.view(EncodedStrings)
+    arr.lengths = np.fromiter(map(len, data), dtype=np.int64, count=len(data))
+    return arr
+
+
+def _write_string_values(file, strings):
+    """npTDMS write_string_values with the same bytes (uint32 end offsets, then the UTF-8 strings),
+    written in two calls instead of two per string."""
+    lengths = getattr(strings, "lengths", None)
+    if lengths is None:
+        strings = encoded_strings(strings)
+        lengths = strings.lengths
+    file.write(np.cumsum(lengths, dtype=np.int64).astype("<u4").tobytes())
+    file.write(b"".join(strings))
+
+
+_object_data_size = _tdms_writer.object_data_size
+
+
+def _string_data_size(data_type, data_values):
+    if data_type == types.String:
+        lengths = getattr(data_values, "lengths", None)
+        if lengths is None:
+            lengths = encoded_strings(data_values).lengths
+        return int(lengths.sum()) + 4 * len(lengths)
+    return _object_data_size(data_type, data_values)
+
+
+# string tables are most of an A@@ / B@@: npTDMS wrote them one Uint32 object and one write() per string
+_tdms_writer.write_string_values = _write_string_values
+_tdms_writer.object_data_size = _string_data_size
+
+
 class StringChannel(ChannelObject):
     """String channel that can also be empty (a table without rows, e.g. 0 bursts):
-    npTDMS infers the type from the first value and fails on an empty column."""
+    npTDMS infers the type from the first value and fails on an empty column.
+    Values may be str or already UTF-8 encoded bytes (kept encoded so the size and the data are not encoded twice)."""
 
     def __init__(self, group, channel, values, properties=None):
-        super().__init__(group, channel, np.array(list(values), dtype=object), properties)
+        super().__init__(group, channel, encoded_strings(values), properties)
 
     @property
     def data_type(self):

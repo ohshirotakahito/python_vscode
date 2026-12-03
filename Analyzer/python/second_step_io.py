@@ -69,21 +69,55 @@ def fmt(v, dec):
     return f"{v:.0f}" if dec is None else f"{v:.{dec}f}"
 
 
+def _decimals(name, col):
+    dec = DECIMALS.get(name, {}).get(col)
+    if dec is None and col.endswith("_AL"):
+        dec = 4  # assigned level of any base in the Base Table
+    elif dec is None and col.endswith("_probability"):
+        dec = 6
+    return dec
+
+
+_SPECIAL = {"nan": "NaN", "inf": "Inf", "-inf": "-Inf"}
+
+
+def format_column(name, df, col):
+    """One column -> [str] with the LabVIEW decimals."""
+    dec = _decimals(name, col)
+    if isinstance(dec, tuple):  # per row decimals depending on the base
+        return [fmt(v, dec[1] if b == dec[0] else dec[2]) for v, b in zip(df[col], df["Assigned Base"])]
+    values = df[col]
+    if values.dtype.kind in "biuf":  # numbers only: fmt for the whole column at once (same text)
+        spec = ".0f" if dec is None else f".{dec}f"
+        text = [format(v, spec) for v in values.to_numpy(dtype=np.float64).tolist()]
+        return [_SPECIAL.get(t, t) for t in text]
+    return [fmt(v, dec) for v in values]
+
+
 def format_table(name, df):
     """DataFrame -> {column: [str]} with the LabVIEW decimals."""
-    spec = DECIMALS.get(name, {})
+    return {col: format_column(name, df, col) for col in df.columns}
+
+
+FORMAT_CACHE_VERSIONS = 4  # different base sets give different columns; keep a few per column
+
+
+def encoded_table(name, df, cache):
+    """format_table as UTF-8 bytes, reusing a column formatted before for the same A@@ when its values are equal
+    (most of the BS Table does not depend on the target). `cache`: {(table, column): [(values, base, bytes)]}."""
     out = {}
     for col in df.columns:
-        dec = spec.get(col)
-        if dec is None and col.endswith("_AL"):
-            dec = 4  # assigned level of any base in the Base Table
-        elif dec is None and col.endswith("_probability"):
-            dec = 6
-        if isinstance(dec, tuple):  # per row decimals depending on the base
-            base_col = "Assigned Base"
-            out[col] = [fmt(v, dec[1] if b == dec[0] else dec[2]) for v, b in zip(df[col], df[base_col])]
+        values = df[col]
+        base = df["Assigned Base"] if isinstance(_decimals(name, col), tuple) else None
+        versions = cache.setdefault((name, col), [])
+        for old, old_base, encoded in versions:
+            if old.equals(values) and (base is None or old_base.equals(base)):
+                break
         else:
-            out[col] = [fmt(v, dec) for v in df[col]]
+            encoded = [v.encode("utf-8") for v in format_column(name, df, col)]
+            versions.insert(0, (values.copy(), None if base is None else base.copy(), encoded))
+            del versions[FORMAT_CACHE_VERSIONS:]
+        out[col] = encoded
     return out
 
 
@@ -106,13 +140,24 @@ def output_path(a_path, c, out_dir, an_time):
     return folder / f"B@@{an_time.strftime('%Y_%m%d_%H%M')}_{rest}"
 
 
-def write_b_file(path, a, results, c, anal_seconds):
-    first = {g: {ch.name: list(ch[:]) for ch in a[g].channels()}
-             for g in ("AC Table", "S Table", "R Table", "B Table", "AR Table")}
+def first_tables(a):
+    """The 1st step tables of an A@@ as UTF-8 bytes, copied unchanged into every B@@."""
+    return {g: {ch.name: [str(v).encode("utf-8") for v in ch[:]] for ch in a[g].channels()}
+            for g in ("AC Table", "S Table", "R Table", "B Table", "AR Table")}
+
+
+def write_b_file(path, a, results, c, anal_seconds, *, source=None):
+    """`source`: the BnalInput of `a`, whose caches are reused for the next targets of the same A@@."""
+    if source is None:
+        first, cache = first_tables(a), {}
+    else:
+        if source.first is None:
+            source.first = first_tables(a)
+        first, cache = source.first, source.format_cache
     h, rem = divmod(int(round(anal_seconds)), 3600)
     tables = {
         "BC Table": bc_table(c),
-        **{n: format_table(n, results[n]) for n in
+        **{n: encoded_table(n, results[n], cache) for n in
            ("LSP Table", "LCP Table", "LTP Table", "BS Table", "LAP Table", "LL Table", "BR Table")},
     }
     tables["BR Table"].update({
@@ -153,6 +198,8 @@ class BnalInput:
         self.tdms = TdmsFile.read(long_path(self.path))
         self.raw, self.tables = first_step_data(self.tdms)
         self.level_cache = {}
+        self.first = None  # 1st step tables as bytes (first_tables), made on the first write
+        self.format_cache = {}  # formatted columns reused between targets (encoded_table)
 
 
 def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source=None, timings=None):
@@ -174,7 +221,7 @@ def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source
     save_start = time.perf_counter()
     try:
         try:
-            write_b_file(part, source.tdms, results, c, time.perf_counter() - t0)
+            write_b_file(part, source.tdms, results, c, time.perf_counter() - t0, source=source)
         except BaseException:
             if os.path.exists(long_path(part)):
                 os.remove(long_path(part))
