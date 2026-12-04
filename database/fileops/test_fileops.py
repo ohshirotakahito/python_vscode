@@ -194,6 +194,14 @@ class AppTests(unittest.TestCase):
             window.sample_sent(dict(sample='S1', mode='files'))
             self.assertEqual(len(registered), 2)
             self.assertIn('send_mode', window.fields['copy'])
+            # everything was sent loose before: ② is still the button to press (it registers the takeover task)
+            fields = window.fields['copy']
+            fields['target_bnal'].set(True)
+            fields['bnal_mode'].set('一覧から選択')
+            window.copy_ready = (window.copy_signature(), dict(copy=0, skip=675, takeover=675))
+            window.update_copy_step()
+            self.assertIn('前に送った 675件', window.copy_step.get())
+            self.assertEqual(str(window.copy_run_button.cget('style')), 'FileOpsGo.TButton')
             self.assertEqual(window.rate_limit(), float(jobs.DEFAULT_RATE_MB))
         finally:
             window.destroy()

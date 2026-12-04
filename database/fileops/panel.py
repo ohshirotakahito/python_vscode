@@ -385,6 +385,11 @@ class FileOpsPanel(ttk.Frame):
         if self.queue_bar is not None:
             self.queue_bar.pack_forget()
 
+    def collect_input(self):
+        """The copy input is a「メインサーバーへ集める」one (BNAL@ picked from the list): ② registers tasks."""
+        fields = self.fields['copy']
+        return bool(fields['target_bnal'].get() and fields['bnal_mode'].get() == '一覧から選択')
+
     def update_copy_step(self):
         """Colour the button to press next and say whether the current input is ready to copy."""
         if not hasattr(self, 'copy_run_button'):
@@ -403,6 +408,12 @@ class FileOpsPanel(ttk.Frame):
             if summary.get('copy'):
                 text = (f"✔ 準備できました：コピー {summary['copy']}件 / {summary.get('size', '?')}"
                         f"　スキップ {summary.get('skip', 0)}件（同名あり）　→ 緑の「② コピー実行」を押してください")
+                color, preview_style, run_style = 'success', 'TButton', 'FileOpsGo.TButton'
+            elif summary.get('takeover') or (summary.get('skip') and self.collect_input()):
+                # 前に送った分が同期用共有にある: ② でコピーはせず、同期・移動のタスクに登録して analysis まで運ぶ
+                count = summary.get('takeover') or summary.get('skip')
+                text = (f"送るファイルはありません。前に送った {count}件が同期用共有にあります"
+                        '　→ 緑の「② コピー実行」でタスクに登録し、届いたものから自動で analysis へ入れます（コピーはしません）')
                 color, preview_style, run_style = 'success', 'TButton', 'FileOpsGo.TButton'
             else:
                 text = (f"コピーするファイルはありません（スキップ {summary.get('skip', 0)}件・すべてコピー先にあります）。"
@@ -1076,6 +1087,9 @@ class FileOpsPanel(ttk.Frame):
                     found = re.match(r'\s*スキップ予定: (\d+)件', value)
                     if found:
                         self.preview_counts['skip'] = int(found[1])
+                    found = re.match(r'\s*すでに同期用共有にある.*: (\d+)件', value)
+                    if found:
+                        self.preview_counts['takeover'] = int(found[1])
                     found = re.match(r'コピーしたファイル: (\d+)件 / スキップ: (\d+)件', value)
                     if found:
                         self.preview_counts.update(copied=int(found[1]), skipped=int(found[2]))
