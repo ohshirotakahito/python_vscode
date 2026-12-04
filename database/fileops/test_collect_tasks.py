@@ -128,7 +128,7 @@ class CollectTaskTest(unittest.TestCase):
 
 
 class ZipSendTest(unittest.TestCase):
-    """「zip でまとめて」: step 1 (jobs.send_zipped) → sync → step 2/3 (collect_tasks) on local folders."""
+    """「zip でまとめて」: step 1 (jobs.send_collect) → sync → step 2/3 (collect_tasks) on local folders."""
 
     def setUp(self):
         from unittest.mock import patch
@@ -247,6 +247,22 @@ class ZipSendTest(unittest.TestCase):
         text, events = self.run_job(samples='S2')
         self.assertEqual(events, [{'sample': 'S2', 'mode': 'complete'}])
         self.assertIn('S2: ✔ メイン（QTserver）の analysis にすべてそろっています', text)
+
+    def test_files_mode_sends_only_what_main_lacks(self):
+        text, events = self.run_job(send_mode='ファイルのまま')
+        self.assertIn('この PC は通りません', text)
+        # S1: the 3 B@@ main lacks (not #003 without ANAL, not b #002 main has); S2: only the earlier loose #001
+        sync = lambda sample, target: sorted(p.name[-8:] for p in self.folder('QDserver', 'DT_server', sample, target).glob('B@@*'))
+        self.assertEqual((sync('S1', 'a'), sync('S1', 'b'), sync('S2', 'a')),
+                         (['001.tdms', '002.tdms'], ['001.tdms'], ['001.tdms', '002.tdms']))
+        self.assertEqual(sorted(e['sample'] for e in events), ['S1', 'S2'])
+        self.assertTrue(all(e['mode'] == 'files' for e in events))
+        tasks = [self.task(dict(e, pairs=[p for p in self.pairs if p[0] == e['sample']])) for e in events]
+        self.sync()
+        for task in tasks:
+            self.assertTrue(ct.check(task, self.path_of)['done'])
+            self.assertEqual(ct.finish(task, ct.plan_finish(task, self.path_of), self.path_of, self.root / 'logs')['status'], '完了')
+        self.assertEqual(len(list(self.folder('QTserver', 'analysis', 'S2', 'a').iterdir())), 2)
 
     def test_problem_keeps_the_zip(self):
         _, events = self.run_job()

@@ -363,7 +363,7 @@ class FileOpsPanel(ttk.Frame):
             fields['target_' + key].set(key == 'bnal')
         fields['bnal_mode'].set('一覧から選択')
         fields['bnal_selection'].set(json.dumps(job['pairs'], ensure_ascii=False))
-        fields['send_mode'].set('zip でまとめて')
+        fields['send_mode'].set('ファイルのまま')   # 1 件が数 MB の B@@ はサーバーの中でコピーするほうが速い
         self.queue_signature = self.copy_signature()
         labels = self.queue_labels()
         self.queue_box.configure(values=labels)
@@ -373,7 +373,7 @@ class FileOpsPanel(ttk.Frame):
             f"{self.queue_index + 1} 件目を下の入力欄に入れました（コピー済み {done}/{len(self.queue_jobs)}）。"
             '「コピー予定を確認」で件数を見てから「コピー実行」→ 終わったら「次へ ▶」。'
             f"　書き込み先: //{job['server']}/{fields['destination'].get()}/{job['experiment']}"
-            f"（{job['dest_server']} へ同期）。サンプルごとの zip で送り、届いたものから「同期・移動」タブが"
+            f"（{job['dest_server']} へ同期）。メインに無い B@@ だけを送り、届いたサンプルから「同期・移動」タブが"
             '自動で analysis へ展開します（このアプリを開いている間）。')
         # 受け取った入力は、そのまま予定の確認まで進める（何も変更しない）。済んだら「② コピー実行」を押すだけ
         self.after(150, lambda: None if self.busy else self.submit('copy', True))

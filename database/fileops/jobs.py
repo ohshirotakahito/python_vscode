@@ -139,13 +139,14 @@ def sample_done(sample, **extra):
     print(SAMPLE_PREFIX + json.dumps(dict(sample=sample, **extra), ensure_ascii=False), flush=True)
 
 
-def copy_with_progress(plans, samples=None, empty_error=None, prepare=None):
+def copy_with_progress(plans, samples=None, empty_error=None, prepare=None, only=None):
     """一時ファイルへコピーしてから正式名にし（上書きしない）、件数と転送バイト数をGUIへ通知する。
 
     COPY_WORKERS 本を同時に進める。中止はファイルの切れ目で効く（コピー中のファイルは終わるまで待つ）。
     samples（plans と同じ長さのサンプル名）を渡すと、サンプルの全ファイルが済むたびに SAMPLE_PREFIX で知らせる。
     1 ファイルの往復は「一時名へサーバー内コピー → 正式名へ変更」だけ（有無は予定づくりの一覧で済ませてある）。
-    empty_error: 対象ファイルが 1 件も無いときに出す ValueError の文。prepare: 一覧のあと、コピーの前に呼ぶ（フォルダ作成）。"""
+    empty_error: 対象ファイルが 1 件も無いときに出す ValueError の文。prepare: 一覧のあと、コピーの前に呼ぶ（フォルダ作成）。
+    only: {コピー元フォルダ: 名前の集合} を渡すと、そこに無いファイルはコピーしない（数にも入れない）。"""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     files = []
     skipped = 0
@@ -161,6 +162,8 @@ def copy_with_progress(plans, samples=None, empty_error=None, prepare=None):
         sample = samples[index] if samples else None
         left.setdefault(sample, 0)
         for name, size, exists in rows:
+            if only is not None and not exists and name not in only.get(source, ()):
+                continue
             if exists:
                 skipped += 1
             else:
@@ -621,8 +624,8 @@ def run_job(raw):
 def copy_selected_targets(d, samples, common, create_folders):
     """選択したファイル群を元サーバーの同期共有へコピーする。"""
     import fnmatch
-    if d.get('send_mode') == 'zip':
-        return send_zipped(d, samples, common)
+    if is_collect(d):
+        return send_collect(d, samples, common)
     stocked = stocked_files({**d, 'samples': samples}, common)
     if stocked:
         print(f'\n【stockedに{len(stocked)}件あります・通常のコピー対象には含まれません】')
@@ -718,10 +721,18 @@ def copy_selected_targets(d, samples, common, create_folders):
         f'\nサンプル: {", ".join(samples)} / 接尾辞: {d["suffix"]}'))
 
 
-def send_zipped(d, samples, common):
-    """「zip でまとめて」: サンプルごとに、メインへ入れる B@@ だけを無圧縮の zip 1 個にして同期用共有へ置く。
+def is_collect(d):
+    """「メインサーバーへ集める」の入力: 10kHz Sample の T / BNAL@＊ だけを一覧から選んだコピー。"""
+    return bool(d.get('target_bnal') and d.get('bnal_mode') == '一覧から選択' and d.get('suffix') == '_10k_Sample'
+                and not any(d.get('target_' + key) for key, *_ in COPY_TARGETS if key != 'bnal'))
 
-    同期ソフトが運ぶのはサンプルごとの zip 1 個になる（小さいファイル何万件より速い）。
+
+def send_collect(d, samples, common):
+    """「メインサーバーへ集める」のステップ1。メインの実物を見て、メインへ入れる B@@ だけを送る。
+
+    ファイルのまま: コピー元サーバーの中で同期用共有へコピーする（データはこの PC を通らない。1 件が大きいときに速い）。
+    zip でまとめて: サンプルごとに、送る B@@ を無圧縮の zip 1 個にして同期用共有へ置く。
+    同期ソフトが運ぶのはサンプルごとの zip 1 個になる（小さいファイル何万件のときに速い）。
     ・メインに同じ名前・同じ #番号がある B@@、メインの ANAL に無い番号、同名でサイズ違いは入れない（ステップ3と同じ決まり）
     ・前に「ファイルのまま」送って同期用共有に残っている B@@ は入れず、そのサンプルのタスクとして引き継ぐ
     ・同じ中身の zip がもうあればそれを使う（止めたあとの再実行は続きのサンプルから）
@@ -790,24 +801,60 @@ def send_zipped(d, samples, common):
     loose_files = sum(by_sample[s]['loose_files'] for s in order)
     counts = {key: sum(by_sample[s]['counts'][key] for s in order) for key in ('same', 'duplicate', 'conflict', 'orphan')}
     no_main = [s for s in order if any('T フォルダがありません' in p for p in by_sample[s]['problems'])]
-    print('\n=== zip で送る予定（サンプルごとに zip 1 個） ===')
+    zipping = d.get('send_mode') == 'zip'
+    print('\n=== zip で送る予定（サンプルごとに zip 1 個） ===' if zipping else
+          '\n=== ファイルのまま送る予定（コピー元サーバーの中でコピー・この PC は通りません） ===')
     print(f'コピー予定: {send}件 / {format_file_size(send_bytes)}')
     print(f'スキップ予定: {sum(counts.values()) + loose_files}件')
-    print(f'  すでに同期用共有にある（前にファイルのまま送った分・そのままタスクに引き継ぎ）: {loose_files}件')
+    print(f'  すでに同期用共有にある（前に送った分・そのままタスクに引き継ぎ）: {loose_files}件')
     print(f'  メインに同じ名前あり: {counts["same"]}件 / 同じ #番号あり: {counts["duplicate"]}件')
     print(f'  メインに同じ名前でサイズ違い（送らない・要確認）: {counts["conflict"]}件')
     print(f'  メインの ANAL に無い #番号（送らない）: {counts["orphan"]}件')
     if no_main:
         print(f'  メインにサンプルの T フォルダが無い（送らない）: {"、".join(no_main)}')
-    print(f'コピー元: //{server}/{share}/{d["experiment"]}　→ zip の置き場: //{server}/{sync}/{d["experiment"]}/<サンプル>/')
-    print(f'同期先（メイン）: {main_server}　この PC を通る読み書きの上限: '
-          + (f'{d["rate_limit"]:g} MB/s' if d['rate_limit'] else 'なし'))
+    if zipping:
+        print(f'コピー元: //{server}/{share}/{d["experiment"]}　→ zip の置き場: //{server}/{sync}/{d["experiment"]}/<サンプル>/')
+        print(f'同期先（メイン）: {main_server}　この PC を通る読み書きの上限: '
+              + (f'{d["rate_limit"]:g} MB/s' if d['rate_limit'] else 'なし'))
+    else:
+        print(f'コピー元: //{server}/{share}/{d["experiment"]}　→ //{server}/{sync}/{d["experiment"]}（{main_server} へ同期）')
+    average = send_bytes / send if send else 0
+    if zipping and average >= 2 * 1024 * 1024:
+        print(f'※ 1 件が平均 {format_file_size(average)} と大きいので、送り方「ファイルのまま」のほうが速く済みます'
+              '（zip はこの PC を通り、速度上限がかかります）。')
+    elif not zipping and send >= 2000 and average < 1024 * 1024:
+        print(f'※ 1 件が平均 {format_file_size(average)} と小さいファイルが多いので、「zip でまとめて」のほうが同期が速いかもしれません。')
     for sample in order:
         e = by_sample[sample]
-        print(f'  {sample}: zip {len(e["members"])}件 / {format_file_size(sum(m[2] for m in e["members"]))}'
+        print(f'  {sample}: {"zip" if zipping else "送る"} {len(e["members"])}件 / {format_file_size(sum(m[2] for m in e["members"]))}'
               + (f'　引き継ぎ {e["loose_files"]}件' if e['loose_files'] else '')
               + (f'　送らない {sum(e["counts"].values())}件' if sum(e['counts'].values()) else ''))
     if d.get('preview'):
+        return
+
+    def nothing_to_send(sample, e):
+        if e['counts']['conflict'] or e['counts']['orphan'] or sample in no_main:
+            print(f'{sample}: 送れるものはありません。メインに入れられないもの（上の「送らない」）があるので確認してください。')
+        else:
+            print(f'{sample}: ✔ メイン（{main_server}）の analysis にすべてそろっています。この作業は完了です。')
+            sample_done(sample, mode='complete')
+
+    if not zipping:
+        plans, plan_samples, only = [], [], {}
+        for sample in order:
+            e = by_sample[sample]
+            targets = list(dict.fromkeys([m[0] for m in e['members']] + e['loose']))
+            if not targets:
+                nothing_to_send(sample, e)
+                continue
+            for pair in targets:
+                rel = ct.bnal_rel(d['experiment'], *pair)
+                source = str(path_of(server, share, rel))
+                plans.append((source, str(path_of(server, sync, rel)), '.tdms'))
+                plan_samples.append(sample)
+                only[source] = {m[1] for m in e['members'] if m[0] == pair}
+        if plans:   # サンプルの分が済むたびに（前に送った分だけのサンプルはすぐに）タスクへ登録される
+            copy_with_progress(plans, plan_samples, only=only)
         return
 
     limit = ct.RateLimit(d['rate_limit'])
@@ -840,11 +887,8 @@ def send_zipped(d, samples, common):
         if not members:
             if e['loose']:
                 print(f'{sample}: zip で送るものはありません。前に送った {e["loose_files"]}件をタスクに引き継ぎました。')
-            elif e['counts']['conflict'] or e['counts']['orphan'] or sample in no_main:
-                print(f'{sample}: 送れるものはありません。メインに入れられないもの（上の「送らない」）があるので確認してください。')
             else:
-                print(f'{sample}: ✔ メイン（{main_server}）の analysis にすべてそろっています。この作業は完了です。')
-                sample_done(sample, mode='complete')
+                nothing_to_send(sample, e)
             continue
         digest = hashlib.sha1(json.dumps([[list(m[0]), m[1], m[2]] for m in members]).encode()).hexdigest()[:10]
         name = f'{sample}__BNAL-{digest}.zip'
