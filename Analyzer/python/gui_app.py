@@ -4307,7 +4307,7 @@ class ServerBnalPage(QWidget):
         def run(log, progress, cancelled):
             started = datetime.now()
             eta = Eta()
-            work = {"total": 0, "done": 0, "files": 0, "started": 0}
+            work = {"total": 0, "done": 0, "files": 0, "started": 0, "log_failures": 0}
             outs, failed, all_pairs, batch = [], 0, [], pairs
             removed, touched = set(), set()
 
@@ -4385,7 +4385,7 @@ class ServerBnalPage(QWidget):
                 f"　B@@ 整形・保存 {timings['save']:.1f} 秒")
             if not cancelled():
                 progress(100, f"{work['started']}/{work['files']} ファイル")
-            return finish(scheduled, refresh, outs, failed, work["files"], started, log, cancelled)
+            return finish(scheduled, refresh, outs, failed, work, started, log, cancelled)
 
         def check(batch, log, progress, pct, cancelled, sync_removed, removed):
             plan = []
@@ -4524,6 +4524,14 @@ class ServerBnalPage(QWidget):
                     return True
                 return False
 
+            def record_run(**row):
+                try:
+                    server_anal.log_run(BNAL_LOG, **row)
+                except OSError as exc:
+                    work["log_failures"] += 1
+                    if work["log_failures"] == 1:
+                        log(f"  実行履歴に記録できませんでした（解析は続行します）: {BNAL_LOG}\n    {exc}")
+
             def collect(future):
                 nonlocal failed
                 r, t, key, name, a, n_bytes, t0, row = in_flight.pop(future)
@@ -4536,8 +4544,8 @@ class ServerBnalPage(QWidget):
                 except Exception as e:
                     failed += 1
                     log(f"  ✖ {name}  {a.name}\n    {e}")
-                    server_anal.log_run(BNAL_LOG, **row, out="", seconds=f"{time.perf_counter() - t0:.1f}",
-                                        status="error", error=str(e))
+                    record_run(**row, out="", seconds=f"{time.perf_counter() - t0:.1f}",
+                               status="error", error=str(e))
                     live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
                     return
                 for part, seconds in spent.items():
@@ -4548,8 +4556,8 @@ class ServerBnalPage(QWidget):
                 live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
                 self.run_count.emit(key[0], name, made[key])
                 log(f"  ● {name}  {Path(out).name}  長い信号 {n_long}  MAX Right Read {max_rr}")
-                server_anal.log_run(BNAL_LOG, **row, out=out, seconds=f"{sum(spent.values()):.1f}",
-                                    status="ok", error="")
+                record_run(**row, out=out, seconds=f"{sum(spent.values()):.1f}",
+                           status="ok", error="")
                 outs.append(out)
                 show(name, a)
 
@@ -4587,10 +4595,12 @@ class ServerBnalPage(QWidget):
                         status()
             return outs, failed
 
-        def finish(pairs, refresh, outs, failed, n_files, started, log, cancelled):
-            result = f"{len(outs)} / {n_files} ファイル" + (f"　失敗 {failed}" if failed else "") \
+        def finish(pairs, refresh, outs, failed, work, started, log, cancelled):
+            result = f"{len(outs)} / {work['files']} ファイル" + (f"　失敗 {failed}" if failed else "") \
                 + ("　中止" if cancelled() else "")
-            log(f"完了 {result}　記録: {BNAL_LOG}")
+            log(f"完了 {result}　実行履歴: {BNAL_LOG}")
+            if work["log_failures"]:
+                log(f"  実行履歴に記録できなかった件数: {work['log_failures']}")
             server_bnal.add_history({"time": started.strftime("%Y-%m-%d %H:%M:%S"), **history, "result": result})
             log(f"  条件を履歴に保存しました: {server_bnal.HISTORY}")
             if db_path:
