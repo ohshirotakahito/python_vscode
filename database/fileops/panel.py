@@ -977,6 +977,7 @@ class FileOpsPanel(ttk.Frame):
             self.copy_ready = None
         self.active_kind = data['kind']
         self.active_data = data
+        self.complete_samples, self.sent_tasks = [], 0
         self.active_sample_preview = bool(data.get('preview'))
         self.cancel_event = threading.Event()
         self.cancel_directory = tempfile.TemporaryDirectory(prefix='fileops-cancel-')
@@ -1126,10 +1127,18 @@ class FileOpsPanel(ttk.Frame):
                     elif code == 0:
                         counts = self.preview_counts
                         self.copy_ready = None
-                        self.last_copy_done = (self.copy_signature(),
-                                               f"✔ コピー完了：{counts.get('copied', '?')}件コピー・"
-                                               f"スキップ {counts.get('skipped', '?')}件（{datetime.now():%H:%M}）。"
-                                               '同期先に届くまで待ってから analysis へ移します'
+                        complete, tasks = self.complete_samples, self.sent_tasks
+                        if complete and not tasks:
+                            names = '、'.join(complete[:5]) + (f' ほか{len(complete) - 5}' if len(complete) > 5 else '')
+                            text = (f"✔ 完了：{names} はメイン（{self.active_data.get('dest_server', '')}）の analysis に"
+                                    f"すべてそろっていました。送るものはありません（{datetime.now():%H:%M}）")
+                        else:
+                            text = (f"✔ 送り出し完了：{counts.get('copied', '?')}件・スキップ {counts.get('skipped', '?')}件"
+                                    f"（{datetime.now():%H:%M}）。"
+                                    + (f"タスク {tasks}件を登録 → 「同期・移動」タブで届いたものから analysis へ入ります"
+                                       if tasks else '同期先に届くまで待ってから analysis へ移します')
+                                    + (f"。メインにそろっていたサンプル {len(complete)}件" if complete else ''))
+                        self.last_copy_done = (self.copy_signature(), text
                                                + ('。キューの次があれば「次へ ▶」' if len(self.queue_jobs) > 1 else ''))
                     self.after_idle(self.update_copy_step)
                 if code == 0 and self.active_queue is not None and self.active_queue < len(self.queue_jobs):
@@ -1355,6 +1364,12 @@ class FileOpsPanel(ttk.Frame):
             return
         job = dict(server=data['server'], share=data['share'], experiment=data['experiment'],
                    dest_server=data['dest_server'], sync_share=data['destination'], pairs=pairs)
+        if event.get('mode') == 'complete':
+            # main already has everything: nothing to track; refresh the DB so ④ Progress stops offering it
+            self.complete_samples.append(event['sample'])
+            threading.Thread(target=self.refresh_main_counts, args=(job,), daemon=True).start()
+            return
+        self.sent_tasks += 1
         if event.get('mode') == 'zip':
             job.update(zip=event['zip'], manifest=event['manifest'])
         self.register_task(job)

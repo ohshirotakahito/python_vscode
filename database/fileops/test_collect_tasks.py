@@ -243,6 +243,10 @@ class ZipSendTest(unittest.TestCase):
             self.assertFalse((self.root / server / 'DT_server' / 'E').exists())
         for task in tasks:
             self.assertTrue(ct.settled(task, self.path_of)['done'])
+        # sending again: everything is in main now → each sample says it is complete, nothing is made
+        text, events = self.run_job(samples='S2')
+        self.assertEqual(events, [{'sample': 'S2', 'mode': 'complete'}])
+        self.assertIn('S2: ✔ メイン（QTserver）の analysis にすべてそろっています', text)
 
     def test_problem_keeps_the_zip(self):
         _, events = self.run_job()

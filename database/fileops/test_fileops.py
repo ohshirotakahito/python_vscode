@@ -184,6 +184,10 @@ class AppTests(unittest.TestCase):
             window.active_data = dict(server='QDserver', share='analysis', experiment='E', dest_server='QTserver',
                                       destination='DT_server', target_bnal=True, bnal_mode='一覧から選択',
                                       bnal_selection=json.dumps([['S1', 'BNAL@a'], ['S2', 'BNAL@a']]))
+            window.complete_samples, window.sent_tasks = [], 0
+            window.refresh_main_counts = lambda job: []
+            window.sample_sent(dict(sample='S1', mode='complete'))
+            self.assertEqual((window.complete_samples, registered), (['S1'], []))
             window.sample_sent(dict(sample='S1', mode='files'))
             window.sample_sent(dict(sample='S2', mode='zip', pairs=[['S2', 'BNAL@a']], manifest={},
                                     zip=dict(sample='S2', name='S2__BNAL-x.zip', size=1)))

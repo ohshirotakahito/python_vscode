@@ -838,7 +838,13 @@ def send_zipped(d, samples, common):
             sample_done(sample, mode='files', pairs=[list(p) for p in e['loose']])
         members = e['members']
         if not members:
-            print(f'{sample}: zip で送るものはありません。')
+            if e['loose']:
+                print(f'{sample}: zip で送るものはありません。前に送った {e["loose_files"]}件をタスクに引き継ぎました。')
+            elif e['counts']['conflict'] or e['counts']['orphan'] or sample in no_main:
+                print(f'{sample}: 送れるものはありません。メインに入れられないもの（上の「送らない」）があるので確認してください。')
+            else:
+                print(f'{sample}: ✔ メイン（{main_server}）の analysis にすべてそろっています。この作業は完了です。')
+                sample_done(sample, mode='complete')
             continue
         digest = hashlib.sha1(json.dumps([[list(m[0]), m[1], m[2]] for m in members]).encode()).hexdigest()[:10]
         name = f'{sample}__BNAL-{digest}.zip'
