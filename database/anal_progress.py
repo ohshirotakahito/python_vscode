@@ -22,6 +22,9 @@ FLAG_LEGEND = ('⚠（黄の帯）＝先に片付けが必要：欠番＝ANALの
                '退避＝ANAL/stockedに退避中　混在＝ANALに同じ#番号（世代混在の疑い）。'
                '参考：差異＝共有間でT（元ファイル）数が違う　要更新＝再開地点が未取得（③ Analysis Servers で更新）　'
                'コピー不足＝解析用コピーのANALが元より少ない')
+COPY_LEGEND = ('解析用コピーのマス（元＝Tのある共有のANAL と件数で照合）：コピー＝元と一致（元にstockedなし）　'
+               'コピー(込)＝元の ANAL＋stocked と一致　コピー(除)＝元の ANAL直下だけと一致（stockedは入っていない）　'
+               'コピー不足／コピー≠＝どちらとも合わない　コピー?＝比べる元がない')
 INFO_FLAGS = progress.ANAL_INFO
 
 
@@ -69,10 +72,14 @@ def _count(bucket, cell):
         bucket['goal'] += cell['total']
 
 
-def filter_entries(entries, query='', incomplete_only=False):
+def has_copy(entry):
+    return any(c['status'] == 'copy' for c in entry['cells'].values())
+
+
+def filter_entries(entries, query='', incomplete_only=False, copies_only=False):
     query = query.strip().casefold()
     return [e for e in entries if query in f"{e['experiment']}/{e['sample']}".casefold()
-            and not (incomplete_only and e['status'] in DONE_STATES)]
+            and not (incomplete_only and e['status'] in DONE_STATES) and not (copies_only and not has_copy(e))]
 
 
 def sort_entries(entries, order='name'):
@@ -99,11 +106,28 @@ def warnings_for(entries):
             hits = [(c['group'], c[key]) for c in cells if c[key]]
             if hits:
                 lines.append(prefix + text.format(bnal_progress._listing(hits)))
+        for c in cells:
+            match = c.get('match') if c['status'] == 'copy' else None
+            if match and match['kind'] not in ('same', 'with_stocked'):
+                lines.append(prefix + f"解析用コピー {c['group']}: " + progress.copy_match_text(match))
     return lines
 
 
 def number_text(number):
     return f'#{number:03d}' if number is not None else ''
+
+
+def copy_mark(cell):
+    """Map text of an analysis copy: 'コピー', 'コピー(込)', 'コピー(除)', 'コピー不足', 'コピー≠', 'コピー?'."""
+    match = cell.get('match')
+    return 'コピー' + (progress.COPY_MARK[match['kind']] if match else '?')
+
+
+def copy_check_text(cell):
+    if cell['status'] != 'copy':
+        return ''
+    match = cell.get('match')
+    return progress.copy_match_text(match) if match else progress.COPY_MATCH['no_source']
 
 
 def progress_text(cell):
@@ -120,9 +144,10 @@ def resume_text(cell):
     return number_text(cell['resume']) or ('欠番のみ' if cell['gaps'] else '—')
 
 
-DETAIL_COLUMNS = ('experiment', 'sample', 'group', 'total', 'analysed', 'progress', 'state',
+DETAIL_COLUMNS = ('experiment', 'sample', 'group', 'total', 'analysed', 'progress', 'state', 'copy_check',
                   'mixed', 'stocked', 'duplicate_risk', 'resume', 'gaps', 'missing', 'last_success')
 DETAIL_TITLES = ('プロジェクト名', 'サンプル名', '共有', 'T（直下＋stocked）', 'ANAL（直下＋stocked）', '進捗', '状態',
+                 '解析用コピーの照合（stocked込み／除く）',
                  'ANALの#番号重複', 'ANAL/stockedへの退避', '実験重複の可能性',
                  '再開地点', '欠番（途中の未解析）', '未解析の#番号（すべて）', '最終取得 UTC')
 SUMMARY_COLUMNS = ('group', 'samples', 'complete', 'partial', 'unstarted', 'unknown', 'copy', 'tdms', 'rate')
@@ -143,7 +168,7 @@ def detail_values(entry, cell):
     return dict(experiment=entry['experiment'], sample=entry['sample'], group=cell['group'],
                 total='—' if cell['total'] is None else cell['total'],
                 analysed='—' if cell['analysed'] is None else cell['analysed'],
-                progress=progress_text(cell), state=cell['state'],
+                progress=progress_text(cell), state=cell['state'], copy_check=copy_check_text(cell),
                 resume=resume_text(cell), gaps=rackstation_view.number_ranges(cell['gaps']) if cell['gaps'] else '',
                 missing=(row.get('anal_missing') or '') if cell['checked'] else '要更新',
                 stocked=stocked, mixed=duplicate, duplicate_risk=duplicate_risk,
@@ -183,6 +208,7 @@ def create_map_view(frame, jump):
                           '再開地点＝中断したANALを再開する#番号。マスにマウスで詳細、クリックで明細へ移動します。',
               style='Muted.TLabel', padding=(8, 2)).pack(fill='x')
     ttk.Label(frame, text=FLAG_LEGEND, style='Muted.TLabel', padding=(8, 0)).pack(fill='x')
+    ttk.Label(frame, text=COPY_LEGEND, style='Muted.TLabel', padding=(8, 0)).pack(fill='x')
     body = ttk.Frame(frame)
     body.pack(fill='both', expand=True, padx=8, pady=4)
     canvas = tk.Canvas(body, bg=ui_theme.FIELD, highlightthickness=0)
@@ -243,9 +269,11 @@ def create_map_view(frame, jump):
                                                fill=cell_color(cell), outline='')
                 state['hover'][item] = (e, group)
                 if cell:
-                    text = ('コピー' if cell['status'] == 'copy' else
+                    text = (copy_mark(cell) if cell['status'] == 'copy' else
                             '—' if cell['ratio'] is None else f"{min(cell['ratio'], 9.99) * 100:.0f}%")
-                    item = canvas.create_text(x + cell_w / 2, y + row_h / 2, text=text, fill=ui_theme.TEXT, font=small)
+                    odd = cell['status'] == 'copy' and (cell.get('match') or {}).get('kind') in ('short', 'other')
+                    item = canvas.create_text(x + cell_w / 2, y + row_h / 2, text=text, font=small,
+                                              fill=warn if odd else ui_theme.TEXT)
                     state['hover'][item] = (e, group)
             canvas.create_text(rate_x, y + row_h / 2, anchor='w', fill=ui_theme.TEXT, font=font,
                                text='—' if e['ratio'] is None else f"{e['ratio'] * 100:.1f}%")
@@ -265,7 +293,7 @@ def create_map_view(frame, jump):
                 mark = canvas.bbox(item)[2] + 8
             if notes:
                 canvas.create_text(mark, y + row_h / 2, anchor='w', text='・'.join(notes), fill=ui_theme.DIM, font=small)
-        width = flag_x + small.measure('⚠ 欠番・退避・混在　差異・要更新') + 16
+        width = flag_x + small.measure('⚠ 欠番・退避・混在　差異・要更新・コピー不足') + 16
         canvas.configure(scrollregion=(0, 0, width, header_h + len(entries) * row_h + 12))
 
     def describe(entry, group):
@@ -285,6 +313,8 @@ def create_map_view(frame, jump):
                 f"　再開地点 {resume_text(cell)}")
         if cell['gaps']:
             text += f"\n欠番 {rackstation_view.number_ranges(cell['gaps'])}"
+        if cell['status'] == 'copy':
+            text += '\n照合 ' + copy_check_text(cell)
         return head + text
 
     def found_at(event):
@@ -330,9 +360,12 @@ def create_panel(parent, window):
     bar.pack(fill='x')
     query = tk.StringVar()
     incomplete_only = tk.BooleanVar(value=False)
+    copies_only = tk.BooleanVar(value=False)
     ttk.Label(bar, text='絞り込み（プロジェクト名 / サンプル名）').pack(side='left')
     ttk.Entry(bar, textvariable=query, width=30).pack(side='left', padx=6)
     ttk.Checkbutton(bar, text='未完了のみ', variable=incomplete_only, command=lambda: show()).pack(side='left', padx=6)
+    ttk.Checkbutton(bar, text='解析用コピーのあるサンプルのみ', variable=copies_only,
+                    command=lambda: show()).pack(side='left', padx=6)
     status = tk.StringVar(value='③ Analysis Servers で更新した保存済み情報から集計します（サーバーには接続しません）。')
     ttk.Label(window, textvariable=status, padding=(8, 4), wraplength=1300).pack(side='bottom', fill='x')
     views = ttk.Notebook(window)
@@ -353,7 +386,7 @@ def create_panel(parent, window):
     warning_box.pack(fill='x', expand=True)
     detail_tree = parent.table(DETAIL_COLUMNS, DETAIL_TITLES, 18, True, parent=detail_tab)
     for col in DETAIL_COLUMNS:
-        detail_tree.column(col, width=220 if col in ('gaps', 'missing', 'state', 'last_success', 'duplicate_risk')
+        detail_tree.column(col, width=460 if col == 'copy_check' else 220 if col in ('gaps', 'missing', 'state', 'last_success', 'duplicate_risk')
                            else 180 if col in ('mixed', 'stocked') else 130)
     for tag in ('unstarted', 'partial', 'complete', 'excess'):
         detail_tree.tag_configure(tag, background=ui_theme.row(dict(unstarted='danger', partial='warning',
@@ -381,7 +414,7 @@ def create_panel(parent, window):
     set_map = create_map_view(map_tab, jump)
 
     def show(*_):
-        entries = filter_entries(saved['entries'], query.get(), incomplete_only.get())
+        entries = filter_entries(saved['entries'], query.get(), incomplete_only.get(), copies_only.get())
         groups = group_order(saved['samples'], bnal_progress.group_labels(parent.configured))
         set_map(entries, groups)
         detail_tree.delete(*detail_tree.get_children())
@@ -439,6 +472,7 @@ def create_panel(parent, window):
         """From ① Plan & Issues: show every row of these (experiment, sample) in the detail tab, selected."""
         wanted = set(keys)
         incomplete_only.set(False)
+        copies_only.set(False)
         query.set('')
         reload_db()
         views.select(detail_tab)

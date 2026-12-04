@@ -62,7 +62,9 @@ def format_file_size(size):
         value /= 1024
 
 
-COPY_WORKERS = 3   # 同時にコピーするファイル数（サーバー 1 台あたりの同時アクセスの目安 3 まで）
+STALE_PART_SECONDS = 3600   # この時間より古い自分の一時ファイルは、前回止まったコピーの残りとして消す
+LIST_FILES_MAX = 2000   # コピー予定のログにファイルを 1 行ずつ出す上限（超えるとフォルダごとの件数）
+COPY_WORKERS = 3  # 同時にコピーするファイル数（サーバー 1 台あたりの同時アクセスの目安 3 まで）
 
 
 def _copy_file(source, target):
@@ -80,6 +82,41 @@ def _copy_file(source, target):
         shutil.copyfile(source, target)
 
 
+def report_scan(stage, done, count, files, started):
+    """予定づくり（フォルダ一覧の読み取り）の進み具合を GUI へ通知する。"""
+    print(PROGRESS_PREFIX + json.dumps(dict(phase='scan', stage=stage, folders=done, folder_count=count,
+                                            files=files, elapsed=time.monotonic() - started)), flush=True)
+
+
+def scan_folders(plans, stale=None):
+    """[(コピー元, コピー先, 拡張子)] → [(コピー元, コピー先, [(名前, サイズ, コピー先に同名あり)])]。
+
+    フォルダごとに一覧を 1 回ずつ読む（ファイルごとにサーバーへ問い合わせない）。進み具合を GUI へ通知する。"""
+    started = last = time.monotonic()
+    out, files = [], 0
+    for index, (source, destination, extension) in enumerate(plans, 1):
+        check_cancel()
+        with os.scandir(source) as entries:
+            found = sorted((entry.name, entry.stat().st_size) for entry in entries
+                           if entry.is_file() and entry.name.lower().endswith(extension.lower()))
+        try:
+            with os.scandir(destination) as entries:
+                listed = list(entries)
+        except (FileNotFoundError, NotADirectoryError):
+            listed = []
+        present = {entry.name.casefold() for entry in listed}
+        if stale is not None:   # このツールの一時ファイルで、1時間以上前のもの（アプリやPCが止まって残ったもの）
+            stale += [entry.path for entry in listed if entry.name.startswith('.fileops-')
+                      and entry.name.endswith('.part') and time.time() - entry.stat().st_mtime > STALE_PART_SECONDS]
+        rows = [(name, size, name.casefold() in present) for name, size in found]
+        files += len(rows)
+        out.append((source, destination, rows))
+        if time.monotonic() - last >= 0.25 or index == len(plans):
+            report_scan('files', index, len(plans), files, started)
+            last = time.monotonic()
+    return out
+
+
 def copy_with_progress(plans):
     """一時ファイルへコピーしてから正式名にし（上書きしない）、件数と転送バイト数をGUIへ通知する。
 
@@ -88,16 +125,22 @@ def copy_with_progress(plans):
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     files = []
     skipped = 0
-    for source, destination, extension in plans:
-        check_cancel()
-        with os.scandir(source) as entries:
-            for entry in sorted(entries, key=lambda e: e.name):
-                if entry.is_file() and entry.name.lower().endswith(extension.lower()):
-                    target = os.path.join(destination, entry.name)
-                    if os.path.exists(target):
-                        skipped += 1
-                    else:
-                        files.append((entry.path, target, entry.stat().st_size))
+    stale = []
+    for source, destination, rows in scan_folders(plans, stale):
+        for name, size, exists in rows:
+            if exists:
+                skipped += 1
+            else:
+                files.append((os.path.join(source, name), os.path.join(destination, name), size))
+    removed = 0
+    for path in stale:
+        try:
+            os.unlink(path)
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f'前回止まったコピーの一時ファイル（.fileops-…part）を {removed}件 消しました。', flush=True)
     total = sum(size for _, _, size in files)
     done = completed = copied = 0
     started = time.monotonic()
@@ -530,8 +573,10 @@ def copy_selected_targets(d, samples, common, create_folders):
             print(f'  {source} → {destination} {conflict}')
         print('必要なファイルは「stockedを確認・取り出し」から移動し、コピー予定を再確認してください。')
     plans = []
-    for sample in samples:
+    started = time.monotonic()
+    for sample_index, sample in enumerate(samples):
         check_cancel()
+        report_scan('samples', sample_index, len(samples), len(plans), started)
         source = common.server_path(d['server'], d['share'], d['experiment'], sample, sample + d['suffix'])
         require_directory(source)
         destination = common.server_path(d['server'], d['destination'], d['experiment'], sample, sample + d['suffix'])
@@ -560,16 +605,10 @@ def copy_selected_targets(d, samples, common, create_folders):
     if d.get('preview'):
         copy_count = skip_count = total_bytes = 0
         groups = []
-        for source, destination, extension in plans:
+        for source, destination, found in scan_folders(plans):
             rows = []
-            with os.scandir(source) as entries:
-                files = sorted((entry.name for entry in entries
-                                if entry.is_file() and entry.name.lower().endswith(extension.lower())))
-            for name in files:
-                source_file = os.path.join(source, name)
-                destination_file = os.path.normpath(os.path.join(destination, name))
-                size = os.path.getsize(source_file)
-                if os.path.exists(destination_file):
+            for name, size, exists in found:
+                if exists:
                     action = '既存・スキップ'
                     skip_count += 1
                 else:
@@ -588,12 +627,21 @@ def copy_selected_targets(d, samples, common, create_folders):
         print(f'コピー先: //{d["server"]}/{d["destination"]}/{d["experiment"]}')
         print(f'サンプル: {", ".join(samples)} / 接尾辞: {d["suffix"]}')
 
-        print('\n=== ファイル一覧 ===')
-        for source, destination, rows in groups:
-            print(f'\nコピー元フォルダ: {source}')
-            print(f'コピー先フォルダ: {destination}')
-            for index, (action, name, size) in enumerate(rows, start=1):
-                print(f'  {index:>3}. [{action}] {name}  ({format_file_size(size)})')
+        if copy_count + skip_count <= LIST_FILES_MAX:
+            print('\n=== ファイル一覧 ===')
+            for source, destination, rows in groups:
+                print(f'\nコピー元フォルダ: {source}')
+                print(f'コピー先フォルダ: {destination}')
+                for index, (action, name, size) in enumerate(rows, start=1):
+                    print(f'  {index:>3}. [{action}] {name}  ({format_file_size(size)})')
+        else:
+            # 何十万行もログに出すと画面が追いつかないため、フォルダごとの 1 行にまとめる。
+            print(f'\n=== フォルダ一覧（{len(groups)}フォルダ・ファイルが{LIST_FILES_MAX}件を超えるためフォルダごとの件数） ===')
+            print(f'コピー先: {os.path.commonpath([destination for _, destination, _ in groups])}')
+            for index, (source, _, rows) in enumerate(groups, start=1):
+                copies = [size for action, _, size in rows if action == 'コピー']
+                print(f'  {index:>4}. {source}  コピー {len(copies)}件 / {format_file_size(sum(copies))}'
+                      f'　スキップ {len(rows) - len(copies)}件')
         print('\n※「既存・スキップ」はコピー先に同名ファイルがあり、上書きしない項目です。')
         print('※確認だけではコピーしません。実行時には標準フォルダ構造も作成します。')
         print('※確認後にファイルが変わると、実行結果も変わる場合があります。')

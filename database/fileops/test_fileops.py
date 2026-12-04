@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 from unittest.mock import Mock
 import threading
+import time
 import tkinter as tk
 
 from database.fileops import jobs, panel  # jobs が同じフォルダを import パスに入れる
@@ -111,6 +112,66 @@ class AppTests(unittest.TestCase):
             self.assertEqual((stocked / 'b.tdms').read_bytes(), b'b')
             self.assertEqual((root / 'b.tdms').read_bytes(), b'keep')
             self.assertEqual(list(dest.iterdir()), [])
+
+    def test_scan_folders_reports_progress_and_existing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            plans = []
+            for n in range(3):
+                source, dest = Path(temp, f's{n}'), Path(temp, f'd{n}')
+                source.mkdir()
+                (source / 'a.tdms').write_bytes(b'12345')
+                (source / 'note.txt').write_bytes(b'x')
+                plans.append((str(source), str(dest), '.tdms'))
+            Path(temp, 'd1').mkdir()
+            Path(temp, 'd1', 'A.TDMS').write_bytes(b'')   # 同名（大文字小文字違い）はスキップ扱い
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                found = jobs.scan_folders(plans)
+            self.assertEqual([rows for _, _, rows in found],
+                             [[('a.tdms', 5, False)], [('a.tdms', 5, True)], [('a.tdms', 5, False)]])
+            progress = [json.loads(line[len(jobs.PROGRESS_PREFIX):]) for line in output.getvalue().splitlines()
+                        if line.startswith(jobs.PROGRESS_PREFIX)]
+            self.assertEqual(progress[-1]['phase'], 'scan')
+            self.assertEqual((progress[-1]['folders'], progress[-1]['folder_count'], progress[-1]['files']), (3, 3, 3))
+
+    def test_rerun_removes_only_old_own_temporary_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source, dest = Path(temp, 'source'), Path(temp, 'dest')
+            source.mkdir()
+            dest.mkdir()
+            (source / 'a.tdms').write_bytes(b'abc')
+            old, fresh, other = dest / '.fileops-1234-a.tdms.part', dest / '.fileops-9999-b.tdms.part', dest / 'x.part'
+            for path in (old, fresh, other):
+                path.write_bytes(b'x')
+            os.utime(old, (time.time() - 7200, time.time() - 7200))
+            os.utime(other, (time.time() - 7200, time.time() - 7200))
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                jobs.copy_with_progress([(str(source), str(dest), '.tdms')])
+            self.assertFalse(old.exists())
+            self.assertTrue(fresh.exists())   # 別のコピーが書いている最中かもしれない
+            self.assertTrue(other.exists())
+            self.assertEqual((dest / 'a.tdms').read_bytes(), b'abc')
+            self.assertIn('1件 消しました', output.getvalue())
+
+    def test_large_copy_preview_lists_folders_not_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            def local_path(*parts):
+                return str(Path(temp, *parts))
+            folder = Path(local_path('Rackstation', 'analysis', 'E', 'S', 'S_10k_Sample', 'T'))
+            folder.mkdir(parents=True)
+            for n in range(5):
+                (folder / f'B{n}.tdms').write_bytes(b'1')
+            Path(local_path('Rackstation', 'RT_server')).mkdir(parents=True)
+            data = dict(kind='copy', server='Rackstation', dest_server='QTserver', share='analysis',
+                        destination='RT_server', experiment='E', samples='S', suffix='_10k_Sample',
+                        target_text=False, target_raw=True, target_anal=False, target_bnal=False, preview=True)
+            output = io.StringIO()
+            with patch.object(common, 'server_path', local_path), patch.object(jobs, 'LIST_FILES_MAX', 3), \
+                    contextlib.redirect_stdout(output):
+                jobs.run_job(data)
+            self.assertIn('コピー予定: 5件', output.getvalue())
+            self.assertIn('コピー 5件', output.getvalue())
+            self.assertNotIn('[コピー] B0.tdms', output.getvalue())
 
     def test_copy_progress_and_partial_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:

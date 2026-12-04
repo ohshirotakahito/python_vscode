@@ -101,6 +101,47 @@ def best_share(cells):
     return max(known, key=lambda c: (min(c['ratio'], 1), c['status'] != 'excess', -(c['remaining'] or 0)))
 
 
+COPY_MATCH = dict(same='元のANALと一致', with_stocked='元の ANAL＋ANAL/stocked と一致（stockedも含めてコピー）',
+                  without_stocked='元の ANAL 直下だけと一致（stockedは含めずにコピー）',
+                  short='元より少ない（stockedを含めても含めなくても合わない）',
+                  other='元と合わない（stockedを含めても含めなくても合わない）', no_source='比べる元（Tのある共有）がない')
+COPY_MARK = dict(same='', with_stocked='(込)', without_stocked='(除)', short='不足', other='≠', no_source='?')
+
+
+def copy_match(copy, originals):
+    """How an analysis copy's ANAL (+ its own ANAL/stocked) matches the ANAL of the shares that hold T.
+
+    An original with ANAL/stocked can be copied two ways: with its stocked files (count = ANAL + stocked) or
+    without (count = ANAL only). The first original that matches either way is reported (best share first).
+    Counts only: the #numbers of a copy are not saved, so an equal count is the evidence used."""
+    count = copy['analysed'] or 0
+    known = [o for o in originals if o['analysed']]
+    result = dict(count=count, copy_stocked=copy['stocked'], source=None, original=None, direct=None, stocked=None)
+    if not known:
+        return dict(result, kind='no_source')
+    for o in known:
+        direct = o['analysed'] - o['stocked']
+        found = (('with_stocked' if o['stocked'] else 'same') if count == o['analysed'] else
+                 'without_stocked' if o['stocked'] and count == direct else None)
+        if found:
+            return dict(result, kind=found, source=o.get('group'), original=o['analysed'], direct=direct,
+                        stocked=o['stocked'])
+    o = known[0]
+    direct = o['analysed'] - o['stocked']
+    return dict(result, kind='short' if count < direct else 'other', source=o.get('group'), original=o['analysed'],
+                direct=direct, stocked=o['stocked'])
+
+
+def copy_match_text(match):
+    """'元の ANAL 直下だけと一致（…）　コピー 213 ／ 元 QTserver/backup: ANAL 213＋stocked 15'."""
+    text = COPY_MATCH[match['kind']]
+    if match['original'] is not None:
+        text += (f"　コピー {match['count']:,}" + (f"（うちコピー側stocked {match['copy_stocked']:,}）" if match['copy_stocked'] else '')
+                 + f" ／ 元{' ' + match['source'] if match['source'] else ''}: ANAL {match['direct']:,}"
+                 f"＋stocked {match['stocked']:,}")
+    return text
+
+
 def assess_sample(cells):
     """(best share, flags) of one sample over every share holding it; sets 'coverage' on its analysis copies.
 
@@ -108,8 +149,12 @@ def assess_sample(cells):
     コピー不足 (an analysis copy holds fewer ANAL than the best share)."""
     best = best_share(cells)
     copies = [c for c in cells if c['status'] == 'copy' and c is not best]
+    originals = [best] + [c for c in cells if c['status'] != 'copy' and c is not best]
     for c in copies:
         c['coverage'] = c['analysed'] / best['analysed'] if best['analysed'] else None
+        c['match'] = copy_match(c, originals if best['status'] != 'copy' else [])
+    if best['status'] == 'copy':   # only copies hold this sample: nothing to compare with
+        best['match'] = copy_match(best, [])
     flags = []
     if len({c['total'] for c in cells if c['total']}) > 1:
         flags.append('差異')

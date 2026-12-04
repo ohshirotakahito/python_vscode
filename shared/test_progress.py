@@ -57,6 +57,33 @@ class AnalShareTests(TestCase):
         self.assertIsNone(main.get('coverage'))
 
 
+class CopyMatchTests(TestCase):
+    def kinds(self, original, *copies):
+        cells = [progress.anal_share(original)] + [progress.anal_share(row(t=0, anal=n)) for n in copies]
+        progress.assess_sample(cells)
+        return [c['match']['kind'] for c in cells[1:]]
+
+    def test_with_and_without_stocked(self):
+        # 元: ANAL 直下 85 ＋ stocked 15 = 100
+        self.assertEqual(self.kinds(row(t=100, anal=85, anal_stocked=15), 100, 85, 80, 90),
+                         ['with_stocked', 'without_stocked', 'short', 'other'])
+        self.assertEqual(self.kinds(row(t=100, anal=100), 100, 99), ['same', 'short'])
+
+    def test_any_original_share_can_match_and_is_named(self):
+        main = dict(progress.anal_share(row(t=100, anal=100)), group='A')
+        older = dict(progress.anal_share(row(t=100, anal=60, anal_stocked=20)), group='B')
+        copy = progress.anal_share(row(t=0, anal=60))
+        progress.assess_sample([main, older, copy])
+        self.assertEqual((copy['match']['kind'], copy['match']['source']), ('without_stocked', 'B'))
+        self.assertIn('ANAL 直下だけと一致', progress.copy_match_text(copy['match']))
+        self.assertIn('元 B: ANAL 60＋stocked 20', progress.copy_match_text(copy['match']))
+
+    def test_copies_without_an_original(self):
+        only = [progress.anal_share(row(t=0, anal=5)), progress.anal_share(row(t=0, anal=4))]
+        progress.assess_sample(only)
+        self.assertEqual([c['match']['kind'] for c in only], ['no_source', 'no_source'])
+
+
 class BnalTests(TestCase):
     def test_states(self):
         self.assertEqual(progress.bnal_state(10, 10)[2], 'complete')

@@ -70,6 +70,10 @@ class FileOpsPanel(ttk.Frame):
             tab_bar = self.tabs.winfo_reqheight() - max(frame.winfo_reqheight() for frame in frames)
             self.after_idle(lambda: paned.sashpos(0, tab_bar + frames[0].winfo_reqheight() + 4))
         paned.bind('<Map>', place_sash)
+        # 後から上に「④ Progress から受け取った入力」の帯が出たり、ウィンドウが縮んだり、案内の行が増えたりすると
+        # 上の欄だけが縮んで実行ボタンが下のログに隠れる。高さが変わるたびに、ボタンが切れない位置まで境目を下げる
+        paned.bind('<Configure>', lambda _e: self.after_idle(self.fit_sash))
+        self.tabs.bind('<<NotebookTabChanged>>', lambda _e: self.after_idle(self.fit_sash), add='+')
         self.copy_tab()
         self.task_tab()
         self.sample_rename_tab()
@@ -264,6 +268,24 @@ class FileOpsPanel(ttk.Frame):
             var.trace_add('write', lambda *_: self.after_idle(self.update_copy_step))
         self.after_idle(self.update_copy_step)
 
+    LOG_MIN_HEIGHT = 140   # 境目を下げても、状態の行とログはこの高さだけ残す
+
+    def fit_sash(self):
+        """Lower the divider so that the open tab's inputs and buttons are not cut off (never raises it, so a
+        divider the user dragged down stays). The log keeps at least LOG_MIN_HEIGHT."""
+        try:
+            paned, current = self.paned, self.nametowidget(self.tabs.select())
+        except (tk.TclError, KeyError):
+            return
+        if not paned.winfo_ismapped() or current.winfo_reqheight() <= 1:
+            return
+        tab_bar = self.tabs.winfo_height() - current.winfo_height()
+        needed = max(tab_bar, 0) + current.winfo_reqheight() + 4
+        room = paned.winfo_height() - self.LOG_MIN_HEIGHT
+        want = min(needed, room)
+        if want > paned.sashpos(0):
+            paned.sashpos(0, want)
+
     # ---- ④ Progress から受け取った「メインサーバーへ集める」入力の順番待ち ----
     QUEUE_KEYS = ('server', 'share', 'experiment', 'samples', 'dest_server', 'destination', 'suffix',
                   'target_text', 'target_raw', 'target_anal', 'target_bnal', 'bnal_mode', 'bnal_selection')
@@ -281,6 +303,7 @@ class FileOpsPanel(ttk.Frame):
         if self.queue_bar is None:
             self.build_queue_bar()
         self.queue_bar.pack(fill='x', padx=12, pady=(8, 0), before=self.paned)
+        self.after_idle(self.fit_sash)
         self.tabs.select(0)
         self.show_queue_job()
         return True
@@ -360,6 +383,7 @@ class FileOpsPanel(ttk.Frame):
         """Colour the button to press next and say whether the current input is ready to copy."""
         if not hasattr(self, 'copy_run_button'):
             return
+        self.after_idle(self.fit_sash)   # 案内の行数が変わると上の欄の高さも変わる
         ready = self.copy_ready is not None and self.copy_ready[0] == self.copy_signature()
         if self.busy and getattr(self, 'active_kind', '') == 'copy':
             text, color = ('予定を確認しています…（サーバーのファイル一覧を読んでいます。何も変更しません）'
@@ -1092,7 +1116,17 @@ class FileOpsPanel(ttk.Frame):
                                                 sync_share=self.fields['copy']['destination'].get()))
                     self.queue_box.configure(values=self.queue_labels())
                     self.queue_box.current(self.queue_index)
+                stopped_copy = code != 0 and self.active_kind == 'copy' and self.active_copy_run
+                if stopped_copy and self.active_queue is not None and self.active_queue < len(self.queue_jobs):
+                    self.queue_done[self.active_queue] = '途中停止・再実行で続きから'
+                    self.queue_box.configure(values=self.queue_labels())
+                    self.queue_box.current(self.queue_index)
+                if stopped_copy:
+                    self.append('\nコピーを途中で止めました。コピー済みのファイルは残っています。同じ入力でもう一度'
+                                '「② コピー実行」を押すと、コピー先にあるファイルを飛ばして続きからコピーします'
+                                '（「中断」ではコピー中のファイルは最後まで書いてから止まるので、半端なファイルは残りません）。\n')
                 self.status.set('処理終了 — ログを確認してください' if code == 0 else
+                                '中止しました — もう一度「② コピー実行」で続きからコピーします' if stopped_copy else
                                 '中止しました — 変更済みの分は履歴から復元できます' if code == 2 else
                                 'エラー — ログを確認してください')
                 if code not in (0, 2):
@@ -1114,7 +1148,28 @@ class FileOpsPanel(ttk.Frame):
         span = f'{hours}時間{minutes}分' if hours else f'{minutes}分{secs:02d}秒' if minutes else f'{secs}秒'
         return f"残り 約{span}（終了予定 {datetime.now() + timedelta(seconds=seconds):%H:%M}）"
 
+    def show_scan_progress(self, progress):
+        """予定づくり（サンプル → BNAL@ フォルダの一覧を読む）の進み具合。"""
+        done, count, elapsed = progress['folders'], progress['folder_count'], progress['elapsed']
+        percent = done / count * 100 if count else 0
+        self.progress.stop()
+        self.progress.configure(mode='determinate', maximum=100, value=percent)
+        if progress['stage'] == 'samples':
+            self.status.set(f'対象フォルダを一覧中: サンプル {done}/{count}（見つかったフォルダ {progress["files"]:,}）')
+        else:
+            self.status.set(f'ファイルを確認中: フォルダ {done:,}/{count:,}（{percent:.1f}%）'
+                            f' / ファイル {progress["files"]:,}件')
+        text = f'経過: {self.duration(elapsed)}'
+        if done and elapsed >= 2 and done < count:
+            remaining = elapsed / done * (count - done)
+            text += f' / この段階の残り 約{self.duration(remaining)}（{done / elapsed:.1f} フォルダ/秒）'
+        stage = '1/2 対象フォルダの一覧' if progress['stage'] == 'samples' else '2/2 各フォルダのファイル確認'
+        self.timing.set(f'予定づくり {stage} — {text}')
+
     def show_copy_progress(self, progress):
+        if progress.get('phase') == 'scan':
+            self.show_scan_progress(progress)
+            return
         done, total = progress['done'], progress['total']
         finished = progress['completed'] == progress['count']
         percent = 100 if finished else min(99.9, done / total * 100) if total else 0

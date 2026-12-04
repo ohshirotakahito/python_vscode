@@ -145,6 +145,11 @@ class BuildProgressTests(TestCase):
         self.assertEqual(anal_progress.progress_text(copies['QTserver/backup']), 'コピー（元ANALの100.0%）')
         self.assertEqual(anal_progress.resume_text(copies['QTserver/backup']), '—')
         self.assertEqual(entry['flags'], ('コピー不足',))
+        self.assertEqual({g: anal_progress.copy_mark(c) for g, c in copies.items()},
+                         {'QTserver/backup': 'コピー', 'QDserver/analysis': 'コピー不足'})
+        self.assertIn('元より少ない', anal_progress.copy_check_text(copies['QDserver/analysis']))
+        self.assertEqual(anal_progress.copy_check_text(entry['best']), '')
+        self.assertEqual(len(anal_progress.filter_entries(entries, copies_only=True)), 1)
         self.assertEqual((total['samples'], total['partial'], total['copy'], total['done'], total['goal']), (1, 1, 0, 115, 425))
         self.assertEqual({s['group']: s['copy'] for s in shares},
                          {'QDserver/analysis': 1, 'QTserver/backup': 1, 'Rackstation/analysis': 0})
