@@ -26,6 +26,8 @@ from job_control import JobCancelled, check_cancel  # noqa: E402
 ERROR_PREFIX = '__FILEOPS_ERROR__'
 PROGRESS_PREFIX = '__FILEOPS_PROGRESS__'
 PLAN_PREFIX = '__FILEOPS_SAMPLE_PLAN__'
+# ステップ1でサンプル 1 つ分を送り終えた（GUI がそのサンプルを同期・移動のタスクに登録する）
+SAMPLE_PREFIX = '__FILEOPS_SAMPLE_DONE__'
 # 名前変更・サンプル名変更の履歴（このPCの database/file_logs/rename_logs。Git 管理外）
 RENAME_LOGS = log_dir('rename_logs')
 # 旧 filemanager/ のほかの記録（ファイル移動）も、シグナル解析を起動しないPCで移るようにここで移す
@@ -65,6 +67,8 @@ def format_file_size(size):
 STALE_PART_SECONDS = 3600   # この時間より古い自分の一時ファイルは、前回止まったコピーの残りとして消す
 LIST_FILES_MAX = 2000   # コピー予定のログにファイルを 1 行ずつ出す上限（超えるとフォルダごとの件数）
 COPY_WORKERS = 3  # 同時にコピーするファイル数（サーバー 1 台あたりの同時アクセスの目安 3 まで）
+SEND_MODES = {'zip でまとめて': 'zip', 'ファイルのまま': 'files'}
+DEFAULT_RATE_MB = 30   # zip を作る読み書きはこの PC を通るので、ほかの PC の通信を奪わない上限（MB/s）
 
 
 def _copy_file(source, target):
@@ -91,11 +95,14 @@ def report_scan(stage, done, count, files, started):
 def scan_folders(plans, stale=None):
     """[(コピー元, コピー先, 拡張子)] → [(コピー元, コピー先, [(名前, サイズ, コピー先に同名あり)])]。
 
-    フォルダごとに一覧を 1 回ずつ読む（ファイルごとにサーバーへ問い合わせない）。進み具合を GUI へ通知する。"""
+    フォルダごとに一覧を 1 回ずつ読む（ファイルごとにサーバーへ問い合わせない）。COPY_WORKERS 本を同時に読み、
+    順番は plans のまま返す。進み具合を GUI へ通知する。"""
+    from concurrent.futures import ThreadPoolExecutor
     started = last = time.monotonic()
     out, files = [], 0
-    for index, (source, destination, extension) in enumerate(plans, 1):
-        check_cancel()
+
+    def one(plan):
+        source, destination, extension = plan
         with os.scandir(source) as entries:
             found = sorted((entry.name, entry.stat().st_size) for entry in entries
                            if entry.is_file() and entry.name.lower().endswith(extension.lower()))
@@ -105,33 +112,61 @@ def scan_folders(plans, stale=None):
         except (FileNotFoundError, NotADirectoryError):
             listed = []
         present = {entry.name.casefold() for entry in listed}
-        if stale is not None:   # このツールの一時ファイルで、1時間以上前のもの（アプリやPCが止まって残ったもの）
-            stale += [entry.path for entry in listed if entry.name.startswith('.fileops-')
-                      and entry.name.endswith('.part') and time.time() - entry.stat().st_mtime > STALE_PART_SECONDS]
-        rows = [(name, size, name.casefold() in present) for name, size in found]
-        files += len(rows)
-        out.append((source, destination, rows))
-        if time.monotonic() - last >= 0.25 or index == len(plans):
-            report_scan('files', index, len(plans), files, started)
-            last = time.monotonic()
+        # このツールの一時ファイルで、1時間以上前のもの（アプリやPCが止まって残ったもの）
+        old = [entry.path for entry in listed if entry.name.startswith('.fileops-')
+               and entry.name.endswith('.part') and time.time() - entry.stat().st_mtime > STALE_PART_SECONDS]
+        return source, destination, [(name, size, name.casefold() in present) for name, size in found], old
+
+    pool = ThreadPoolExecutor(max_workers=COPY_WORKERS)
+    try:
+        for index, (source, destination, rows, old) in enumerate(pool.map(one, plans), 1):
+            check_cancel()
+            if stale is not None:
+                stale += old
+            files += len(rows)
+            out.append((source, destination, rows))
+            if time.monotonic() - last >= 0.25 or index == len(plans):
+                report_scan('files', index, len(plans), files, started)
+                last = time.monotonic()
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
     return out
 
 
-def copy_with_progress(plans):
+def sample_done(sample, **extra):
+    print(SAMPLE_PREFIX + json.dumps(dict(sample=sample, **extra), ensure_ascii=False), flush=True)
+
+
+def copy_with_progress(plans, samples=None, empty_error=None, prepare=None):
     """一時ファイルへコピーしてから正式名にし（上書きしない）、件数と転送バイト数をGUIへ通知する。
 
-    COPY_WORKERS 本を同時に進める。中止はファイルの切れ目で効く（コピー中のファイルは終わるまで待つ）。"""
-    import threading
+    COPY_WORKERS 本を同時に進める。中止はファイルの切れ目で効く（コピー中のファイルは終わるまで待つ）。
+    samples（plans と同じ長さのサンプル名）を渡すと、サンプルの全ファイルが済むたびに SAMPLE_PREFIX で知らせる。
+    1 ファイルの往復は「一時名へサーバー内コピー → 正式名へ変更」だけ（有無は予定づくりの一覧で済ませてある）。
+    empty_error: 対象ファイルが 1 件も無いときに出す ValueError の文。prepare: 一覧のあと、コピーの前に呼ぶ（フォルダ作成）。"""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     files = []
     skipped = 0
     stale = []
-    for source, destination, rows in scan_folders(plans, stale):
+    left = {}            # sample → files still to copy
+    folders = set()
+    scanned = scan_folders(plans, stale)
+    if empty_error and not any(rows for _, _, rows in scanned):
+        raise ValueError(empty_error)
+    if prepare:
+        prepare()
+    for index, (source, destination, rows) in enumerate(scanned):
+        sample = samples[index] if samples else None
+        left.setdefault(sample, 0)
         for name, size, exists in rows:
             if exists:
                 skipped += 1
             else:
-                files.append((os.path.join(source, name), os.path.join(destination, name), size))
+                files.append((os.path.join(source, name), os.path.join(destination, name), size, sample))
+                left[sample] += 1
+                folders.add(destination)
     removed = 0
     for path in stale:
         try:
@@ -141,11 +176,16 @@ def copy_with_progress(plans):
             pass
     if removed:
         print(f'前回止まったコピーの一時ファイル（.fileops-…part）を {removed}件 消しました。', flush=True)
-    total = sum(size for _, _, size in files)
+    for folder in sorted(folders):
+        os.makedirs(folder, exist_ok=True)
+    if samples:
+        for sample in dict.fromkeys(samples):
+            if not left.get(sample):
+                sample_done(sample, mode='files')
+    total = sum(size for _, _, size, _ in files)
     done = completed = copied = 0
     started = time.monotonic()
     last = started
-    lock = threading.Lock()
 
     def report(force=False):
         nonlocal last
@@ -162,29 +202,22 @@ def copy_with_progress(plans):
             return False
 
     def attempt(source, target, size):
-        if os.path.exists(target):
-            return False, None
-        with lock:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
         temporary = os.path.join(os.path.dirname(target), f'.fileops-{os.urandom(4).hex()}-{os.path.basename(target)}.part')
         try:
+            # CopyFileW は書き終えたときだけ成功を返す（サイズの再確認の往復は省く）
             _copy_file(source, temporary)
-            if os.path.getsize(temporary) != size:
-                raise OSError(errno.EIO, 'コピー後のサイズが一致しません', temporary)
-            # Windowsのrenameは既存の宛先を上書きしない。
-            if os.path.exists(target):
-                return False, None
             try:
-                os.rename(temporary, target)
+                os.rename(temporary, target)     # Windowsのrenameは既存の宛先を上書きしない
             except FileExistsError:
+                os.unlink(temporary)
                 return False, None
             return True, f'コピー完了: {target}'
-        finally:
+        except BaseException:
             try:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+                os.unlink(temporary)
             except OSError:
                 pass
+            raise
 
     def one(source, target, size):
         """Returns (copied?, message).
@@ -211,14 +244,14 @@ def copy_with_progress(plans):
         def submit():
             item = next(pending, None)
             if item is not None:
-                running[pool.submit(one, *item)] = item
+                running[pool.submit(one, *item[:3])] = item
         try:
             for _ in range(COPY_WORKERS):
                 submit()
             while running:
                 finished, _ = wait(running, timeout=0.25, return_when=FIRST_COMPLETED)
                 for future in finished:
-                    _, _, size = running.pop(future)
+                    _, _, size, sample = running.pop(future)
                     ok, message = future.result()      # an error stops the copy (the rest is not started)
                     completed += 1
                     if ok:
@@ -228,6 +261,10 @@ def copy_with_progress(plans):
                     else:
                         skipped += 1
                         total -= size
+                    if samples:
+                        left[sample] -= 1
+                        if not left[sample]:
+                            sample_done(sample, mode='files')
                     report(True)
                     check_cancel()
                     submit()
@@ -380,6 +417,22 @@ def validate(data):
                 raise ValueError('周波数とSample / Blankを選択してください。')
             d['suffix'] = '_' + d['frequency'].replace('Hz', '') + '_' + d['sample_kind']
         component('sample' + d['suffix'], '接尾辞')
+        mode = d.get('send_mode') or 'files'
+        d['send_mode'] = SEND_MODES.get(mode, mode)
+        if d['send_mode'] not in ('zip', 'files'):
+            raise ValueError('送り方を選択してください。')
+        try:
+            d['rate_limit'] = float(d.get('rate_limit') or 0)
+        except (TypeError, ValueError):
+            raise ValueError('速度上限は MB/s の数字で入力してください（0 で上限なし）。') from None
+        if d['rate_limit'] < 0:
+            raise ValueError('速度上限は 0 以上にしてください（0 で上限なし）。')
+        if d['send_mode'] == 'zip' and not (
+                'target_text' in d and d.get('target_bnal') and d.get('bnal_mode') == '一覧から選択'
+                and not any(d.get('target_' + key) for key, *_ in COPY_TARGETS if key != 'bnal')
+                and d['suffix'] == '_10k_Sample'):
+            raise ValueError('「zip でまとめて」で送れるのは、10kHz・Sample の「T / BNAL@＊」だけを「一部を選択」で選んだ'
+                             'コピー（メインサーバーへ集める）です。ほかは送り方を「ファイルのまま」にしてください。')
         if 'target_text' in d:
             if not any(d.get('target_' + key) for key, *_ in COPY_TARGETS):
                 raise ValueError('コピー対象を1つ以上選択してください。')
@@ -526,6 +579,9 @@ def run_job(raw):
                     print('\nstockedの移動とコピー予定の再確認が完了しました。コピーは実行していません。'
                           if d.get('stocked_action') == 'restore' else
                           '\nコピー予定の確認が完了しました。ファイル・フォルダは変更していません。')
+                elif d.get('target_bnal') and d.get('bnal_mode') == '一覧から選択':
+                    print('\n同期用共有への送り出し終了。サンプルごとに「同期・移動」タブのタスクへ登録しました。'
+                          '同期先に届いたものから自動で analysis へ入ります（このアプリを開いている間）。')
                 else:
                     print('\n同期用共有へのコピー終了。同期完了の確認とanalysisへの移動は手動で行ってください。')
                 return
@@ -565,6 +621,8 @@ def run_job(raw):
 def copy_selected_targets(d, samples, common, create_folders):
     """選択したファイル群を元サーバーの同期共有へコピーする。"""
     import fnmatch
+    if d.get('send_mode') == 'zip':
+        return send_zipped(d, samples, common)
     stocked = stocked_files({**d, 'samples': samples}, common)
     if stocked:
         print(f'\n【stockedに{len(stocked)}件あります・通常のコピー対象には含まれません】')
@@ -572,7 +630,7 @@ def copy_selected_targets(d, samples, common, create_folders):
             conflict = '（同名あり・移動不可）' if os.path.lexists(destination) else ''
             print(f'  {source} → {destination} {conflict}')
         print('必要なファイルは「stockedを確認・取り出し」から移動し、コピー予定を再確認してください。')
-    plans = []
+    plans, plan_samples = [], []
     started = time.monotonic()
     for sample_index, sample in enumerate(samples):
         check_cancel()
@@ -602,6 +660,7 @@ def copy_selected_targets(d, samples, common, create_folders):
             for selected in folders:
                 target = os.path.join(destination, os.path.relpath(selected, source))
                 plans.append((selected, target, extension))
+                plan_samples.append(sample)
     if d.get('preview'):
         copy_count = skip_count = total_bytes = 0
         groups = []
@@ -646,20 +705,204 @@ def copy_selected_targets(d, samples, common, create_folders):
         print('※確認だけではコピーしません。実行時には標準フォルダ構造も作成します。')
         print('※確認後にファイルが変わると、実行結果も変わる場合があります。')
         return
-    matched = 0
-    for source, _, extension in plans:
-        with os.scandir(source) as entries:
-            matched += sum(entry.is_file() and entry.name.lower().endswith(extension.lower()) for entry in entries)
-    if not matched:
-        raise ValueError('コピー対象のファイルが0件です。周波数・Sample / Blank・コピー対象・BNAL選択を確認してください。'
-                         f'\nコピー元: //{d["server"]}/{d["share"]}/{d["experiment"]}'
-                         f'\nサンプル: {", ".join(samples)} / 接尾辞: {d["suffix"]}')
-    for sample in samples:
-        create_folders.fo_xx(d['server'], d['destination'], d['experiment'], sample)
-        destination = common.server_path(d['server'], d['destination'], d['experiment'], sample, sample + d['suffix'])
-        for subpath in ('T', 'stocked', 'T/ANAL', 'T/stocked'):
-            os.makedirs(os.path.join(destination, subpath), exist_ok=True)
-    copy_with_progress(plans)
+    def prepare():
+        for sample in samples:
+            create_folders.fo_xx(d['server'], d['destination'], d['experiment'], sample)
+            destination = common.server_path(d['server'], d['destination'], d['experiment'], sample, sample + d['suffix'])
+            for subpath in ('T', 'stocked', 'T/ANAL', 'T/stocked'):
+                os.makedirs(os.path.join(destination, subpath), exist_ok=True)
+    # 0 件の確認は予定づくりの一覧で行う（フォルダを読み直さない）
+    copy_with_progress(plans, plan_samples, prepare=prepare, empty_error=(
+        'コピー対象のファイルが0件です。周波数・Sample / Blank・コピー対象・BNAL選択を確認してください。'
+        f'\nコピー元: //{d["server"]}/{d["share"]}/{d["experiment"]}'
+        f'\nサンプル: {", ".join(samples)} / 接尾辞: {d["suffix"]}'))
+
+
+def send_zipped(d, samples, common):
+    """「zip でまとめて」: サンプルごとに、メインへ入れる B@@ だけを無圧縮の zip 1 個にして同期用共有へ置く。
+
+    同期ソフトが運ぶのはサンプルごとの zip 1 個になる（小さいファイル何万件より速い）。
+    ・メインに同じ名前・同じ #番号がある B@@、メインの ANAL に無い番号、同名でサイズ違いは入れない（ステップ3と同じ決まり）
+    ・前に「ファイルのまま」送って同期用共有に残っている B@@ は入れず、そのサンプルのタスクとして引き継ぐ
+    ・同じ中身の zip がもうあればそれを使う（止めたあとの再実行は続きのサンプルから）
+    zip を作る読み書きはこの PC を通るので、合計を rate_limit MB/s までにする。"""
+    import hashlib
+    import zipfile
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+    from database.fileops import collect_tasks as ct
+
+    def path_of(server, share, *parts):
+        return Path(common.server_path(server, share, *[str(part).replace('\\', '/') for part in parts]))
+
+    server, share, sync, main_server = d['server'], d['share'], d['destination'], d['dest_server']
+    wanted = set(samples)
+    pairs = [tuple(p) for p in json.loads(d['bnal_selection']) if p[0] in wanted]
+    if not pairs:
+        raise ValueError('選んだサンプルに BNAL@ の選択がありません。')
+
+    def survey(pair):
+        """One BNAL@: its B@@ on the source, which are already loose on the sync share, and step 3's verdict."""
+        rel = ct.bnal_rel(d['experiment'], *pair)
+        files = {}
+        with os.scandir(path_of(server, share, rel)) as entries:
+            for entry in entries:
+                name = entry.name
+                if entry.is_file() and name.upper().startswith('B@@') and name.lower().endswith('.tdms'):
+                    info = entry.stat()
+                    files[name] = (info.st_size, info.st_mtime)
+        loose, _ = ct._b_files(path_of(server, sync, rel))
+        rest = {name: size for name, (size, _) in files.items() if name not in loose}
+        probe = dict(server=server, experiment=d['experiment'], dest_server=main_server, sync_share=sync,
+                     pairs=[list(pair)], manifest={ct.pair_key(pair): rest})
+        plan = ct.plan_finish(probe, path_of)
+        return pair, files, [n for n in files if n in loose], plan['rows'][0], plan['problems']
+
+    started = last = time.monotonic()
+    surveyed = []
+    pool = ThreadPoolExecutor(max_workers=COPY_WORKERS)
+    try:
+        for index, result in enumerate(pool.map(survey, pairs), 1):
+            check_cancel()
+            surveyed.append(result)
+            if time.monotonic() - last >= 0.25 or index == len(pairs):
+                report_scan('files', index, len(pairs), sum(len(r[1]) for r in surveyed), started)
+                last = time.monotonic()
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+
+    by_sample = {}
+    for pair, files, loose, row, problems in surveyed:
+        entry = by_sample.setdefault(pair[0], dict(members=[], loose=[], loose_files=0, problems=[],
+                                                   counts=dict(same=0, duplicate=0, conflict=0, orphan=0)))
+        entry['members'] += [(pair, name, files[name][0], files[name][1]) for name in sorted(row['move'])]
+        if loose:
+            entry['loose'].append(pair)
+        for key in entry['counts']:
+            entry['counts'][key] += len(row[key])
+        entry['problems'] += problems
+        entry['loose_files'] += len(loose)
+    order = list(dict.fromkeys(p[0] for p in pairs))
+    send = sum(len(by_sample[s]['members']) for s in order)
+    send_bytes = sum(m[2] for s in order for m in by_sample[s]['members'])
+    loose_files = sum(by_sample[s]['loose_files'] for s in order)
+    counts = {key: sum(by_sample[s]['counts'][key] for s in order) for key in ('same', 'duplicate', 'conflict', 'orphan')}
+    no_main = [s for s in order if any('T フォルダがありません' in p for p in by_sample[s]['problems'])]
+    print('\n=== zip で送る予定（サンプルごとに zip 1 個） ===')
+    print(f'コピー予定: {send}件 / {format_file_size(send_bytes)}')
+    print(f'スキップ予定: {sum(counts.values()) + loose_files}件')
+    print(f'  すでに同期用共有にある（前にファイルのまま送った分・そのままタスクに引き継ぎ）: {loose_files}件')
+    print(f'  メインに同じ名前あり: {counts["same"]}件 / 同じ #番号あり: {counts["duplicate"]}件')
+    print(f'  メインに同じ名前でサイズ違い（送らない・要確認）: {counts["conflict"]}件')
+    print(f'  メインの ANAL に無い #番号（送らない）: {counts["orphan"]}件')
+    if no_main:
+        print(f'  メインにサンプルの T フォルダが無い（送らない）: {"、".join(no_main)}')
+    print(f'コピー元: //{server}/{share}/{d["experiment"]}　→ zip の置き場: //{server}/{sync}/{d["experiment"]}/<サンプル>/')
+    print(f'同期先（メイン）: {main_server}　この PC を通る読み書きの上限: '
+          + (f'{d["rate_limit"]:g} MB/s' if d['rate_limit'] else 'なし'))
+    for sample in order:
+        e = by_sample[sample]
+        print(f'  {sample}: zip {len(e["members"])}件 / {format_file_size(sum(m[2] for m in e["members"]))}'
+              + (f'　引き継ぎ {e["loose_files"]}件' if e['loose_files'] else '')
+              + (f'　送らない {sum(e["counts"].values())}件' if sum(e['counts'].values()) else ''))
+    if d.get('preview'):
+        return
+
+    limit = ct.RateLimit(d['rate_limit'])
+    done = completed = made = 0
+    started = time.monotonic()
+    last = 0.0
+
+    def report(force=False):
+        nonlocal last
+        now = time.monotonic()
+        if force or now - last >= 0.25:
+            print(PROGRESS_PREFIX + json.dumps(dict(done=done, total=send_bytes, completed=completed, count=send,
+                  skipped=sum(counts.values()) + loose_files, elapsed=now - started)), flush=True)
+            last = now
+
+    def read(member):
+        pair, name, size, _ = member
+        with open(path_of(server, share, ct.bnal_rel(d['experiment'], *pair), name), 'rb') as stream:
+            data = stream.read()
+        limit.take(len(data))
+        return data
+
+    report(True)
+    for sample in order:
+        check_cancel()
+        e = by_sample[sample]
+        if e['loose']:
+            sample_done(sample, mode='files', pairs=[list(p) for p in e['loose']])
+        members = e['members']
+        if not members:
+            print(f'{sample}: zip で送るものはありません。')
+            continue
+        digest = hashlib.sha1(json.dumps([[list(m[0]), m[1], m[2]] for m in members]).encode()).hexdigest()[:10]
+        name = f'{sample}__BNAL-{digest}.zip'
+        folder = path_of(server, sync, d['experiment'], sample)
+        target = folder / name
+        os.makedirs(folder, exist_ok=True)
+        if target.exists():
+            with zipfile.ZipFile(target) as existing:
+                names = set(existing.namelist())
+            if not all(f'{m[0][1]}/{m[1]}' in names for m in members):
+                raise ValueError(f'同じ名前で中身の違う zip があります。確認してください: {target}')
+            print(f'{sample}: 同じ中身の zip がもう同期用共有にあるので、それを使います（{name}）。')
+            done += sum(m[2] for m in members)
+            completed += len(members)
+        else:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if (entry.name.startswith('.fileops-') and entry.name.endswith(name + '.part')
+                            and time.time() - entry.stat().st_mtime > STALE_PART_SECONDS):
+                        os.unlink(entry.path)
+            temporary = folder / f'.fileops-{os.urandom(4).hex()}-{name}.part'
+            try:
+                with open(temporary, 'xb', buffering=4 * 1024 * 1024) as stream, \
+                        zipfile.ZipFile(stream, 'w', zipfile.ZIP_STORED, allowZip64=True) as archive, \
+                        ThreadPoolExecutor(max_workers=COPY_WORKERS) as readers:
+                    window = deque()
+                    queue_items = iter(members)
+                    for item in queue_items:      # keep a few reads ahead, write in order
+                        window.append((item, readers.submit(read, item)))
+                        if len(window) >= COPY_WORKERS * 4:
+                            break
+                    while window:
+                        check_cancel()
+                        (pair, member, size, mtime), future = window.popleft()
+                        nxt = next(queue_items, None)
+                        if nxt is not None:
+                            window.append((nxt, readers.submit(read, nxt)))
+                        data = future.result()
+                        if len(data) != size:
+                            raise OSError(errno.EIO, '読み取り中にファイルの大きさが変わりました', member)
+                        stamp = time.localtime(max(mtime, 315532800))[:6]   # zip は 1980 年以降
+                        archive.writestr(zipfile.ZipInfo(f'{pair[1]}/{member}', stamp), data)
+                        limit.take(len(data))
+                        done += size
+                        completed += 1
+                        report()
+                os.rename(temporary, target)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
+            made += 1
+            print(f'{sample}: zip を作りました（{len(members)}件 / {format_file_size(target.stat().st_size)}）: {target}')
+        manifest = {}
+        for pair, member, size, _ in members:
+            manifest.setdefault(ct.pair_key(pair), {})[member] = size
+        zipped = list(dict.fromkeys(m[0] for m in members))
+        sample_done(sample, mode='zip', pairs=[list(p) for p in zipped], manifest=manifest,
+                    zip=dict(sample=sample, name=name, size=target.stat().st_size))
+        report(True)
+    report(True)
+    print(f'コピーしたファイル: {completed}件 / スキップ: {sum(counts.values()) + loose_files}件（zip {made}個を作成）')
 
 
 if __name__ == '__main__':

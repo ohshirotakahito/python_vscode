@@ -8,6 +8,10 @@
              両側の同期用共有に残った一時コピーを消す。メインに同じ #番号があるもの・ANAL に無い番号は入れない。
              同名でサイズが違うもの・ANAL に無い番号は「問題」とし、自動では実行しない
 
+zip タスク（送り方「zip でまとめて」）: ステップ1でサンプルごとに 1 個の zip（無圧縮）を同期用共有のサンプルフォルダに置き、
+  ステップ2は同期先にその zip が同じサイズで届いたかだけを見て、ステップ3は zip から analysis の各 BNAL@ へ展開する
+  （入れる・入れないの決まりは同じ。全部片付いたら両側の zip を消す）。zip を読む・書く分はこの PC を通るので速度上限をかける。
+
 タスクと履歴は database/file_logs/collect_logs/tasks.json（PC ごと・Git 管理外）。実行の記録は同じフォルダの JSON。
 """
 from datetime import datetime
@@ -17,7 +21,9 @@ import os
 from pathlib import Path
 import shutil
 import threading
+import time
 import uuid
+import zipfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from shared import file_moves
@@ -59,9 +65,44 @@ def pair_key(pair):
     return f'{pair[0]}/{pair[1]}'
 
 
+class RateLimit:
+    """Keep the data that passes through this PC under mb_per_s (0 or None: no limit). Thread safe."""
+
+    def __init__(self, mb_per_s):
+        self.rate = float(mb_per_s or 0) * 1024 * 1024
+        self.lock = threading.Lock()
+        self.next = 0.0
+
+    def take(self, size):
+        if self.rate <= 0:
+            return
+        with self.lock:
+            now = time.monotonic()
+            self.next = max(self.next, now - 0.5) + size / self.rate   # allow a 0.5 s burst after a pause
+            wait = self.next - now
+        if wait > 0:
+            time.sleep(wait)
+
+
+def zip_path(task, server, path_of=unc):
+    """Where the zip of a zip task sits on one side's sync share."""
+    z = task['zip']
+    return path_of(server, task['sync_share'], task['experiment'], z['sample'], z['name'])
+
+
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # tasks
 # ---------------------------------------------------------------------------
+_STORE_LOCK = threading.Lock()     # tasks are registered per sample while ② / ③ run in another thread
+
+
 class TaskStore:
     def __init__(self, folder=None):
         self.folder = Path(folder) if folder else file_moves.log_dir(LOG_DIR_NAME)
@@ -81,36 +122,65 @@ class TaskStore:
         file_moves.replace_retrying(temp, self.path)
 
     def add(self, task):
-        data = self.load()
-        data['tasks'].append(task)
-        self.save(data)
+        with _STORE_LOCK:
+            data = self.load()
+            data['tasks'].append(task)
+            self.save(data)
+        return task
+
+    def put(self, task):
+        """Add a task, or replace the one for the same copy (same route, BNAL@ and zip) keeping its id."""
+        with _STORE_LOCK:
+            data = self.load()
+            same = next((t for t in data['tasks'] if same_copy(t, task)), None)
+            if same:
+                task['id'], task['created'] = same['id'], same['created']
+                data['tasks'] = [task if t['id'] == same['id'] else t for t in data['tasks']]
+            else:
+                data['tasks'].append(task)
+            self.save(data)
         return task
 
     def update(self, task):
-        data = self.load()
-        data['tasks'] = [task if t['id'] == task['id'] else t for t in data['tasks']]
-        self.save(data)
+        with _STORE_LOCK:
+            data = self.load()
+            data['tasks'] = [task if t['id'] == task['id'] else t for t in data['tasks']]
+            self.save(data)
 
     def archive(self, task, outcome):
         """Take a task off the list; it stays in the history."""
-        data = self.load()
-        data['tasks'] = [t for t in data['tasks'] if t['id'] != task['id']]
-        data['history'].insert(0, dict(task, outcome=outcome, closed=datetime.now().isoformat(timespec='seconds')))
-        self.save(data)
+        with _STORE_LOCK:
+            data = self.load()
+            data['tasks'] = [t for t in data['tasks'] if t['id'] != task['id']]
+            data['history'].insert(0, dict(task, outcome=outcome, closed=datetime.now().isoformat(timespec='seconds')))
+            self.save(data)
+
+
+def same_copy(a, b):
+    key = lambda t: (t['server'], t['experiment'], t['dest_server'], [list(p) for p in t['pairs']],
+                     (t.get('zip') or {}).get('name'))
+    return key(a) == key(b)
 
 
 def new_task(job, path_of=unc):
     """A task for one finished step-1 copy. job: server, share, experiment, dest_server, sync_share, pairs.
 
-    The manifest is read from the source side of the sync share (what step 1 actually wrote)."""
+    Files sent one by one: the manifest is read from the source side of the sync share (what step 1 actually
+    wrote). A zip (job['zip'] = {sample, name, size}) brings its own manifest (job['manifest'])."""
+    task = dict(id=uuid.uuid4().hex[:12], created=datetime.now().isoformat(timespec='seconds'),
+                server=job['server'], share=job['share'], experiment=job['experiment'],
+                dest_server=job['dest_server'], sync_share=job['sync_share'],
+                pairs=[list(p) for p in job['pairs']], state='同期待ち', check=None)
+    if job.get('zip'):
+        task['zip'] = dict(job['zip'])
+        task['manifest'] = {pair_key(p): dict(job['manifest'].get(pair_key(p), {})) for p in job['pairs']}
+        return task
     manifest = {}
     for pair in job['pairs']:
         files, _ = _b_files(path_of(job['server'], job['sync_share'], bnal_rel(job['experiment'], *pair)))
         manifest[pair_key(pair)] = files
-    return dict(id=uuid.uuid4().hex[:12], created=datetime.now().isoformat(timespec='seconds'),
-                server=job['server'], share=job['share'], experiment=job['experiment'],
-                dest_server=job['dest_server'], sync_share=job['sync_share'],
-                pairs=[list(p) for p in job['pairs']], manifest=manifest, state='同期待ち', check=None)
+    task['manifest'] = manifest
+    return task
 
 
 def describe(task):
@@ -118,7 +188,7 @@ def describe(task):
     names = '、'.join(samples[:3]) + (f' ほか{len(samples) - 3}' if len(samples) > 3 else '')
     files = sum(len(v) for v in task['manifest'].values())
     return (f"{task['server']} → {task['dest_server']}（{task['sync_share']}）　{task['experiment']}　{names}"
-            f"　BNAL@ {len(task['pairs'])}・B@@ {files}")
+            f"　BNAL@ {len(task['pairs'])}・B@@ {files}" + ('（zip）' if task.get('zip') else ''))
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +217,9 @@ def settled(task, path_of=unc):
     """Has the task been dealt with (by step 3 or by hand)? Every recorded B@@ is either in the main analysis
     (same name and size, or the same #番号) or gone from both sync shares. Changes nothing."""
     in_main = gone = pending = 0
+    if task.get('zip'):
+        if any(_size(zip_path(task, s, path_of)) is not None for s in (task['dest_server'], task['server'])):
+            return dict(done=False, in_main=0, gone=0, pending=sum(len(v) for v in task['manifest'].values()))
     for pair in task['pairs']:
         rel = bnal_rel(task['experiment'], *pair)
         main, keys = _in_main(task, pair, path_of)
@@ -165,6 +238,8 @@ def settled(task, path_of=unc):
 def check(task, path_of=unc):
     """Step 2: how much of the recorded copy has reached the sync share of the main server.
     A B@@ already in the main analysis (moved by step 3 or by hand) counts as arrived."""
+    if task.get('zip'):
+        return _check_zip(task, path_of)
     rows, arrived, expected, size_done, size_all = [], 0, 0, 0, 0
     for pair in task['pairs']:
         want = task['manifest'].get(pair_key(pair), {})
@@ -188,6 +263,19 @@ def check(task, path_of=unc):
     done = bool(rows) and all(r['status'] == '一致' for r in rows)
     return dict(at=datetime.now().isoformat(timespec='seconds'), rows=rows, arrived=arrived, expected=expected,
                 bytes_done=size_done, bytes_all=size_all, done=done)
+
+
+def _check_zip(task, path_of):
+    """A zip task has arrived when the zip on the main server's sync share has its full size (one look)."""
+    want = task['zip']['size']
+    have = _size(zip_path(task, task['dest_server'], path_of))
+    done = have == want
+    expected = sum(len(v) for v in task['manifest'].values())
+    status = '一致' if done else '未着' if have is None else f'途中 {have * 100 // max(want, 1)}%'
+    rows = [dict(pair=p, status=status, arrived=len(task['manifest'].get(pair_key(p), {})) if done else 0,
+                 expected=len(task['manifest'].get(pair_key(p), {})), temp=0) for p in task['pairs']]
+    return dict(at=datetime.now().isoformat(timespec='seconds'), rows=rows, arrived=expected if done else 0,
+                expected=expected, bytes_done=min(have or 0, want), bytes_all=want, done=done)
 
 
 # ---------------------------------------------------------------------------
@@ -290,8 +378,13 @@ def _prune(path, stop):
         path = path.parent
 
 
-def finish(task, plan, path_of=unc, log_dir=None, cancelled=lambda: False, progress=lambda text: None, left=None):
-    """Carry out step 3 from a fresh plan. Returns the journal record (also saved as JSON)."""
+def finish(task, plan, path_of=unc, log_dir=None, cancelled=lambda: False, progress=lambda text: None, left=None,
+           rate=None):
+    """Carry out step 3 from a fresh plan. Returns the journal record (also saved as JSON).
+
+    rate: MB/s limit for a zip task (its data passes through this PC)."""
+    if task.get('zip'):
+        return _finish_zip(task, plan, path_of, log_dir, cancelled, progress, left, rate)
     log_dir = Path(log_dir) if log_dir else file_moves.log_dir(LOG_DIR_NAME)
     log_dir.mkdir(parents=True, exist_ok=True)
     record = dict(action='collect_finish', task=task['id'], created=datetime.now().astimezone().isoformat(),
@@ -386,6 +479,120 @@ def finish(task, plan, path_of=unc, log_dir=None, cancelled=lambda: False, progr
         top = path_of(server, task['sync_share'])
         for sample in sorted({p[0] for p in task['pairs']}):
             _prune(path_of(server, task['sync_share'], task['experiment'], sample), top)
+    record['status'] = '一部失敗' if record['errors'] else '一部残し' if record['kept'] else '完了'
+    record['journal'] = str(journal)
+    save()
+    return record
+
+
+def _finish_zip(task, plan, path_of, log_dir, cancelled, progress, left, rate):
+    """Step 3 of a zip task: unpack what main lacks into the BNAL@ folders of the main analysis
+    (temporary name, CRC and size checked, rename without overwriting, original modified time), then delete the
+    zip on both sync shares. Problem files stay in the zip, and the zip stays, for a look by hand."""
+    log_dir = Path(log_dir) if log_dir else file_moves.log_dir(LOG_DIR_NAME)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    record = dict(action='collect_finish', task=task['id'], created=datetime.now().astimezone().isoformat(),
+                  moved=[], skipped=[], deleted=[], errors=[], kept=[], status='実行中', zip=task['zip']['name'])
+    journal = log_dir / f"{datetime.now():%Y%m%d_%H%M%S}_finish_{task['id']}.json"
+
+    def save():
+        journal.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    save()
+    source = zip_path(task, task['dest_server'], path_of)
+    limit = RateLimit(rate)
+    local = threading.local()
+    opened, lock = [], threading.Lock()
+
+    def archive():
+        if not hasattr(local, 'zip'):
+            local.zip = zipfile.ZipFile(source)
+            with lock:
+                opened.append(local.zip)
+        return local.zip
+
+    def put_in(main, pair, name):
+        dst = main / name
+        part = main / f'.collect-{uuid.uuid4().hex[:8]}-{name}.part'
+        try:
+            info = archive().getinfo(f'{pair[1]}/{name}')
+            data = archive().read(info)            # checks the CRC
+            limit.take(len(data))
+            if len(data) != info.file_size:
+                raise OSError(f'サイズが一致しません: {name}')
+            with open(part, 'xb') as out:
+                out.write(data)
+            limit.take(len(data))
+            stamp = time.mktime(info.date_time + (0, 0, -1))
+            os.utime(part, (stamp, stamp))
+            os.rename(part, dst)        # never overwrites on Windows
+            return str(dst), None
+        except Exception as exc:
+            try:
+                if os.path.exists(part):
+                    os.remove(part)
+            except OSError:
+                pass
+            return None, f'{source}:{pair[1]}/{name}: {exc}'
+
+    jobs = []
+    for row in plan['rows']:
+        main = Path(row['main'])
+        if row['move']:
+            main.mkdir(exist_ok=True)
+        jobs += [(main, row['pair'], name) for name in row['move']]
+        record['skipped'] += [str(main / n) for n in row['same'] + row['duplicate']]
+        handled = set(row['move'] + row['same'] + row['duplicate'])
+        record['kept'] += [f"{pair_key(row['pair'])}/{n}" for n in task['manifest'].get(pair_key(row['pair']), {})
+                           if n not in handled]
+    total, done, started, stopped = len(jobs), 0, datetime.now(), False
+    try:
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            pending, running = iter(jobs), set()
+            while True:
+                while not stopped and len(running) < WORKERS:
+                    item = next(pending, None)
+                    if item is None:
+                        break
+                    if cancelled():
+                        stopped = True
+                        break
+                    running.add(pool.submit(put_in, *item))
+                if not running:
+                    break
+                finished, running = wait(running, return_when=FIRST_COMPLETED)
+                for future in finished:
+                    dst, error = future.result()
+                    if error:
+                        record['errors'].append(error)
+                    else:
+                        record['moved'].append(dst)
+                    done += 1
+                    if done % 20 == 0 or done == total:
+                        text = f'zip から analysis へ展開しています {done}/{total}'
+                        elapsed = (datetime.now() - started).total_seconds()
+                        if left is not None and 0 < done < total and elapsed > 2:
+                            text += '　' + left(elapsed / done * (total - done))
+                        progress(text)
+                if done % 200 == 0:
+                    save()
+    finally:
+        for handle in opened:
+            handle.close()
+    if stopped:
+        record.update(status='中止')
+        save()
+        return record
+    if not record['errors'] and not record['kept']:
+        progress('同期用共有の zip を消しています')
+        for server in (task['dest_server'], task['server']):
+            path = zip_path(task, server, path_of)
+            try:
+                os.remove(path)
+                record['deleted'].append(str(path))
+            except FileNotFoundError:
+                pass
+            _prune(path.parent, path_of(server, task['sync_share']))
     record['status'] = '一部失敗' if record['errors'] else '一部残し' if record['kept'] else '完了'
     record['journal'] = str(journal)
     save()

@@ -153,6 +153,51 @@ class AppTests(unittest.TestCase):
             self.assertEqual((dest / 'a.tdms').read_bytes(), b'abc')
             self.assertIn('1件 消しました', output.getvalue())
 
+    def test_copy_reports_each_finished_sample(self):
+        with tempfile.TemporaryDirectory() as temp:
+            plans, samples = [], []
+            for sample, count, existing in (('S1', 2, 0), ('S2', 1, 1), ('S3', 3, 0)):
+                source, dest = Path(temp, sample), Path(temp, 'sync', sample)
+                source.mkdir()
+                for n in range(count):
+                    (source / f'{n}.tdms').write_bytes(b'x')
+                if existing:
+                    dest.mkdir(parents=True)
+                    (dest / '0.tdms').write_bytes(b'x')
+                plans.append((str(source), str(dest), '.tdms'))
+                samples.append(sample)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                jobs.copy_with_progress(plans, samples)
+            done = [json.loads(line[len(jobs.SAMPLE_PREFIX):])['sample'] for line in output.getvalue().splitlines()
+                    if line.startswith(jobs.SAMPLE_PREFIX)]
+            self.assertEqual(sorted(done), ['S1', 'S2', 'S3'])      # S2 had nothing left: reported at once
+            self.assertEqual(done[0], 'S2')
+            self.assertEqual(len(list(Path(temp, 'sync', 'S3').iterdir())), 3)
+
+    def test_sent_sample_becomes_a_task(self):
+        window = make_window()
+        try:
+            registered = []
+            window.register_task = registered.append
+            window.active_copy_run = True
+            window.active_data = dict(server='QDserver', share='analysis', experiment='E', dest_server='QTserver',
+                                      destination='DT_server', target_bnal=True, bnal_mode='一覧から選択',
+                                      bnal_selection=json.dumps([['S1', 'BNAL@a'], ['S2', 'BNAL@a']]))
+            window.sample_sent(dict(sample='S1', mode='files'))
+            window.sample_sent(dict(sample='S2', mode='zip', pairs=[['S2', 'BNAL@a']], manifest={},
+                                    zip=dict(sample='S2', name='S2__BNAL-x.zip', size=1)))
+            self.assertEqual([j['pairs'] for j in registered], [[['S1', 'BNAL@a']], [['S2', 'BNAL@a']]])
+            self.assertEqual((registered[0].get('zip'), registered[1]['zip']['name'], registered[1]['sync_share']),
+                             (None, 'S2__BNAL-x.zip', 'DT_server'))
+            window.active_copy_run = False          # a preview never registers
+            window.sample_sent(dict(sample='S1', mode='files'))
+            self.assertEqual(len(registered), 2)
+            self.assertIn('send_mode', window.fields['copy'])
+            self.assertEqual(window.rate_limit(), float(jobs.DEFAULT_RATE_MB))
+        finally:
+            window.destroy()
+
     def test_large_copy_preview_lists_folders_not_files(self):
         with tempfile.TemporaryDirectory() as temp:
             def local_path(*parts):
