@@ -3196,6 +3196,26 @@ class ServerBnalPage(QWidget):
             opts.addWidget(w)
         opts.addSpacing(10)
         opts.addWidget(self.update_db)
+        opts.addSpacing(10)
+        opts.addWidget(QLabel("並列数"))
+        default_workers = second_step_io.default_workers()
+        self.workers = spin(second_step_io.worker_count(settings().value("bnal_workers", default_workers, int)),
+                            1, second_step_io.max_workers())
+        memory = second_step_io.total_memory_gb()
+        self.workers.setToolTip(
+            f"同時に解析するプロセスの数。この PC: 論理 CPU {second_step_io.max_workers()}"
+            + (f"、メモリ {memory:.0f} GB" if memory else "") + f" → 既定 {default_workers}\n"
+            "（既定 = 論理 CPU − 4 と（メモリ − 4 GB）÷ 0.4 GB の小さいほう、最大 20）\n"
+            "解析中に変えるとすぐ反映します（減らすときは解析中のファイルが終わった順に減ります）。\n"
+            "増やすと速くなりますが、画面の操作が重くなることがあります。")
+        # read by a running job (worker thread) without touching the widget
+        self.workers_now = self.workers.value()
+
+        def workers_changed(v):
+            self.workers_now = v
+            settings().setValue("bnal_workers", v)
+        self.workers.valueChanged.connect(workers_changed)
+        opts.addWidget(self.workers)
         opts.addStretch()
         tr.addLayout(opts, 0)
         l3.addLayout(tr, 1)
@@ -4223,7 +4243,9 @@ class ServerBnalPage(QWidget):
                                          "すべての ANAL を再解析します。よろしいですか？") != QMessageBox.StandardButton.Yes:
             return None
         db_path = self.db.text().strip() if self.update_db.isChecked() else None
+        n_workers = second_step_io.worker_count(self.workers.value())  # chosen when the job is made
         history = {
+            "workers": n_workers,
             "conditions": {"condition_set": chosen,
                            "list_kind": self.kind_box.currentText(), "target_csv": self.csv_box.currentText(),
                            "bc_file": self.bc_box.currentText(), "right_read_min": self.rrmin.value(),
@@ -4399,9 +4421,20 @@ class ServerBnalPage(QWidget):
             return plan
 
         def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched, take_extra):
-            """Run the plan in parallel processes (second_step_io.worker_count), one A@@ x target per task.
-            Tasks go out in A@@ order so each process reuses the A@@ it loaded for the next targets."""
+            """Run the plan in parallel processes, one A@@ x target per task. The number of tasks in flight follows
+            並列数 on the page while the run goes on (the pool may start up to max_workers processes; a lowered
+            number leaves its idle processes waiting). Tasks go out in A@@ order so each process reuses the A@@ it
+            loaded for the next targets."""
             outs, failed = [], 0
+            used = {"n": n_workers}
+
+            def limit():
+                """Tasks in flight now: 並列数 on the page (read without touching the widget), logged when changed."""
+                n = second_step_io.worker_count(getattr(self, "workers_now", n_workers))
+                if n != used["n"]:
+                    log(f"  並列数を {used['n']} → {n} に変更しました")
+                    used["n"] = n
+                return n
 
             def by_input(entries):
                 groups = {}
@@ -4409,7 +4442,6 @@ class ServerBnalPage(QWidget):
                     groups.setdefault(entry[3], []).append(entry)
                 return [entry for group in groups.values() for entry in group]
             queue = collections.deque(by_input(plan))
-            n_workers = second_step_io.worker_count()
             in_flight = {}  # future -> (r, t, key, name, a, n_bytes, t0, row)
             busy = {}  # key -> tasks in flight
             counts = {}  # key -> B@@ known in BNAL@target
@@ -4429,10 +4461,10 @@ class ServerBnalPage(QWidget):
                 while recent and now - recent[0][0] > 300:
                     recent.popleft()
                 if len(recent) < 2:
-                    return f"{n_workers} 並列"
+                    return f"{used['n']} 並列"
                 span = max(now - recent[0][0], 1.0)
                 each = sum(sec for _, sec in recent) / len(recent)
-                return f"{span / len(recent):.2f} 秒/ファイル（1件 {each:.1f} 秒 × {n_workers} 並列・直近5分）"
+                return f"{span / len(recent):.2f} 秒/ファイル（1件 {each:.1f} 秒 × {used['n']} 並列・直近5分）"
 
             def status():
                 forecast = eta.text(work["done"], work["total"])
@@ -4522,13 +4554,14 @@ class ServerBnalPage(QWidget):
                 show(name, a)
 
             context = multiprocessing.get_context("spawn")
-            with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers, mp_context=context) as pool:
-                log(f"  {n_workers} 並列で解析します")
+            pool_size = max(second_step_io.max_workers(), n_workers)  # processes start only when needed
+            with concurrent.futures.ProcessPoolExecutor(max_workers=pool_size, mp_context=context) as pool:
+                log(f"  {limit()} 並列で解析します（解析中も ③ の並列数で変えられます）")
                 broken, stopping = False, False
                 while True:
                     if not (broken or stopping or cancelled()):
                         queue.extend(by_input(take_extra(remaining)))
-                    while not (broken or stopping) and len(in_flight) < 2 * n_workers:
+                    while not (broken or stopping) and len(in_flight) < limit():
                         if cancelled():
                             break
                         try:

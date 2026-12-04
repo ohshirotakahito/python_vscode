@@ -242,9 +242,56 @@ def process_file(a_path, cond, out_dir=None, csv=False, progress=None, *, source
 _WORKER_SOURCE = None  # the A@@ loaded last in this worker process, reused for the next targets of the same file
 
 
-def worker_count():
-    """Processes for parallel BNAL: half the logical CPUs (leaves room for the GUI and the server I/O), max 12."""
-    return max(1, min(12, (os.cpu_count() or 2) // 2))
+WORKER_MEMORY_GB = 0.4  # one BNAL process with a loaded A@@ and its burst cache (about 300 MB) and some margin
+RESERVED_MEMORY_GB = 4.0  # left for Windows, the GUI and other programs
+MAX_DEFAULT_WORKERS = 20
+
+
+def total_memory_gb():
+    """Physical memory of this PC [GB] (None when it cannot be read)."""
+    try:
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        status = Status()
+        status.dwLength = ctypes.sizeof(Status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullTotalPhys / 2 ** 30
+    except (AttributeError, OSError):
+        pass
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def max_workers():
+    """Most processes the BNAL page offers: the logical CPUs (each process also waits on the server writes)."""
+    return max(1, os.cpu_count() or 2)
+
+
+def default_workers(cpus=None, memory_gb=None):
+    """Default processes for parallel BNAL: limited by the CPUs (logical CPUs minus 4, room for the GUI) and by the
+    memory ((memory - 4 GB) / 0.4 GB), at most 20 and at least 1 (2 when the PC has 4 or more CPUs).
+    The processes spend part of the time waiting for the server, so more than half the CPUs pays off."""
+    cpus = max_workers() if cpus is None else cpus
+    memory_gb = total_memory_gb() if memory_gb is None else memory_gb
+    n = min(MAX_DEFAULT_WORKERS, cpus - 4)
+    if memory_gb:
+        n = min(n, int((memory_gb - RESERVED_MEMORY_GB) / WORKER_MEMORY_GB))
+    return max(2 if cpus >= 4 else 1, min(n, cpus))
+
+
+def worker_count(chosen=None):
+    """Processes for parallel BNAL. `chosen`: the number set on the page (kept between 1 and max_workers)."""
+    if chosen:
+        return max(1, min(int(chosen), max_workers()))
+    return default_workers()
 
 
 def process_in_worker(a_path, cond, out_dir):
