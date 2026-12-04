@@ -23,7 +23,7 @@ except ImportError:
 from shared.rack_store import (  # noqa: E402,F401
     entries, sample_counts, NUMBER, SAMPLE_NUMBER, measurement_key, tdms_keys,
     tdms_numbers, number_ranges, missing_numbers, save_bnals, bnal_inventory, ensure_tables,
-    root_states, record_root, scan_group, scan_samples, refresh_sample, ANALYSIS_GROUPS,
+    root_states, record_root, scan_group, scan_samples, refresh_sample, per_server, ANALYSIS_GROUPS,
     group_label,
 )
 
@@ -380,22 +380,37 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
         def worker():
             results = {}
             try:
-                for index, label in enumerate(scan_labels, 1):
+                # the servers at the same time, the shares of one server one after another (rack_store.per_server)
+                active, finished, guard = [], [0], threading.Lock()
+
+                def announce():
+                    events.put(('progress', None, f'[{finished[0]}/{len(scan_labels)} 共有完了] '
+                                                  f'{"・".join(active) or "仕上げ"} を更新中…'))
+
+                def scan_one(label):
                     if cancel.is_set():
-                        results[label] = '中止'
-                        continue
-                    events.put(('progress', None, f'[{index}/{len(scan_labels)}] {label} を更新中…'))
+                        return '中止'
+                    with guard:
+                        active.append(label)
+                        announce()
                     source = dict(server=servers[label], root=roots[label], kind='analysis')
                     try:
                         count = scan_group(source, path, cancel,
                                            lambda event, data, label=label: events.put((event, label, data)),
                                            count_bnal)
-                        results[label] = f'{count}サンプル'
+                        return f'{count}サンプル'
                     except catalog.ScanCancelled:
-                        results[label] = '中止（取得済み分は保存）'
+                        return '中止（取得済み分は保存）'
                     except Exception as exc:
                         # One unreachable server must not stop the others.
-                        results[label] = f'失敗: {exc}'
+                        return f'失敗: {exc}'
+                    finally:
+                        with guard:
+                            active.remove(label)
+                            finished[0] += 1
+                            announce()
+                for label, result, error in per_server(list(scan_labels), lambda label: servers[label], scan_one):
+                    results[label] = result if error is None else f'失敗: {error}'
                 rows = {label: inventory(path, roots[label]) for label in labels}
                 saved_states = root_states(path)
                 try:
@@ -455,7 +470,13 @@ def create_panel(parent, window, groups=ANALYSIS_GROUPS):
                         if label is None:
                             scan_info['current'] = data.rstrip('…')
                         else:
-                            scan_info['detail'] = data[data.index('処理中'):] if '処理中' in data else ''
+                            # one line per share being scanned (the servers are scanned at the same time)
+                            details = scan_info.setdefault('details', {})
+                            if '処理中' in data:
+                                details[label] = f"{label}: {data[data.index('処理中'):]}"
+                            else:
+                                details.pop(label, None)
+                            scan_info['detail'] = '\n'.join(details.values())
                     continue
                 if event == 'sample':
                     saved[label][(data['experiment'], data['sample'])] = data

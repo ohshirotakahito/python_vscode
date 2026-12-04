@@ -318,8 +318,9 @@ def scan_sq(configured, db, stages):
 
 
 def scan_analysis(configured, db, count_bnal=None):
-    results = {}
-    for server, share in rack_store.ANALYSIS_GROUPS:
+    """Every analysis share; the servers at the same time, the shares of one server one after another."""
+    def scan_one(group):
+        server, share = group
         label = rack_store.group_label(server, share)
         source = dict(server=server, root=rackstation_view.default_root(configured, server, share), kind='analysis')
         started = time.monotonic()
@@ -328,9 +329,13 @@ def scan_analysis(configured, db, count_bnal=None):
             result = f'完了 {count}サンプル'
         except Exception as exc:
             result = f'失敗: {exc}'
-        results[label] = dict(result=f'{result} ({time.monotonic() - started:.0f} 秒)', at=now_utc())
-        log.info('走査 %s: %s', label, results[label]['result'])
-    return results
+        outcome = dict(result=f'{result} ({time.monotonic() - started:.0f} 秒)', at=now_utc())
+        log.info('走査 %s: %s', label, outcome['result'])
+        return label, outcome
+    started = time.monotonic()
+    done = rack_store.per_server(rack_store.ANALYSIS_GROUPS, lambda group: group[0], scan_one)
+    log.info('解析サーバーの走査（サーバーごとに同時）: %.0f 秒', time.monotonic() - started)
+    return dict(result for _, result, _ in done)
 
 
 def link_samples(db):

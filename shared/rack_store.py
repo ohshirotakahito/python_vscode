@@ -17,6 +17,33 @@ ANALYSIS_GROUPS = (('Rackstation', 'analysis'), ('Rackstation', 'archive'), ('Ra
                    ('QTserver', 'analysis'), ('QTserver', 'backup'),
                    ('QDserver', 'analysis'), ('QDserver', 'backup'), ('QKserver', 'analysis'))
 
+# The shares of different servers are scanned at the same time (per_server); SQLite takes one writer at a time, so
+# the scan threads of one process write one after another (each write is one sample, short).
+_WRITE = threading.RLock()
+
+
+def per_server(items, server_of, work):
+    """work(item) for every item: the items of one server one after another, different servers at the same time
+    (the time goes to waiting for each server's folder listings, not to this PC).
+    Returns [(item, result, exception or None)] in the order of items."""
+    groups = {}
+    for index, item in enumerate(items):
+        groups.setdefault(str(server_of(item)).casefold(), []).append(index)
+    out = [None] * len(items)
+
+    def run(indexes):
+        for index in indexes:
+            try:
+                out[index] = (items[index], work(items[index]), None)
+            except Exception as exc:  # one unreachable server must not stop the others
+                out[index] = (items[index], None, exc)
+    threads = [threading.Thread(target=run, args=(indexes,), daemon=True) for indexes in groups.values()]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return out
+
 
 def group_label(server, share):
     return f'{server}/{share}'
@@ -233,7 +260,7 @@ def root_states(path):
 
 def record_root(path, root, server, **fields):
     key = os.path.normcase(os.path.normpath(str(root)))
-    with catalog.connect(path) as db:
+    with _WRITE, catalog.connect(path) as db:
         ensure_tables(db)
         db.execute('INSERT OR IGNORE INTO rack_roots(root, server) VALUES(?,?)', (key, server))
         db.execute(f"UPDATE rack_roots SET server=?, {', '.join(f'{name}=?' for name in fields)} WHERE root=?",
@@ -271,7 +298,7 @@ def scan_samples(source, path, cancel, emit, count_bnal=None):
     completed = 0
     started = time.monotonic()
     seen = []
-    with catalog.connect(path) as db:
+    with _WRITE, catalog.connect(path) as db:
         ensure_tables(db)
     for experiment in entries(root, cancel):
         if not experiment.is_dir(follow_symlinks=False):
@@ -297,7 +324,7 @@ def scan_samples(source, path, cancel, emit, count_bnal=None):
                     counted[name] = tdms_numbers(folder, cancel)
             row = dict(root=root_key, experiment=experiment.name, sample=sample.name, **counts,
                        last_success=catalog.now(), status='完了')
-            with catalog.connect(path) as db:
+            with _WRITE, catalog.connect(path) as db:
                 db.execute(f"INSERT OR REPLACE INTO rack_samples({','.join(row)}) VALUES({','.join('?' for _ in row)})",
                            tuple(row.values()))
                 save_bnals(db, root_key, experiment.name, sample.name, bnal_paths, counted, row['last_success'])
@@ -305,7 +332,7 @@ def scan_samples(source, path, cancel, emit, count_bnal=None):
             completed += 1
             emit('sample', row)
             emit('progress', f'取得済み {completed}サンプル ／ 経過 {time.monotonic()-started:.0f}秒 ／ 完了 {scope}')
-    with catalog.connect(path) as db:
+    with _WRITE, catalog.connect(path) as db:
         existing = db.execute('SELECT experiment,sample FROM rack_samples WHERE root=?', (root_key,)).fetchall()
         keep = set(seen)
         gone = [(root_key, r[0], r[1]) for r in existing if tuple(r) not in keep]
@@ -327,7 +354,7 @@ def refresh_sample(path, root, experiment, sample, cancel=None):
     counts = sample_counts(target, cancel, bnal_paths)
     counted = {name: tdms_numbers(folder, cancel) for name, folder in sorted(bnal_paths.items())}
     row = dict(root=root_key, experiment=experiment, sample=sample, **counts, last_success=catalog.now(), status='完了')
-    with catalog.connect(path) as db:
+    with _WRITE, catalog.connect(path) as db:
         ensure_tables(db)
         db.execute(f"INSERT OR REPLACE INTO rack_samples({','.join(row)}) VALUES({','.join('?' for _ in row)})",
                    tuple(row.values()))
