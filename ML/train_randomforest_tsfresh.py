@@ -42,6 +42,17 @@ def run_analysis(smns, progress_callback=None):
     meta_columns, tsfresh_columns = select_feature_groups(
         RMC_FEATURES, tsfresh_columns, training_core.current_settings()['selected_features'])
     dnf = training_core.prepare_dataset(dnf)
+    from common import group_holdout
+    if group_holdout.requested():
+        # 各群1サンプルずつ抜く総当たり評価（学習器は保存しない）
+        return group_holdout.run(
+            dnf, meta_columns, tsfresh_columns, ALGORITHM, FEATURE_SET, smns,
+            select_tsfresh=group_holdout.tsfresh_selector(
+                tsfresh_columns, USE_TSFRESH_FEATURE_SELECTION, N_JOBS, CHUNKSIZE),
+            progress_callback=progress_callback, n_jobs=N_JOBS,
+            config={'fc_parameters_mode': FC_PARAMETERS_MODE,
+                    'use_tsfresh_feature_selection': USE_TSFRESH_FEATURE_SELECTION,
+                    'tsfresh_feature_selection_fit': '各回の学習用イベントのみ'})
     split = training_core.make_split(dnf)
     report(1, '学習用データ内でtsfresh特徴量を選択中…')
     if USE_TSFRESH_FEATURE_SELECTION and tsfresh_columns:

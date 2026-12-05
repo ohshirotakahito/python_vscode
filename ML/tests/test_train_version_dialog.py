@@ -47,6 +47,15 @@ class VersionDialogTests(unittest.TestCase):
         tab.combos.pack.assert_called_once()
         tab.add_combo_button.configure.assert_called_with(state='normal')
 
+    def test_holdout_preview_shows_round_count(self):
+        tab = SimpleNamespace(classification_mode=Variable('group'), split_mode=Variable('holdout_rounds'),
+            sample_groups={'KSN': [f'KSN{i}' for i in range(1, 6)], 'KST': [f'KST{i}' for i in range(1, 6)]},
+            add_combo_button=Mock(), remove_combo_button=Mock(), combos=Mock(),
+            group_preview=Mock(), execution_label=Mock(), run_hint=Mock())
+        tab_train.TrainTab._classification_changed(tab)
+        self.assertIn('総当たり 25 通り', tab.execution_label.configure.call_args.kwargs['text'])
+        self.assertIn('25 回学習', tab.run_hint.configure.call_args.kwargs['text'])
+
     def test_group_mode_uses_registered_members_instead_of_sample_combinations(self):
         tab = self.tab([], ('unrelated, other',))
         tab.runner = SimpleNamespace(busy=False)

@@ -217,6 +217,11 @@ def run_analysis(smns, progress_callback=None):
     from common.training_features import select_feature_groups
     feature_columns, _ = select_feature_groups(data, [], training_core.current_settings()['selected_features'])
     dnf = training_core.prepare_dataset(dnf)
+    from common import group_holdout
+    if group_holdout.requested():
+        # 各群1サンプルずつ抜く総当たり評価（学習器は保存しない）
+        return group_holdout.run(dnf, feature_columns, [], ALGORITHM, FEATURE_SET, smns,
+                                 progress_callback=progress_callback)
     split = training_core.make_split(dnf)
     result = learn_dataset(dnf, split=split, feature_columns=feature_columns,
                            feature_set_name=f'既存{len(feature_columns)}特徴量')

@@ -49,6 +49,7 @@ DEFAULT_SETTINGS = {
     'random_state': 0,
     'max_rounds': 500,           # 木の本数の上限（early stoppingで決める）
     'early_stopping_rounds': 20,
+    'parallel_rounds': 1,        # 総当たり評価で同時に学習する回数（common/group_holdout.py）
 }
 
 SETTINGS = dict(DEFAULT_SETTINGS)
@@ -68,12 +69,16 @@ def configure(**changes):
         raise ValueError('探索する候補数は1以上にしてください。')
     if not 0 < float(merged['test_size']) < 1:
         raise ValueError('テスト用の割合は0より大きく1未満にしてください。')
+    if not 1 <= int(merged['parallel_rounds']) <= 64:
+        raise ValueError('同時に学習する回数は1〜64にしてください。')
     if int(merged['n_cv_folds']) < 2:
         raise ValueError('交差検証の分割数は2以上にしてください。')
-    if merged['classification_mode'] not in ('sample', 'group') or merged['split_mode'] not in ('event', 'sample'):
+    if merged['classification_mode'] not in ('sample', 'group') or merged['split_mode'] not in ('event', 'sample', 'holdout_rounds'):
         raise ValueError('分類単位または評価方法が不正です。')
     if merged['classification_mode'] == 'group':
         merged['sample_groups'] = normalize_groups(merged['sample_groups'].items())
+    if merged['split_mode'] == 'holdout_rounds' and merged['classification_mode'] != 'group':
+        raise ValueError('総当たり評価はグループ別分類で使ってください。')
     SETTINGS.update(merged)
 
 
@@ -169,6 +174,8 @@ def make_split(dnf, settings=None):
         raise ValueError('各クラスに3イベント以上必要です（'
                          + ', '.join(f'{c}={n}' for c, n in zip(class_names, counts)) + '）。')
     seed = cfg['random_state']
+    if cfg['split_mode'] == 'holdout_rounds':
+        raise ValueError('総当たり評価は common.group_holdout.run() で実行してください。')
     if cfg['split_mode'] == 'sample':
         train, test, cv = sample_split(dnf, y, cfg)
     else:
@@ -326,8 +333,12 @@ def cross_validate(algorithm, params, x_train_raw, y_train, cv_splits, feature_n
 
 
 def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='model',
-                     n_jobs=4, settings=None):
-    """分割済みのデータで学習・評価する。戻り値の辞書は従来の各スクリプトと同じキーを持つ。"""
+                     n_jobs=4, settings=None, threads=None):
+    """分割済みのデータで学習・評価する。戻り値の辞書は従来の各スクリプトと同じキーを持つ。
+
+    threads を指定すると、1モデルが使うスレッド数をその値に制限する（XGBoostも含む）。
+    複数の学習を同時に走らせるときに、CPUの取り合いを防ぐため。
+    """
     cfg = settings or current_settings()
     feature_columns = list(feature_columns)
     if cfg.get('selected_features') is not None:
@@ -345,7 +356,9 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
     y_train, y_test = y[idx_train], y[idx_test]
 
     seed = cfg['random_state']
-    base = base_params(algorithm, num_class, n_jobs, seed)
+    base = base_params(algorithm, num_class, threads or n_jobs, seed)
+    if threads and algorithm == 'xgboost':
+        base['nthread'] = int(threads)
     candidates = [('既定値', base)]
     if cfg['tune']:
         rng = np.random.default_rng(seed)
@@ -359,7 +372,8 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
         rows.append({'candidate': name, 'cv_macro_f1': mean_f1, 'cv_macro_f1_std': float(np.std(scores)),
                      'median_rounds': int(round(np.median(rounds))),
                      **{k: v for k, v in params.items() if k not in ('num_class', 'objective', 'eval_metric',
-                                                                      'n_jobs', 'verbosity', 'random_state')}})
+                                                                      'n_jobs', 'nthread', 'verbosity',
+                                                                      'random_state')}})
         if best is None or mean_f1 > best[0]:
             best = (mean_f1, name, params, rounds)
         if len(candidates) > 1:

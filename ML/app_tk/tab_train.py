@@ -7,6 +7,7 @@ train_xgboost_traditional の run_analysis() を実行し、レポート・混�
 
 import threading
 import json
+import os
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -18,6 +19,8 @@ from tab_browser import RunResultView
 from theme import MUTED, SUCCESS, WARNING
 from widgets import CheckList, ProgressPanel, ScrollableFrame
 from training_queue import TrainingQueue, execute as execute_training_queue
+
+DEFAULT_PARALLEL_ROUNDS = 4   # 総当たり評価で同時に学習する回数の既定値
 
 PIPELINES = {
     "rmc + XGBoost（tsfresh併用）": {
@@ -122,6 +125,21 @@ class TrainTab(ttk.Frame):
                         value="event").pack(anchor="w")
         ttk.Radiobutton(group_frame, text="評価：元サンプル単位（各群3サンプル以上）",
                         variable=self.split_mode, value="sample").pack(anchor="w")
+        ttk.Radiobutton(group_frame, text="評価：各群1サンプルずつ抜く総当たり（各群2サンプル以上）",
+                        variable=self.split_mode, value="holdout_rounds").pack(anchor="w")
+        ttk.Label(group_frame, text="総当たり：各群から1サンプルずつテスト用に抜き、残りで学習して"
+                  "Macro F1を出す。全組み合わせ（例：5×5＝25通り）の平均でグループの識別能を見ます。"
+                  "学習回数が組み合わせ数倍になります。学習器は保存しません。",
+                  wraplength=380, foreground=MUTED).pack(fill="x")
+        parallel_row = ttk.Frame(group_frame)
+        parallel_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(parallel_row, text="総当たりで同時に学習する回数").pack(side="left")
+        self.parallel_rounds = tk.StringVar(value=str(DEFAULT_PARALLEL_ROUNDS))
+        ttk.Spinbox(parallel_row, from_=1, to=12, textvariable=self.parallel_rounds,
+                    width=4).pack(side="left", padx=4)
+        ttk.Label(group_frame, text=f"このPCのCPUは {os.cpu_count() or '?'} コア。同時に学習するほど速くなりますが、"
+                  "メモリを多く使います。メモリ不足で止まる場合は減らしてください（1＝1回ずつ）。",
+                  wraplength=380, foreground=MUTED).pack(fill="x")
         ttk.Label(group_frame, text="グループ別では登録した全所属サンプルで1回学習します。\n"
                   "実行する内容は「複数の組み合わせ」欄に表示します。", wraplength=380).pack(fill="x")
 
@@ -227,7 +245,8 @@ class TrainTab(ttk.Frame):
         self.cancel_button = ttk.Button(run_row, text="学習を中止", command=self._cancel,
                                         state="disabled")
         self.cancel_button.grid(row=0, column=1, sticky="ew", ipady=4)
-        self.progress = ProgressPanel(actions, log_height=2)
+        self.progress = ProgressPanel(actions, log_height=2, percent=True)
+        self.progress.message.configure(wraplength=480, justify="left")
         self.progress.pack(fill="both", expand=True)
         self._queue_poll_id = self.after(200, self._refresh_queue)
         self.bind('<Destroy>', self._queue_destroyed)
@@ -249,6 +268,7 @@ class TrainTab(ttk.Frame):
             state="disabled" if busy else "normal"))
         runner.add_busy_listener(self._busy_changed)
         self.classification_mode.trace_add('write', lambda *_: self._classification_changed())
+        self.split_mode.trace_add('write', lambda *_: self._classification_changed())
         self._classification_changed()
         self._pipeline_changed()
 
@@ -309,7 +329,8 @@ class TrainTab(ttk.Frame):
             ok = bool(self.sample_groups)
             text = ("✔ 登録したグループで学習できます" if ok else
                     "グループが未設定です：詳細設定の「グループ名・所属サンプルを設定」で登録してください")
-            button = "▶ 学習を開始（グループ別）"
+            button = ("▶ 学習を開始（総当たり）" if self.split_mode.get() == 'holdout_rounds'
+                      else "▶ 学習を開始（グループ別）")
         elif combos:
             text, ok = f"✔ 登録した組み合わせ {combos} 件を順番に学習できます", True
             button = f"▶ 学習を開始（組み合わせ {combos} 件）"
@@ -352,7 +373,15 @@ class TrainTab(ttk.Frame):
             self.group_preview.pack(fill='x', pady=2)
             count = sum(len(members) for members in self.sample_groups.values())
             self.execution_label.configure(text=f'実行予定：グループ分類を1回（{len(self.sample_groups)}群・{count}サンプル）')
-            self.run_hint.configure(text='グループ別：現在の全グループで1回学習します。')
+            split_mode = getattr(self, 'split_mode', None)
+            if split_mode is not None and split_mode.get() == 'holdout_rounds':
+                from common.group_holdout import round_count
+                rounds = round_count(self.sample_groups)
+                self.execution_label.configure(
+                    text=f'実行予定：各群1サンプルずつ抜く総当たり {rounds} 通り（{len(self.sample_groups)}群・{count}サンプル）')
+                self.run_hint.configure(text=f'総当たり：{rounds} 回学習し、Macro F1 の平均を出します。')
+            else:
+                self.run_hint.configure(text='グループ別：現在の全グループで1回学習します。')
             self.run_hint.pack(anchor="w", pady=(0, 2), after=getattr(self, 'ready_label', None))
         else:
             self.group_preview.pack_forget()
@@ -625,10 +654,18 @@ class TrainTab(ttk.Frame):
             raise ValueError(f"探索の候補数は整数で入力してください: {self.n_trials.get()}") from None
         if n_trials < 1:
             raise ValueError("探索の候補数は1以上にしてください。")
+        parallel_var = getattr(self, 'parallel_rounds', None)
+        try:
+            parallel = int(parallel_var.get()) if parallel_var is not None else 1
+        except ValueError:
+            raise ValueError(f"同時に学習する回数は整数で入力してください: {parallel_var.get()}") from None
+        if not 1 <= parallel <= 64:
+            raise ValueError("同時に学習する回数は1〜64にしてください。")
         return {"balance": balance, "tune": bool(self.tune.get()), "n_trials": n_trials,
                 "classification_mode": self.classification_mode.get(),
                 "sample_groups": {k: list(v) for k, v in self.sample_groups.items()},
                 "split_mode": self.split_mode.get(),
+                "parallel_rounds": parallel,
                 "selected_features": self._selected_training_features()}
 
     def _feature_selection_key(self):
@@ -822,6 +859,10 @@ class TrainTab(ttk.Frame):
                 if training_settings.get('classification_mode') != 'group' or any(
                         len(items) < 3 for items in training_settings.get('sample_groups', {}).values()):
                     raise ValueError('元サンプル単位の評価にはグループ別分類で各群3サンプル以上を登録してください。')
+            if training_settings.get('split_mode') == 'holdout_rounds':
+                if training_settings.get('classification_mode') != 'group' or any(
+                        len(items) < 2 for items in training_settings.get('sample_groups', {}).values()):
+                    raise ValueError('総当たり評価にはグループ別分類で各群2サンプル以上を登録してください。')
         except ValueError as e:
             messagebox.showerror("入力エラー", str(e))
             return

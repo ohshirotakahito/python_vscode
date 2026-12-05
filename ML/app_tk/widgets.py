@@ -173,8 +173,9 @@ class TaskRunner:
 class ProgressPanel(ttk.LabelFrame):
     """進捗バー・現在のメッセージ・ログをまとめた枠。"""
 
-    def __init__(self, master, log_height=8):
+    def __init__(self, master, log_height=8, percent=False):
         super().__init__(master, text="進捗")
+        self.percent = percent  # True: 「12/1000」ではなく「1%」で表示する
         self.bar = ttk.Progressbar(self, mode="determinate", maximum=100)
         self.bar.pack(fill="x", padx=6, pady=(6, 2))
         self.message = ttk.Label(self, text="待機中")
@@ -196,7 +197,8 @@ class ProgressPanel(ttk.LabelFrame):
         current = min(max(int(current), 0), total)
         self.bar.stop()
         self.bar.configure(mode="determinate", value=current / total * 100)
-        self.message.configure(text=f"{current}/{total}  {message}")
+        counter = f"{current / total:.0%}" if self.percent else f"{current}/{total}"
+        self.message.configure(text=f"{counter}  {message}")
 
     def log(self, text):
         self.text.configure(state="normal")

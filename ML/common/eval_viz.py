@@ -126,7 +126,8 @@ def conmtx(y_test, y_pred, le, save_dir=None, classification_config=None):
         header = '分類単位: ' + ('グループ別' if cfg['classification_mode'] == 'group' else 'サンプル別') + '\n'
         if cfg['classification_mode'] == 'group':
             header += ''.join(f'{name}: {", ".join(members)}\n' for name, members in cfg['sample_groups'].items())
-        header += '評価方法: ' + ('元サンプル単位' if cfg['split_mode'] == 'sample' else 'イベント単位') + '\n\n'
+        header += '評価方法: ' + {'sample': '元サンプル単位', 'holdout_rounds': '各群1サンプルずつ抜く総当たり'}.get(
+            cfg['split_mode'], 'イベント単位') + '\n\n'
         report = header + report
     print(report)
 
