@@ -14,6 +14,8 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
+import pandas as pd
+
 import matplotlib
 matplotlib.use('Agg')  # 画面のグラフは FigureCanvasTkAgg で描く
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk  # noqa: E402
@@ -117,6 +119,8 @@ class LoadPanel(ttk.Frame):
         ttk.Button(actions, text='同じ配列グループを選択', command=self.select_sequence_group).pack(side='left', padx=(10, 0))
         ttk.Button(actions, text='同じ実験の全サンプルから選択',
                    command=self.select_across_samples).pack(side='left', padx=(6, 0))
+        ttk.Button(actions, text='別のサンプルから選択…',
+                   command=self.select_other_samples).pack(side='left', padx=(6, 0))
         ttk.Checkbutton(actions, text='キャッシュだけで読む（サーバーにアクセスしない）',
                         variable=self.offline).pack(side='left', padx=10)
         self.progress = ttk.Progressbar(actions, mode='determinate', length=260)
@@ -134,6 +138,8 @@ class LoadPanel(ttk.Frame):
         buttons.pack(fill='x', pady=(6, 0))
         ttk.Button(buttons, text='選択を外す', command=self.remove_selected).pack(side='left')
         ttk.Button(buttons, text='すべて外す', command=self.remove_all).pack(side='left', padx=6)
+        ttk.Button(buttons, text='別のサンプルから選択…',
+                   command=lambda: self.select_other_samples(loaded=True)).pack(side='left')
         ttk.Label(buttons, style='Muted.TLabel', text=f'キャッシュ: {src.CACHE_DIR}').pack(side='right')
 
     def make_tree(self, parent, columns, titles, show, widths):
@@ -348,6 +354,86 @@ class LoadPanel(ttk.Frame):
         tree.see(picked[-1])
         tree.see(picked[0])
         self.status.set(f'{len(set(picked))} target を選択しました')
+
+    def select_other_samples(self, *, loaded=False):
+        tree = self.candidates
+        if loaded:
+            keys = [tuple(self.loaded.set(iid, column) for column in ('experiment', 'sample', 'target'))
+                    for iid in self.loaded.selection()]
+        else:
+            keys = [self.key_of(iid) for iid in tree.selection() if '\x1e' in iid]
+        title = '別のサンプルから選択'
+        if not keys:
+            messagebox.showinfo(title, '基準にする target を選んでください。', parent=self)
+            return
+
+        origins = {key[:2] for key in keys}
+        names = {src.target_alias(target) for _, _, target in keys}
+        bases = {src.target_alias(src.sequence_base(target)) for _, _, target in keys}
+        matches = {}
+        for parent in tree.get_children():
+            if tuple(parent.split('\x1f')) in origins:
+                continue
+            exact, group = [], []
+            for iid in tree.get_children(parent):
+                target = self.key_of(iid)[2]
+                if src.target_alias(target) in names:
+                    exact.append(iid)
+                if src.target_alias(src.sequence_base(target)) in bases:
+                    group.append(iid)
+            if exact or group:
+                matches[parent] = (exact, group)
+        if not matches:
+            messagebox.showinfo(title, '現在の絞り込みでは、別のサンプルに一致する target がありません。', parent=self)
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.transient(self.winfo_toplevel())
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text='対象のサンプルを選択（Ctrl / Shift で複数可）').pack(anchor='w')
+        list_frame = ttk.Frame(frame)
+        list_frame.pack(fill='both', expand=True, pady=6)
+        samples = tk.Listbox(list_frame, selectmode='extended', exportselection=False, width=64, height=12)
+        scroll = ttk.Scrollbar(list_frame, command=samples.yview)
+        samples.configure(yscrollcommand=scroll.set)
+        samples.pack(side='left', fill='both', expand=True)
+        scroll.pack(side='right', fill='y')
+        parents = list(matches)
+        for parent, (exact, group) in matches.items():
+            project, sample = parent.split('\x1f')
+            samples.insert('end', f'{project} / {sample} （同じ配列 {len(exact)} / グループ {len(group)}）')
+
+        def select(mode):
+            selected = samples.curselection()
+            if not selected:
+                messagebox.showinfo(title, '対象のサンプルを選んでください。', parent=dialog)
+                return
+            hits = [iid for index in selected for iid in matches[parents[index]][mode] if tree.exists(iid)]
+            if not hits:
+                messagebox.showinfo(title, '選んだサンプルに一致する target がありません。', parent=dialog)
+                return
+            picked = hits if loaded else [iid for iid in map(self.iid, keys) if tree.exists(iid)] + hits
+            tree.selection_set(picked)
+            for parent in dict.fromkeys(tree.parent(iid) for iid in picked):
+                tree.item(parent, open=True)
+                self.update_sample_row(parent)
+            tree.see(hits[0])
+            tree.focus(hits[0])
+            dialog.destroy()
+            tree.focus_set()
+            self.status.set(f'{len(picked)} target を選択しました')
+
+        actions = ttk.Frame(frame)
+        actions.pack(fill='x')
+        ttk.Button(actions, text='同じ配列を選択', command=lambda: select(0)).pack(side='left')
+        ttk.Button(actions, text='同じ配列グループを選択', command=lambda: select(1)).pack(side='left', padx=6)
+        ttk.Button(actions, text='キャンセル', command=dialog.destroy).pack(side='right')
+        dialog.bind('<Escape>', lambda event: dialog.destroy())
+        dialog.wait_visibility()
+        dialog.grab_set()
+        samples.focus_set()
 
     def select_across_samples(self):
         """選択中の target と同じ名前の target を、同じ実験のほかのサンプル（一覧に出ているもの）からも選択。
@@ -1204,6 +1290,8 @@ class ModificationPanel(ttk.Frame):
         buttons.pack(fill='x', pady=(8, 0))
         ttk.Button(buttons, text='計算', style='Execute.TButton', command=self.draw).pack(side='left')
         ttk.Button(buttons, text='表をCSV保存', command=self.save_csv).pack(side='left', padx=6)
+        ttk.Button(left, text='サンプル別の修飾率をCSV保存…',
+                   command=self.save_sample_matrix_csv).pack(anchor='w', pady=(6, 0))
 
         right = ttk.Panedwindow(self, orient='vertical')
         right.pack(side='left', fill='both', expand=True, padx=(10, 0))
@@ -1410,6 +1498,42 @@ class ModificationPanel(ttk.Frame):
         else:
             mod.plot_rates(self.table, self.figure, mod.METHODS[self.method.get()], detail=self.selected_site())
         self.canvas.draw_idle()
+
+    def save_sample_matrix_csv(self):
+        if self._job:
+            self.after_cancel(self._job)
+        if self._job or self._dirty:
+            self.draw()
+        self.remember_sample_selection()
+        membership = {key: name for name, members in self.sample_groups.items() for key in members}
+        samples = sorted(membership if self.group_mode.get() else self.selected_sample_keys)
+        targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
+        sample_set = set(samples)
+        method = mod.METHODS[self.method.get()]
+        zero, full = self.control_key(self.zero), self.control_key(self.full)
+        included = sample_set | {zero, full}
+        sites = [s for s in self.sites if s.sequence in targets and s.sample_key in included]
+        rates = mod.rate_table(sites, method, zero=zero, full=full, ci='wilson')
+        rates = rates.loc[[key in sample_set for key in zip(rates['experiment'], rates['sample'])]]
+        if rates.empty:
+            messagebox.showinfo('保存', '保存する結果がありません。サンプルとターゲットを選んでください。', parent=self)
+            return
+
+        index = pd.MultiIndex.from_tuples(samples, names=['experiment', 'sample'])
+        out = rates.pivot(index=['experiment', 'sample'], columns='target', values='rate').reindex(index)
+        out = out.mul(100).rename(columns=lambda target: f'{target} (%)')
+        out = out.reset_index().rename(columns={'experiment': 'プロジェクト', 'sample': 'サンプル'})
+        out.insert(2, 'グループ', [membership.get(key, '') for key in samples])
+
+        path = filedialog.asksaveasfilename(
+            parent=self, title='サンプル別の修飾率をCSV保存', defaultextension='.csv',
+            filetypes=[('CSV', '*.csv')],
+            initialfile=f'{datetime.now():%Y%m%d%H%M%S}_modification_samples_{method}.csv')
+        if path:
+            try:
+                out.to_csv(path, index=False, encoding='utf-8-sig')
+            except OSError as exc:
+                messagebox.showerror('保存できませんでした', str(exc), parent=self)
 
     def save_csv(self):
         if self._job:
