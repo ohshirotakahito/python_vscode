@@ -99,9 +99,85 @@ def site_rows(df: pd.DataFrame, position, min_q=0.0):
 
 
 def _major(series):
-    s = series.dropna().astype(str).str.strip()
-    s = s[s != '']
-    return s.value_counts().index[0] if len(s) else ''
+    # 行ごとに文字列化すると数百万行で遅いので、値ごとに数えてから整える
+    counts = series.dropna().value_counts(sort=False)
+    if counts.empty:
+        return ''
+    counts.index = counts.index.astype(str).str.strip()
+    counts = counts[counts.index != ''].groupby(level=0, sort=False).sum()
+    return counts.sort_values(ascending=False, kind='stable').index[0] if len(counts) else ''
+
+
+def per_chunk(rows):
+    """ファイル（#番号）ごとの行数。ファイル名ごとに数えてから #番号へまとめる"""
+    if rows.empty or 'file' not in rows:
+        return pd.Series(dtype=float)
+    counts = rows['file'].value_counts(sort=False)
+    counts.index = counts.index.map(chunk_of)
+    return counts.groupby(level=0).sum()
+
+
+@dataclass
+class _Counted:
+    """1データの1位置について必要なものだけ（行そのものは持たない）"""
+    n: int
+    values: np.ndarray
+    q_filtered: bool
+    chunks: pd.Series
+    base: str
+
+
+class _Prepared:
+    """1データについて、修飾位置ごとの行・ファイル別行数・多数派の塩基を覚えておく。
+
+    数値への変換は1データにつき1回だけ行う（読み込みのたびに全データを数え直さない）。
+    """
+
+    def __init__(self, df: pd.DataFrame, min_q):
+        self.df = df
+        self.min_q = min_q
+        self.positions = {}
+        self.pos = self.valid = None
+
+    def at(self, position) -> _Counted:
+        if position not in self.positions:
+            df = self.df
+            if df.empty:
+                rows, used = df, False
+            else:
+                if self.pos is None:
+                    self.pos = pd.to_numeric(df[POSITION], errors='coerce').to_numpy()
+                    self.valid = pd.to_numeric(df[VALUE], errors='coerce').notna().to_numpy()
+                rows = df[(self.pos == position) & self.valid]
+                used = not (self.min_q <= 0 or Q_VALUE not in rows or rows[Q_VALUE].isna().all())
+                if used:
+                    rows = rows[pd.to_numeric(rows[Q_VALUE], errors='coerce') >= self.min_q]
+            values = pd.to_numeric(rows[VALUE]).to_numpy() if VALUE in rows else np.array([], dtype=float)
+            self.positions[position] = _Counted(len(rows), values, used, per_chunk(rows),
+                                                _major(rows[BASE]) if BASE in rows else '')
+        return self.positions[position]
+
+
+class SiteCache:
+    """collect_sites の途中結果。データ（DataFrame）と q値の下限が同じ間だけ使い回す"""
+
+    def __init__(self):
+        self.items: dict[int, _Prepared] = {}
+        self.sites: dict[tuple, list] = {}     # 基本配列・位置ごとの SiteCounts（キーはデータの id）
+
+    def get(self, df, min_q) -> _Prepared:
+        item = self.items.get(id(df))
+        if item is None or item.df is not df or item.min_q != min_q:
+            item = self.items[id(df)] = _Prepared(df, min_q)
+        return item
+
+    def keep_only(self, frames, site_keys):
+        """今回使わなかったものを捨てる（データを保持し続けて id が使い回されないようにもする）"""
+        alive = {id(df) for df in frames}
+        for key in [k for k in self.items if k not in alive]:
+            del self.items[key]
+        for key in [k for k in self.sites if k not in site_keys]:
+            del self.sites[key]
 
 
 @dataclass
@@ -147,8 +223,12 @@ def _pick(datasets):
     return max(datasets, key=lambda d: len(d.data))
 
 
-def collect_sites(datasets, min_q=0.0) -> list[SiteCounts]:
-    """読み込み済みデータから、サンプル × 修飾配列ごとの行数をまとめる"""
+def collect_sites(datasets, min_q=0.0, cache: SiteCache | None = None) -> list[SiteCounts]:
+    """読み込み済みデータから、サンプル × 修飾配列ごとの行数をまとめる
+
+    cache を渡すと、前回と同じデータの途中結果を使い回す（読み込みが1件増えただけなら速い）。
+    """
+    cache = cache if cache is not None else SiteCache()
     by_target: dict[tuple, list[Dataset]] = {}
     for d in datasets:
         by_target.setdefault((d.experiment, d.sample, d.target), []).append(d)
@@ -162,45 +242,49 @@ def collect_sites(datasets, min_q=0.0) -> list[SiteCounts]:
             sequence, kind, position = site
             variants.setdefault((experiment, sample, sequence, position), []).append((kind, d))
 
-    sites = []
+    sites, used = [], set()
     for (experiment, sample, sequence, position), items in variants.items():
         unmod = chosen.get((experiment, sample, sequence))
-        counted = []      # (kind, dataset, rows)
-        q_filtered = False
-        for kind, d in sorted(items, key=lambda kd: kd[1].target):
-            rows, used = site_rows(d.data, position, min_q)
-            counted.append((kind, d, rows))
-            q_filtered |= used
-        unmod_rows, used = site_rows(unmod.data, position, min_q) if unmod is not None else (pd.DataFrame(), False)
-        q_filtered |= used
-
-        def per_chunk(rows):
-            if rows.empty or 'file' not in rows:
-                return pd.Series(dtype=float)
-            return rows['file'].map(chunk_of).value_counts()
-
-        all_chunks = [per_chunk(rows) for _, _, rows in counted]
-        parts = [c for c in (per_chunk(unmod_rows), *all_chunks) if len(c)]
-        total_chunks = pd.concat(parts).groupby(level=0).sum() if parts else pd.Series(dtype=int)
-        for i, (kind, d, rows) in enumerate(counted):
-            others = sum(len(r) for j, (_, _, r) in enumerate(counted) if j != i)
-            chunks = pd.DataFrame({'mod': all_chunks[i], 'total': total_chunks}).fillna(0).astype(int)
-            site = SiteCounts(experiment, sample, sequence, kind, position, d.target,
-                              ref_base=_major(unmod_rows[BASE]) if BASE in unmod_rows else '',
-                              mod_base=_major(rows[BASE]) if BASE in rows else '',
-                              n_mod=len(rows), n_unmod=len(unmod_rows), n_other=others, chunks=chunks,
-                              has_unmod=unmod is not None, q_filtered=q_filtered)
-            site.values = {sequence: pd.to_numeric(unmod_rows.get(VALUE, pd.Series(dtype=float))).to_numpy()}
-            for _, other, r in counted:
-                site.values[other.target] = pd.to_numeric(r[VALUE]).to_numpy()
-            if unmod is None:
-                site.notes.append('未修飾配列が未読込')
-            if others:
-                site.notes.append(f'同じ位置の修飾配列 {len(counted) - 1} 件を分母に含む')
-            if min_q > 0 and not q_filtered:
-                site.notes.append('q値なし（Q で絞っていない）')
-            sites.append(site)
+        items = sorted(items, key=lambda kd: kd[1].target)
+        key = (experiment, sample, sequence, position, min_q, id(unmod.data) if unmod is not None else None,
+               tuple((d.target, id(d.data)) for _, d in items))
+        used.add(key)
+        if key not in cache.sites:
+            cache.sites[key] = _count_sites(experiment, sample, sequence, position, items, unmod, min_q, cache)
+        sites.extend(cache.sites[key])
+    cache.keep_only([d.data for d in chosen.values()], used)
     return sorted(sites, key=lambda s: (s.experiment.casefold(), s.sample.casefold(), s.sequence, s.position, s.kind))
+
+
+def _count_sites(experiment, sample, sequence, position, items, unmod, min_q, cache):
+    """1サンプルの1基本配列・1位置について、その位置の修飾配列ごとの SiteCounts"""
+    counted = [(kind, d, cache.get(d.data, min_q).at(position)) for kind, d in items]
+    u = cache.get(unmod.data, min_q).at(position) if unmod is not None else \
+        _Counted(0, np.array([], dtype=float), False, pd.Series(dtype=float), '')
+    q_filtered = u.q_filtered or any(c.q_filtered for _, _, c in counted)
+
+    parts = [c for c in (u.chunks, *(c.chunks for _, _, c in counted)) if len(c)]
+    total_chunks = pd.concat(parts).groupby(level=0).sum() if parts else pd.Series(dtype=int)
+    values = {sequence: u.values}
+    for _, other, c in counted:
+        values[other.target] = c.values
+    sites = []
+    for i, (kind, d, c) in enumerate(counted):
+        others = sum(o.n for j, (_, _, o) in enumerate(counted) if j != i)
+        chunks = pd.DataFrame({'mod': c.chunks, 'total': total_chunks}).fillna(0).astype(int)
+        site = SiteCounts(experiment, sample, sequence, kind, position, d.target,
+                          ref_base=u.base, mod_base=c.base,
+                          n_mod=c.n, n_unmod=u.n, n_other=others, chunks=chunks,
+                          has_unmod=unmod is not None, q_filtered=q_filtered)
+        site.values = dict(values)
+        if unmod is None:
+            site.notes.append('未修飾配列が未読込')
+        if others:
+            site.notes.append(f'同じ位置の修飾配列 {len(counted) - 1} 件を分母に含む')
+        if min_q > 0 and not q_filtered:
+            site.notes.append('q値なし（Q で絞っていない）')
+        sites.append(site)
+    return sites
 
 
 # ============= 率と区間 =============

@@ -1183,6 +1183,9 @@ class ModificationPanel(ttk.Frame):
         self.display_sites = []
         self._job = None
         self._dirty = True      # 読み込み済みデータか Q の下限が変わったら数え直す
+        self._site_cache = mod.SiteCache()    # 読み込みが増えても、数え済みのデータは数え直さない
+        self._pending = False   # タブが隠れている間に頼まれた描画（表示したときに行う）
+        self.bind('<Map>', lambda e: self._pending and e.widget is self and self.schedule_draw())
         self.build()
 
     def build(self):
@@ -1421,10 +1424,19 @@ class ModificationPanel(ttk.Frame):
     def schedule_draw(self):
         if self._job:
             self.after_cancel(self._job)
-        self._job = self.after(250, self.draw)
+        self._job = self.after(250, self.draw_if_visible)
+
+    def draw_if_visible(self):
+        """ほかのタブを見ている間（読み込み中など）は数え直さず、表示したときにまとめて行う"""
+        self._job = None
+        if not self.winfo_ismapped():
+            self._pending = True
+            return
+        self.draw()
 
     def draw(self):
         self._job = None
+        self._pending = False
         if self._dirty:
             try:
                 min_q = max(float(self.min_q.get() or 0), 0.0)
@@ -1433,7 +1445,7 @@ class ModificationPanel(ttk.Frame):
             self.configure(cursor='watch')
             self.update_idletasks()
             try:
-                self.sites = mod.collect_sites(self.datasets(), min_q=min_q)
+                self.sites = mod.collect_sites(self.datasets(), min_q=min_q, cache=self._site_cache)
             finally:
                 self.configure(cursor='')
             self._dirty = False
@@ -1453,8 +1465,11 @@ class ModificationPanel(ttk.Frame):
                 zero=self.control_key(self.zero), full=self.control_key(self.full),
                 aggregation=mod.GROUP_METHODS[self.group_aggregation.get()])
         else:
-            table = mod.rate_table(self.sites, method, zero=self.control_key(self.zero),
-                                   full=self.control_key(self.full), ci=mod.CI_METHODS[self.ci.get()])
+            # 選択中のサンプルと対照だけ計算する（全サンプル分のブートストラップは重い）
+            zero, full = self.control_key(self.zero), self.control_key(self.full)
+            needed = set(chosen) | {zero, full}
+            table = mod.rate_table([s for s in self.sites if s.sample_key in needed], method,
+                                   zero=zero, full=full, ci=mod.CI_METHODS[self.ci.get()])
         targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
         keep = [(self.group_mode.get() or (e, s) in chosen) and sequence in targets
                 for e, s, sequence in zip(table['experiment'], table['sample'], table['sequence'])]

@@ -71,6 +71,25 @@ class CountTests(TestCase):
         self.assertEqual(s.chunks.loc['#002'].tolist(), [0, 5])
         self.assertEqual(s.chunks.loc['#003'].tolist(), [5, 5])
 
+    def test_cache_reuses_counted_data_and_follows_changes(self):
+        cache = mod.SiteCache()
+        a = [dataset('A', 'seq', site_rows(8, 'C', 0.5, q=2) + site_rows(2, 'C', 0.5, q=8)),
+             dataset('A', 'seq_M_22', site_rows(5, 'M', 1.2, q=8))]
+        first = mod.collect_sites(a, cache=cache)
+        self.assertIs(mod.collect_sites(a, cache=cache)[0], first[0])
+        # 読み込みが増えても、数え済みのサンプルはそのまま
+        b = [dataset('B', 'seq', site_rows(9, 'C', 0.5)), dataset('B', 'seq_M_22', site_rows(1, 'M', 1.2))]
+        both = {s.sample: s for s in mod.collect_sites(a + b, cache=cache)}
+        self.assertIs(both['A'], first[0])
+        self.assertEqual(both['B'].n_mod, 1)
+        # Q の下限が変われば数え直す
+        filtered = mod.collect_sites(a, min_q=5, cache=cache)[0]
+        self.assertEqual((filtered.n_mod, filtered.n_unmod), (5, 2))
+        # 同じ target を別のデータに差し替えたら数え直し、外したデータは手放す
+        a2 = [a[0], dataset('A', 'seq_M_22', site_rows(3, 'M', 1.2))]
+        self.assertEqual(mod.collect_sites(a2, cache=cache)[0].n_mod, 3)
+        self.assertNotIn(id(a[1].data), cache.items)
+
 
 class RateTests(TestCase):
     def sites(self):
