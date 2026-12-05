@@ -11,6 +11,8 @@ import os
 import queue
 import threading
 import tkinter as tk
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
@@ -28,6 +30,7 @@ import bnal_source as src  # noqa: E402
 from shared import ui_theme  # noqa: E402  (bnal_source がリポジトリ直下を sys.path に追加している)
 
 OUTPUT_DIR = src.PLOTTING_DIR / 'heat_data'
+LOAD_WORKERS = 4    # 同時に読む target 数（サーバーへの一覧取得の待ち時間を重ねる。増やしすぎるとサーバーに負担）
 
 ACCENT = ui_theme.PLOTTING
 CANDIDATE_COLUMNS = ('group', 'name', 'tdms', 'cache', 'others')
@@ -497,42 +500,65 @@ class LoadPanel(ttk.Frame):
         self.after(100, self.poll)
 
     def run_jobs(self, jobs, offline):
-        """ワーカースレッド: target を1つずつ順番に読む（Tk には queue 経由でだけ触れる）"""
-        for index, (entry, occ) in enumerate(jobs):
-            if self.cancel_flag.is_set():
-                break
+        """ワーカースレッド: target を LOAD_WORKERS 件ずつ同時に読む（Tk には queue 経由でだけ触れる）。
 
-            def progress(done, total, name, index=index, entry=entry):
-                self.queue.put(('progress', index + (done / total if total else 1),
+        1件ごとにサーバーへファイル一覧を問い合わせる待ち時間を重ねて短くする。
+        結果は選んだ順に渡す（先に終わったものは前の target が終わるまで待たせる）。
+        """
+        def load(index, entry, occ):
+            def progress(done, total, name):
+                self.queue.put(('progress', None,
                                 f'[{index + 1}/{len(jobs)}] {entry.sample} / {entry.target}  {done}/{total} ファイル'))
-            try:
-                result = src.load_target(entry, occ, offline=offline, progress=progress,
-                                         cancel=self.cancel_flag.is_set)
-                self.queue.put(('result', result, None))
-            except Exception as exc:
-                self.queue.put(('error', f'{occ.group} / {entry.sample} / {entry.target}', str(exc)))
-            self.queue.put(('progress', index + 1, ''))
+            return src.load_target(entry, occ, offline=offline, progress=progress, cancel=self.cancel_flag.is_set)
+
+        with ThreadPoolExecutor(max_workers=LOAD_WORKERS) as pool:
+            pending = deque()
+            todo = iter(enumerate(jobs))
+            while True:
+                while len(pending) < LOAD_WORKERS * 2 and not self.cancel_flag.is_set():
+                    item = next(todo, None)
+                    if item is None:
+                        break
+                    index, (entry, occ) = item
+                    pending.append((index, entry, occ, pool.submit(load, index, entry, occ)))
+                if not pending:
+                    break
+                index, entry, occ, future = pending.popleft()
+                try:
+                    self.queue.put(('result', future.result(), None))
+                except Exception as exc:
+                    self.queue.put(('error', f'{occ.group} / {entry.sample} / {entry.target}', str(exc)))
+                self.queue.put(('progress', index + 1, ''))
         self.queue.put(('done', None, None))
 
     def poll(self):
         errors = getattr(self, '_errors', [])
+        results = []    # 届いた結果はまとめて渡す（1件ごとに全タブの一覧を作り直さない）
+        done = False
         try:
             while True:
                 kind, a, b = self.queue.get_nowait()
                 if kind == 'progress':
-                    self.progress.configure(value=a)
+                    if a is not None:
+                        self.progress.configure(value=a)
                     if b:
                         self.status.set(b)
                 elif kind == 'result':
-                    self.app.add_dataset(a)
-                    self.update_candidate(a.entry.key)
+                    results.append(a)
                 elif kind == 'error':
                     errors.append(f'{a}: {b}')
                 elif kind == 'done':
-                    self.finish(errors)
-                    return
+                    done = True
+                    break
         except queue.Empty:
             pass
+        if results:
+            self.app.add_datasets(results)
+            for result in results:
+                self.update_candidate(result.entry.key)
+        if done:
+            self.finish(errors)
+            return
         self._errors = errors
         self.after(100, self.poll)
 
@@ -571,12 +597,10 @@ class LoadPanel(ttk.Frame):
             self.loaded.insert('', 'end', iid=ident, values=values, tags=tags)
 
     def remove_selected(self):
-        for iid in self.loaded.selection():
-            self.app.remove_dataset(iid)
+        self.app.remove_datasets(self.loaded.selection())
 
     def remove_all(self):
-        for iid in self.loaded.get_children():
-            self.app.remove_dataset(iid)
+        self.app.remove_datasets(self.loaded.get_children())
 
 
 class PlotPanel(ttk.Frame):
@@ -1295,6 +1319,12 @@ class ModificationPanel(ttk.Frame):
         ttk.Button(buttons, text='表をCSV保存', command=self.save_csv).pack(side='left', padx=6)
         ttk.Button(left, text='サンプル別の修飾率をCSV保存…',
                    command=self.save_sample_matrix_csv).pack(anchor='w', pady=(6, 0))
+        ttk.Button(left, text='群間比較表をCSV保存…',
+                   command=self.save_group_comparison_csv).pack(anchor='w', pady=(6, 0))
+        ttk.Label(left, style='Muted.TLabel', wraplength=310,
+                  text='登録した2グループを修飾部位ごとに比べます（各サンプルの修飾率を1点とし、'
+                       'Welch t・Mann-Whitney の p値と BH 補正の q値）。各サンプルのシグナル総数も並べます。'
+                  ).pack(anchor='w', pady=(4, 0))
 
         right = ttk.Panedwindow(self, orient='vertical')
         right.pack(side='left', fill='both', expand=True, padx=(10, 0))
@@ -1550,6 +1580,41 @@ class ModificationPanel(ttk.Frame):
             except OSError as exc:
                 messagebox.showerror('保存できませんでした', str(exc), parent=self)
 
+    def save_group_comparison_csv(self):
+        title = '群間比較表をCSV保存'
+        if len(self.sample_groups) != 2:
+            messagebox.showinfo(title, '「グループ名・所属を設定」で、比べる2つのグループを登録してください。'
+                                f'（現在 {len(self.sample_groups)} グループ）', parent=self)
+            return
+        if self._job:
+            self.after_cancel(self._job)
+        if self._job or self._dirty:
+            self.draw()
+        targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
+        method = mod.METHODS[self.method.get()]
+        self.configure(cursor='watch')
+        self.update_idletasks()
+        try:
+            out = mod.group_comparison_table([s for s in self.sites if s.sequence in targets], self.sample_groups,
+                                             method, zero=self.control_key(self.zero), full=self.control_key(self.full))
+        except ValueError as exc:
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+        finally:
+            self.configure(cursor='')
+        if out.empty:
+            messagebox.showinfo(title, '保存する結果がありません。グループのサンプルとターゲットを確認してください。',
+                                parent=self)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title=title, defaultextension='.csv', filetypes=[('CSV', '*.csv')],
+            initialfile=f'{datetime.now():%Y%m%d%H%M%S}_modification_group_comparison_{method}.csv')
+        if path:
+            try:
+                out.to_csv(path, index=False, encoding='utf-8-sig')
+            except OSError as exc:
+                messagebox.showerror('保存できませんでした', str(exc), parent=self)
+
     def save_csv(self):
         if self._job:
             self.after_cancel(self._job)
@@ -1594,17 +1659,27 @@ class App:
         return '\x1e'.join((result.occurrence.group, *result.entry.key))
 
     def add_dataset(self, result: src.LoadResult):
-        ident = self.ident(result)
-        self.datasets[ident] = result
-        self.load_panel.show_dataset(ident, result)
-        self.plot_panel.refresh_list()
-        self.assembly_panel.refresh_list()
-        self.modification_panel.refresh_list()
+        self.add_datasets([result])
+
+    def add_datasets(self, results):
+        """読み込み結果をまとめて登録し、各タブの一覧は最後に1回だけ作り直す"""
+        for result in results:
+            ident = self.ident(result)
+            self.datasets[ident] = result
+            self.load_panel.show_dataset(ident, result)
+        self.refresh_lists()
 
     def remove_dataset(self, ident):
-        self.datasets.pop(ident, None)
-        if self.load_panel.loaded.exists(ident):
-            self.load_panel.loaded.delete(ident)
+        self.remove_datasets([ident])
+
+    def remove_datasets(self, idents):
+        for ident in list(idents):
+            self.datasets.pop(ident, None)
+            if self.load_panel.loaded.exists(ident):
+                self.load_panel.loaded.delete(ident)
+        self.refresh_lists()
+
+    def refresh_lists(self):
         self.plot_panel.refresh_list()
         self.assembly_panel.refresh_list()
         self.modification_panel.refresh_list()

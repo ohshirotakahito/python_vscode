@@ -470,6 +470,74 @@ def group_rate_table(sites, groups, method='raw', zero=None, full=None, aggregat
     return pd.DataFrame(rows, columns=TABLE_COLUMNS + extra), details
 
 
+def bh_adjust(p):
+    """Benjamini-Hochberg の q値（NaN はそのまま）"""
+    p = np.asarray(p, dtype=float)
+    q = np.full(p.shape, np.nan)
+    ok = np.flatnonzero(~np.isnan(p))
+    if len(ok):
+        order = ok[np.argsort(p[ok])]
+        ranked = p[order] * len(ok) / np.arange(1, len(ok) + 1)
+        q[order] = np.minimum(np.minimum.accumulate(ranked[::-1])[::-1], 1.0)
+    return q
+
+
+def group_comparison_table(sites, groups, method='raw', zero=None, full=None) -> pd.DataFrame:
+    """2グループの比較表。1行が1修飾部位。
+
+    サンプルごとの修飾率（method に応じて補正したもの）を1データ点とし、Welch の t 検定と
+    Mann-Whitney 検定の p値、t 検定の p値を BH 法で補正した q値を付ける。
+    各サンプルの総数（修飾・未修飾・同じ位置のほかの修飾の行数）と修飾率も横に並べる。
+    """
+    from scipy import stats
+
+    groups = validate_groups(groups.items())
+    if len(groups) != 2:
+        raise ValueError('比較するグループを2つ登録してください。')
+    (first, a_members), (second, b_members) = groups.items()
+    members = a_members + b_members
+    member_set = set(members)
+    needed = member_set | {zero, full}
+    rates = rate_table([s for s in sites if s.sample_key in needed], method, zero=zero, full=full, ci='wilson')
+    rates = rates[[key in member_set for key in zip(rates['experiment'], rates['sample'])]]
+    if rates.empty:
+        return pd.DataFrame()
+    rates = rates.assign(label=[sample_label(k) for k in zip(rates['experiment'], rates['sample'])])
+    index = ['sequence', 'target', 'site', 'kind', 'position']
+    labels = [sample_label(k) for k in members]
+    total = rates.pivot_table(index=index, columns='label', values='total', aggfunc='first').reindex(columns=labels)
+    rate = rates.pivot_table(index=index, columns='label', values='rate', aggfunc='first',
+                             dropna=False).reindex(index=total.index, columns=labels)
+
+    out = pd.DataFrame(index=total.index)
+    for name, keys in ((first, a_members), (second, b_members)):
+        cols = [sample_label(k) for k in keys]
+        out[f'{name}_最小総数'] = total[cols].min(axis=1)
+    for name, keys in ((first, a_members), (second, b_members)):
+        cols = [sample_label(k) for k in keys]
+        out[f'{name}_有効サンプル数'] = rate[cols].notna().sum(axis=1)
+        out[f'{name}_修飾率平均(%)'] = rate[cols].mean(axis=1) * 100
+        out[f'{name}_修飾率SD(%)'] = rate[cols].std(axis=1) * 100
+    out[f'差 {second}−{first}(%)'] = out[f'{second}_修飾率平均(%)'] - out[f'{first}_修飾率平均(%)']
+    a_cols, b_cols = [sample_label(k) for k in a_members], [sample_label(k) for k in b_members]
+    p_t, p_u = [], []
+    for _, row in rate.iterrows():
+        a, b = row[a_cols].dropna().to_numpy(float), row[b_cols].dropna().to_numpy(float)
+        if len(a) >= 2 and len(b) >= 2:
+            p_t.append(float(stats.ttest_ind(a, b, equal_var=False).pvalue))
+            p_u.append(float(stats.mannwhitneyu(a, b, alternative='two-sided').pvalue))
+        else:
+            p_t.append(math.nan)
+            p_u.append(math.nan)
+    out['p (Welch t)'] = p_t
+    out['p (Mann-Whitney)'] = p_u
+    out['q (BH, Welch t)'] = bh_adjust(p_t)
+    out = out.join(total.add_prefix('総数_')).join(rate.mul(100).add_prefix('修飾率(%)_'))
+    out = out.reset_index().rename(columns={'sequence': '配列', 'site': '修飾部位', 'kind': '種類',
+                                            'position': '位置'})
+    return out.sort_values(['p (Welch t)', '配列', '位置'], na_position='last', kind='stable').reset_index(drop=True)
+
+
 def plot_rates(table: pd.DataFrame, figure, method='raw', detail: SiteCounts | None = None):
     """上: 修飾ごとに、サンプルを色分けした棒（エラーバー＝信頼区間）。
     下: detail（表で選んだ行）の修飾位置での値の分布（未修飾配列と修飾配列を重ねる）"""

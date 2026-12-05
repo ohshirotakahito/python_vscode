@@ -185,6 +185,39 @@ class GroupRateTests(TestCase):
             with self.assertRaises(ValueError):
                 mod.validate_groups(invalid)
 
+    def test_bh_adjust_matches_definition_and_keeps_nan(self):
+        q = mod.bh_adjust([0.01, math.nan, 0.04, 0.03])
+        np.testing.assert_allclose(q[[0, 2, 3]], [0.03, 0.04, 0.04])
+        self.assertTrue(math.isnan(q[1]))
+
+    def test_group_comparison_table(self):
+        from scipy import stats
+        data = []
+        rates = {'T1': 10, 'T2': 12, 'T3': 14, 'N1': 30, 'N2': 34, 'N3': 32}
+        for sample, k in rates.items():
+            data += [dataset(sample, 'seq', site_rows(100 - k, 'C', .5)),
+                     dataset(sample, 'seq_M_22', site_rows(k, 'M', 1.2))]
+        data += [dataset('T1', 'other', site_rows(50, 'A', .5)), dataset('T1', 'other_N_22', site_rows(5, 'N', .9))]
+        groups = {'KST': [('EX', 'T1'), ('EX', 'T2'), ('EX', 'T3')], 'KSN': [('EX', 'N1'), ('EX', 'N2'), ('EX', 'N3')]}
+        out = mod.group_comparison_table(mod.collect_sites(data), groups)
+        self.assertEqual(len(out), 2)
+        row = out.iloc[0]
+        self.assertEqual((row['配列'], row['修飾部位']), ('seq', 'C22→M'))
+        self.assertAlmostEqual(row['KST_修飾率平均(%)'], 12)
+        self.assertAlmostEqual(row['KSN_修飾率平均(%)'], 32)
+        self.assertAlmostEqual(row['差 KSN−KST(%)'], 20)
+        self.assertEqual((row['KST_最小総数'], row['総数_EX / N2']), (100, 100))
+        self.assertAlmostEqual(row['p (Welch t)'], stats.ttest_ind([.10, .12, .14], [.30, .34, .32],
+                                                                   equal_var=False).pvalue)
+        self.assertAlmostEqual(row['q (BH, Welch t)'], row['p (Welch t)'])
+        self.assertAlmostEqual(row['修飾率(%)_EX / T3'], 14)
+        # 片方のグループに1サンプルしかない部位は検定しない
+        other = out.iloc[1]
+        self.assertEqual((other['KST_有効サンプル数'], other['KSN_有効サンプル数']), (1, 0))
+        self.assertTrue(math.isnan(other['p (Welch t)']))
+        with self.assertRaises(ValueError):
+            mod.group_comparison_table(mod.collect_sites(data), {'KST': groups['KST']})
+
     def test_multi_site_multi_group_and_plot(self):
         from matplotlib.figure import Figure
         sites = self.sites() + mod.collect_sites([dataset('A', 'seq', site_rows(80, 'C', .5)),
