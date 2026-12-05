@@ -52,6 +52,17 @@ class RunJobsTests(TestCase):
         self.assertEqual(items[-1][0], 'done')
 
 
+class EstimateTests(TestCase):
+    def test_remaining_time_and_finish_clock(self):
+        from datetime import datetime
+        now = datetime(2026, 12, 5, 14, 0)
+        self.assertEqual(app.estimate_remaining(60, 100, 400, now), ' 残り 約3分・14:03ごろ終了')
+        self.assertEqual(app.estimate_remaining(10, 50, 100, now), ' 残り 約10秒・14:00ごろ終了')
+        self.assertEqual(app.estimate_remaining(3590, 1, 3, now), ' 残り 約2時間0分・15:59ごろ終了')
+        self.assertEqual(app.estimate_remaining(1, 1, 10, now), '')     # 始めたばかりは出さない
+        self.assertEqual(app.estimate_remaining(60, 10, 10, now), '')
+
+
 class BatchRefreshTests(TestCase):
     def test_add_datasets_refreshes_tabs_once(self):
         calls = []

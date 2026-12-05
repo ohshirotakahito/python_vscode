@@ -13,7 +13,8 @@ import threading
 import tkinter as tk
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, ttk
 
 import pandas as pd
@@ -30,7 +31,20 @@ import bnal_source as src  # noqa: E402
 from shared import ui_theme  # noqa: E402  (bnal_source がリポジトリ直下を sys.path に追加している)
 
 OUTPUT_DIR = src.PLOTTING_DIR / 'heat_data'
-LOAD_WORKERS = 4    # 同時に読む target 数（サーバーへの一覧取得の待ち時間を重ねる。増やしすぎるとサーバーに負担）
+def estimate_remaining(elapsed, done, total, now):
+    """これまでの1 target あたりの時間から、残り時間と終了時刻の目安を文字にする"""
+    if done <= 0 or done >= total or elapsed < 2:
+        return ''
+    remaining = elapsed / done * (total - done)
+    if remaining < 60:
+        left = f'約{max(int(round(remaining, -1)), 10)}秒'
+    else:
+        hours, minutes = divmod(round(remaining / 60), 60)
+        left = f'約{hours}時間{minutes}分' if hours else f'約{minutes}分'
+    return f' 残り {left}・{now + timedelta(seconds=remaining):%H:%M}ごろ終了'
+
+
+LOAD_WORKERS = 4   # 同時に読む target 数（サーバーへの一覧取得の待ち時間を重ねる。増やしすぎるとサーバーに負担）
 
 ACCENT = ui_theme.PLOTTING
 CANDIDATE_COLUMNS = ('group', 'name', 'tdms', 'cache', 'others')
@@ -495,6 +509,10 @@ class LoadPanel(ttk.Frame):
         self.load_button.configure(state='disabled')
         self.cancel_button.configure(state='normal')
         self.progress.configure(maximum=len(jobs), value=0)
+        self._load_started = time.monotonic()
+        self._load_done = 0
+        self._load_total = len(jobs)
+        self.status.set(f'0%（0 / {len(jobs):,} target）読み込みを開始しています…')
         self.worker = threading.Thread(target=self.run_jobs, args=(jobs, offline), daemon=True)
         self.worker.start()
         self.after(100, self.poll)
@@ -541,8 +559,10 @@ class LoadPanel(ttk.Frame):
                 if kind == 'progress':
                     if a is not None:
                         self.progress.configure(value=a)
+                        self._load_done = a
                     if b:
-                        self.status.set(b)
+                        self._load_detail = b
+                    self.status.set(self.progress_text())
                 elif kind == 'result':
                     results.append(a)
                 elif kind == 'error':
@@ -562,12 +582,24 @@ class LoadPanel(ttk.Frame):
         self._errors = errors
         self.after(100, self.poll)
 
+    def progress_text(self):
+        """「45%（900 / 2,000 target）残り 約3分・14:32ごろ終了 ｜ 読み込み中の target」"""
+        done, total = self._load_done, self._load_total
+        text = f'{done / total:.0%}（{done:,} / {total:,} target）' if total else ''
+        text += estimate_remaining(time.monotonic() - self._load_started, done, total, datetime.now())
+        detail = getattr(self, '_load_detail', '')
+        return f'{text} ｜ {detail}' if detail else text
+
     def finish(self, errors):
         self._errors = []
         self.worker = None
         self.load_button.configure(state='normal')
         self.cancel_button.configure(state='disabled')
-        self.status.set('中止しました' if self.cancel_flag.is_set() else f'読み込み完了（{len(self.app.datasets)} target 読込済み）')
+        minutes, seconds = divmod(round(time.monotonic() - self._load_started), 60)
+        took = f'{minutes}分{seconds}秒' if minutes else f'{seconds}秒'
+        self._load_detail = ''
+        self.status.set(f'中止しました（{took}）' if self.cancel_flag.is_set()
+                        else f'読み込み完了（{len(self.app.datasets):,} target 読込済み・所要 {took}）')
         if errors:
             messagebox.showerror('読み込みエラー', '\n'.join(errors[:20]), parent=self)
 

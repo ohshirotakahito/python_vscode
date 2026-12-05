@@ -19,7 +19,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 from nptdms import TdmsFile
+from nptdms import types as nptdms_types
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -226,20 +229,140 @@ def attach_quality(lap: pd.DataFrame, lcp: dict) -> pd.DataFrame:
     return lap
 
 
-def read_lap_table(path) -> pd.DataFrame | None:
-    """1ファイルの LAP Table を DataFrame にする（LCP Table の q値付き）。必須チャンネルが無ければ None。
+_LEAD_IN = 28
+_TOC_INTERLEAVED, _TOC_BIG_ENDIAN = 1 << 5, 1 << 6
+
+
+def _read_tables(path, groups):
+    """指定したグループのチャンネルだけを読む。({グループ: {チャンネル: 値の配列}}, ファイルの属性)。
+
+    B@@ は1セグメントで、チャンネルのデータが順に並んでいる（LAP・LCP はファイルの約1/6）。
+    目次から各チャンネルの位置を計算して必要な範囲だけをサーバーから読み、文字列も
+    まとめて変換する（npTDMS は1つずつ読むので遅い）。値は npTDMS で読んだものと同じ。
+    想定と違う形（複数セグメント・インターリーブ・DAQmx・文字列以外の型など）なら None。
+    """
+    with open(path, 'rb', buffering=0) as f:
+        size = os.fstat(f.fileno()).st_size
+        lead = f.read(_LEAD_IN)
+        if len(lead) < _LEAD_IN or lead[:4] != b'TDSm':
+            return None
+        toc = int.from_bytes(lead[4:8], 'little')
+        next_offset = int.from_bytes(lead[12:20], 'little')
+        meta_size = int.from_bytes(lead[20:28], 'little')
+        if toc & (_TOC_INTERLEAVED | _TOC_BIG_ENDIAN) or _LEAD_IN + next_offset != size or meta_size > next_offset:
+            return None
+        meta = bytearray(_LEAD_IN + meta_size)
+        meta[:_LEAD_IN] = lead
+        _read_into(f, memoryview(meta), _LEAD_IN, meta_size)
+        # 目次だけのファイルとして npTDMS に解釈させる（データ部は読まない）
+        tdms = TdmsFile.read_metadata(_MetadataOnly(meta, size))
+        segments = tdms._reader._segments
+        if len(segments) != 1:
+            return None
+        segment = segments[0]
+        if segment.num_chunks != 1 or segment._have_interleaved_data() or segment._have_daqmx_objects():
+            return None
+        names = {group: {ch.path: ch.name for ch in tdms[group].channels()}
+                 for group in groups if group in [g.name for g in tdms.groups()]}
+        paths = {path: (group, name) for group, chans in names.items() for path, name in chans.items()}
+        tables = {group: {name: np.array([], dtype=object) for name in chans.values()}
+                  for group, chans in names.items()}
+        wanted, position = [], segment.data_position
+        for obj in segment.ordered_objects:
+            if not obj.has_data:
+                continue
+            if obj.path in paths:
+                if obj.data_type is not nptdms_types.String:
+                    return None
+                wanted.append((obj.path, position, obj.number_values, obj.data_size))
+            position += obj.data_size
+        if position != segment.next_segment_pos:
+            return None
+        for obj_path, start, count, length in wanted:
+            data = bytearray(length)
+            f.seek(start)
+            _read_into(f, memoryview(data), 0, length)
+            values = _decode_strings(data, count)
+            if values is None:
+                return None
+            group, name = paths[obj_path]
+            tables[group][name] = values
+    return tables, dict(tdms.properties)
+
+
+class _MetadataOnly(io.BytesIO):
+    """目次だけを持ち、大きさは元のファイルと同じに見せる（npTDMS がファイルの終わりを確かめるため）"""
+
+    def __init__(self, meta, size):
+        super().__init__(bytes(meta))
+        self._size = size
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        if whence == io.SEEK_END:      # BytesIO は終わりより先にも移動できる（読むと空）
+            return super().seek(self._size + offset)
+        return super().seek(offset, whence)
+
+
+def _decode_strings(data, count):
+    """TDMS の文字列データ（終端位置 uint32 × count、続けて文字列本体）を str の配列にする"""
+    if len(data) < 4 * count:
+        return None
+    ends = np.frombuffer(data, '<u4', count).astype(np.int64)
+    body = memoryview(data)[4 * count:]
+    if count and (ends[-1] != len(body) or (np.diff(ends) < 0).any()):
+        return None
+    offsets = np.concatenate(([0], ends))
+    try:
+        values = pa.StringArray.from_buffers(count, pa.py_buffer(offsets.astype(np.int32)), pa.py_buffer(body))
+        values.validate(full=True)        # UTF-8 として正しいか
+        return values.to_numpy(zero_copy_only=False)
+    except (pa.ArrowInvalid, OverflowError):
+        # 正しくない UTF-8 を含む（Direction の記号など）: npTDMS と同じく置き換え文字で読む
+        raw = bytes(body)
+        out = np.empty(count, dtype=object)
+        out[:] = [raw[a:b].decode('utf-8', errors='replace') for a, b in zip(offsets[:-1], offsets[1:])]
+        return out
+
+
+def _read_into(f, view, start, length):
+    end = start + length
+    while start < end:
+        n = f.readinto(view[start:end])
+        if not n:
+            raise OSError('ファイルが途中で終わっています')
+        start += n
+
+
+def _read_tables_whole(path, groups):
+    """ファイル全体を1回で読んでから npTDMS で取り出す（_read_tables で読めない形のとき）。
 
     サーバー上のファイルを直接ストリーミングで開くと細かい読み取りが大量に発生して非常に遅い
-    （40MBで約10秒）ため、ファイル全体を1回で読み込んでからメモリ上で必要なチャンネルだけ取り出す。
+    （40MBで約10秒）ため、先にメモリへ読み込む。
     """
     with TdmsFile.open(io.BytesIO(Path(path).read_bytes())) as tdms:
-        channels = _channels(tdms, TARGET_GROUP)
-        if any(name not in channels for name in REQUIRED_CHANNELS):
-            return None
-        lap_channels = REQUIRED_CHANNELS + OPTIONAL_CHANNELS
-        data = {name: channels[name][:] for name in lap_channels if name in channels}
-        lcp = {name: ch[:] for name, ch in _channels(tdms, QUALITY_GROUP).items()}
-        list_kind = str(tdms.properties.get(LIST_KIND_PROPERTY, '') or '')
+        tables = {group: {name: ch[:] for name, ch in _channels(tdms, group).items()}
+                  for group in groups if group in [g.name for g in tdms.groups()]}
+        return tables, dict(tdms.properties)
+
+
+def _load_tables(path, groups):
+    try:
+        found = _read_tables(path, groups)
+    except (ValueError, KeyError, IndexError, AttributeError):
+        found = None      # npTDMS の内部の形が違うときなど
+    return found if found is not None else _read_tables_whole(path, groups)
+
+
+def read_lap_table(path) -> pd.DataFrame | None:
+    """1ファイルの LAP Table を DataFrame にする（LCP Table の q値付き）。必須チャンネルが無ければ None。"""
+    tables, properties = _load_tables(path, (TARGET_GROUP, QUALITY_GROUP))
+    channels = tables.get(TARGET_GROUP, {})
+    if any(name not in channels for name in REQUIRED_CHANNELS):
+        return None
+    lap_channels = REQUIRED_CHANNELS + OPTIONAL_CHANNELS
+    data = {name: channels[name] for name in lap_channels if name in channels}
+    lcp = tables.get(QUALITY_GROUP, {})
+    list_kind = str(properties.get(LIST_KIND_PROPERTY, '') or '')
     n = max(len(v) for v in data.values())
     columns = {}
     for name in lap_channels:
@@ -308,12 +431,17 @@ class LoadResult:
         return f'{self.occurrence.group} / {self.entry.experiment} / {self.entry.sample} / {self.entry.target}'
 
 
+_ARROW_STRINGS = {pa.string(): pd.StringDtype('pyarrow'), pa.large_string(): pd.StringDtype('pyarrow')}
+
+
 def _load_cache(data_path, meta_path):
     """(data, files, 現行形式か)。古い形式もキャッシュだけで読む時のために返す（無い列は空で足す）"""
     if not (data_path.exists() and meta_path.exists()):
         return pd.DataFrame(columns=[FILE_COLUMN, *CHANNELS]), {}, True, ''
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
-    data = pd.read_parquet(data_path)
+    # 文字列の列（file・Assigned Base・Direction・ASCII_Q）は pyarrow の文字列型で持つ。
+    # Python の文字列を1行ずつ作らないので約3倍速く読め、メモリも約1/3になる
+    data = pq.read_table(data_path).to_pandas(types_mapper=_ARROW_STRINGS.get)
     for name in CHANNELS:
         if name not in data:
             data[name] = '' if name in (Q_ASCII, 'Direction') else np.nan
