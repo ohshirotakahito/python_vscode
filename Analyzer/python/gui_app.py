@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -97,6 +98,13 @@ QListWidget#drop {{ border: 2px dashed {ui_theme.mix(ui_theme.BORDER, ACCENT, 0.
 # ---------------------------------------------------------------------------
 # background worker
 # ---------------------------------------------------------------------------
+@dataclass
+class RunResult:
+    outputs: list
+    state: str = "完了"
+    detail: str = ""
+
+
 class Worker(QObject):
     progress = pyqtSignal(int, str)
     log = pyqtSignal(str)
@@ -105,14 +113,16 @@ class Worker(QObject):
     def __init__(self, job):
         super().__init__()
         self.job = job
+        self.result = None
 
     def run(self):
-        outputs = []
         try:
-            outputs = self.job(self.log.emit, self.progress.emit)
+            result = self.job(self.log.emit, self.progress.emit)
+            self.result = result if isinstance(result, RunResult) else RunResult(result)
         except Exception:
             self.log.emit("エラー:\n" + traceback.format_exc())
-        self.finished.emit(outputs)
+            self.result = RunResult([], "エラー")
+        self.finished.emit(self.result.outputs)
 
 
 def expand(paths, pattern):
@@ -309,10 +319,15 @@ class RunPanel(QWidget):
     def _done(self, outputs):
         self.button.setEnabled(True)
         self.stop.setEnabled(False)
-        self.progress_label.setText(f"{'中止' if self.cancel.is_set() else '完了'} ({len(outputs)} ファイル)")
-        self.progress_label.setToolTip("")
-        if outputs:
+        result = self.worker.result
+        state = "中止" if self.cancel.is_set() else result.state
+        detail = result.detail or f"{len(outputs)} ファイル"
+        self.progress_label.setText(f"{state} ({detail})")
+        self.progress_label.setToolTip(self.progress_label.text())
+        if state == "完了" and outputs:
             self.bar.setValue(100)
+        elif state != "完了" and self.bar.value() == 100:
+            self.bar.setValue(99)
         if self.on_finished:
             self.on_finished(outputs)
 
@@ -4259,7 +4274,6 @@ class ServerBnalPage(QWidget):
         }
 
         # combinations added in (4) while this job runs from the page are handed over here (see hand_to_run)
-        made = {}  # (sample key, target) -> B@@ in BNAL@target, counted as the run goes on
         ctx = {"lock": threading.Lock(), "open": False, "extra": [], "removed": set(),
                "conds": conds, "cond_for": cond_for,
                "redo": redo, "seen": {(self.key(r), n) for r, n, _ in pairs}, "live": bnal_live.Run()}
@@ -4293,7 +4307,7 @@ class ServerBnalPage(QWidget):
             outcome = "error"
             try:
                 result = run(log, progress, cancelled)
-                outcome = "stopped" if cancelled() else "finished"
+                outcome = {"中止": "stopped", "完了": "finished"}.get(result.state, "error")
                 return result
             finally:
                 live.finish(outcome)
@@ -4307,9 +4321,9 @@ class ServerBnalPage(QWidget):
         def run(log, progress, cancelled):
             started = datetime.now()
             eta = Eta()
-            work = {"total": 0, "done": 0, "files": 0, "started": 0, "log_failures": 0}
+            work = {"total": 0, "done": 0, "files": 0, "saved": 0, "log_failures": 0}
             outs, failed, all_pairs, batch = [], 0, [], pairs
-            removed, touched = set(), set()
+            removed, touched, redo_failed = set(), set(), set()
 
             def sync_removed(remaining):
                 with ctx["lock"]:
@@ -4325,8 +4339,8 @@ class ServerBnalPage(QWidget):
                 remember([c for c in scheduled if (self.key(c[0]), c[1]) not in removed], started)
                 return True
 
-            def pct(extra=0):
-                return int(100 * (work["done"] + extra) / work["total"]) if work["total"] else 0
+            def pct():
+                return min(99, int(100 * work["done"] / work["total"])) if work["total"] else 0
 
             def plan_for(some, remaining):
                 """Check the folders of some combinations and count their pending A@@ into the work
@@ -4362,7 +4376,7 @@ class ServerBnalPage(QWidget):
                 remaining = {}
                 plan = plan_for(batch, remaining)
                 out_batch, failed_batch = analyse(plan, log, progress, cancelled, eta, work, pct,
-                                                  remaining, sync_removed, touched, take_extra)
+                                                  remaining, sync_removed, touched, take_extra, redo_failed)
                 outs += out_batch
                 failed += failed_batch
                 with ctx["lock"]:
@@ -4383,9 +4397,11 @@ class ServerBnalPage(QWidget):
             log(f"工程別の累計　予定確認 {timings['plan']:.1f} 秒　既存 B@@ 確認 {timings['check']:.1f} 秒"
                 f"　A@@ 読み込み {timings['read']:.1f} 秒　解析計算 {timings['calculate']:.1f} 秒"
                 f"　B@@ 整形・保存 {timings['save']:.1f} 秒")
-            if not cancelled():
-                progress(100, f"{work['started']}/{work['files']} ファイル")
-            return finish(scheduled, refresh, outs, failed, work, started, log, cancelled)
+            progress(pct(), f"保存済みファイルを確認中　{len(outs)}/{work['files']} ファイル")
+            result = finish(scheduled, refresh, outs, failed, work, started, log, cancelled, redo_failed)
+            if result.state == "完了":
+                progress(100, result.detail)
+            return result
 
         def check(batch, log, progress, pct, cancelled, sync_removed, removed):
             plan = []
@@ -4410,8 +4426,7 @@ class ServerBnalPage(QWidget):
                     continue
                 live.update((self.key(r), name), count=p["done"], total=p["anal"],
                             state="planned" if p["todo"] else "checked")
-                made[(self.key(r), name)] = p["bnal"]
-                self.run_count.emit(self.key(r), name, p["bnal"])
+                self.run_count.emit(self.key(r), name, p["done"])
                 log(f"□ {where}  未解析 {len(p['todo'])} / ANAL {p['anal']}"
                     + (f"　⚠ ANAL/stocked に退避中 {p['stocked']}（解析しません）" if p["stocked"] else ""))
                 for a in p["todo"]:
@@ -4420,17 +4435,20 @@ class ServerBnalPage(QWidget):
                     plan.append((r, t, name, a, sizes[a]))
             return plan
 
-        def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched, take_extra):
+        def analyse(plan, log, progress, cancelled, eta, work, pct, remaining, sync_removed, touched, take_extra, redo_failed):
             """Run the plan in parallel processes, one A@@ x target per task. The number of tasks in flight follows
             並列数 on the page while the run goes on (the pool may start up to max_workers processes; a lowered
             number leaves its idle processes waiting). Tasks go out in A@@ order so each process reuses the A@@ it
             loaded for the next targets."""
             outs, failed = [], 0
-            used = {"n": n_workers}
+            max_parallel = second_step_io.max_workers()
+            if sys.platform == "win32":
+                max_parallel = min(max_parallel, 61)
+            used = {"n": min(n_workers, max_parallel)}
 
             def limit():
                 """Tasks in flight now: 並列数 on the page (read without touching the widget), logged when changed."""
-                n = second_step_io.worker_count(getattr(self, "workers_now", n_workers))
+                n = min(max_parallel, second_step_io.worker_count(getattr(self, "workers_now", n_workers)))
                 if n != used["n"]:
                     log(f"  並列数を {used['n']} → {n} に変更しました")
                     used["n"] = n
@@ -4444,8 +4462,22 @@ class ServerBnalPage(QWidget):
             queue = collections.deque(by_input(plan))
             in_flight = {}  # future -> (r, t, key, name, a, n_bytes, t0, row)
             busy = {}  # key -> tasks in flight
-            counts = {}  # key -> B@@ known in BNAL@target
+            completed = {}  # combination -> input keys with a matching B@@
             last = {"text": ""}
+            retry = []  # files in flight when the pool broke or a process ran out of memory: run them alone next
+            solo = collections.deque()  # those files, run one at a time to find the one that stops the process
+            pool_state = {"broken": False, "alone": False, "crashes": 0}
+
+            def requeue(entry, into):
+                """Put a file taken from the queue back at the front of `into` and count it as left again."""
+                r, t, name, a, n_bytes = entry
+                key = self.key(r), name
+                with ctx["lock"]:
+                    if key in ctx["removed"]:
+                        return
+                count, weight = remaining.get(key, (0, 0))
+                remaining[key] = count + 1, weight + n_bytes
+                into.appendleft(entry)
 
             def state_of(key, t, count):
                 if count >= len(input_keys[t]):
@@ -4469,15 +4501,16 @@ class ServerBnalPage(QWidget):
             def status():
                 forecast = eta.text(work["done"], work["total"])
                 live.set_eta(forecast)
-                progress(pct(), f"{last['text']}　{speed()}　{forecast}")
+                progress(pct(), f"{work['saved']}/{work['files']} {last['text']}　{speed()}　{forecast}")
 
             def show(name, a):
-                last["text"] = f"{work['started']}/{work['files']} {name}  {a.name[:40]}"
+                last["text"] = f"{name}  {a.name[:40]}"
                 status()
 
-            def submit_next(pool):
-                while queue:
-                    r, t, name, a, n_bytes = queue.popleft()
+            def submit_next(pool, source):
+                nonlocal failed
+                while source:
+                    r, t, name, a, n_bytes = source.popleft()
                     key = self.key(r), name
                     sync_removed(remaining)
                     with ctx["lock"]:
@@ -4489,14 +4522,12 @@ class ServerBnalPage(QWidget):
                     if redo and key not in touched:
                         try:
                             moved, skipped = server_bnal.move_to_old(t, name)
-                            made[key] = max(made[key] - moved, 0)
-                            self.run_count.emit(key[0], name, made[key])
                             log(f"  old へ移動 {moved} 件、スキップ {skipped} 件  {folder}")
                         except Exception as e:
                             log(f"✖ {folder}: {e}")
-                            n_files, weight = remaining.pop(key)
-                            work["files"] -= n_files + 1
-                            work["total"] -= weight + n_bytes
+                            n_files, _ = remaining.pop(key)
+                            failed += n_files + 1
+                            redo_failed.add(key)
                             touched.add(key)
                             continue
                     touched.add(key)
@@ -4505,19 +4536,26 @@ class ServerBnalPage(QWidget):
                         server_anal.anal_key(e.name) for e in server_bnal._tdms(folder) if e.name.startswith("B@@")
                     }
                     timings["check"] += time.perf_counter() - check_start
-                    counts[key] = max(counts.get(key, 0), len(existing & input_keys[t]))
+                    completed.setdefault(key, set()).update(existing & input_keys[t])
+                    count = len(completed[key])
+                    self.run_count.emit(key[0], name, count)
                     if server_anal.anal_key(a.name) in existing:
-                        live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
+                        live.update(key, count=count, state=state_of(key, t, count))
                         log(f"  - {a.name}  （ほかで解析済みのため飛ばします）")
                         work["total"] -= n_bytes
                         work["files"] -= 1
                         continue
                     eta.start()
-                    work["started"] += 1
-                    live.update(key, count=counts[key], state="running")
+                    live.update(key, count=count, state="running")
                     row = dict(group=r["group"], experiment=r["experiment"], sample=r["sample"], target=name,
                                anal=str(a), condition_set=chosen)
-                    future = pool.submit(second_step_io.process_in_worker, a, conds[name], folder)
+                    try:
+                        future = pool.submit(second_step_io.process_in_worker, a, conds[name], folder)
+                    except concurrent.futures.BrokenExecutor:
+                        # never started: not a suspect, it goes back to where it came from
+                        pool_state["broken"] = True
+                        requeue((r, t, name, a, n_bytes), source)
+                        raise
                     in_flight[future] = (r, t, key, name, a, n_bytes, time.perf_counter(), row)
                     busy[key] = busy.get(key, 0) + 1
                     show(name, a)
@@ -4538,23 +4576,34 @@ class ServerBnalPage(QWidget):
                 busy[key] -= 1
                 if future.cancelled():
                     return
-                work["done"] += n_bytes
                 try:
                     out, n_long, max_rr, spent = future.result()
                 except Exception as e:
-                    failed += 1
                     log(f"  ✖ {name}  {a.name}\n    {e}")
+                    if isinstance(e, (MemoryError, concurrent.futures.BrokenExecutor)):
+                        if isinstance(e, concurrent.futures.BrokenExecutor):
+                            pool_state["broken"] = True
+                        if not pool_state["alone"]:
+                            retry.append((r, t, name, a, n_bytes))
+                            return
+                        # it stopped the process while running alone: this file is the cause, skip it
+                        pool_state["crashes"] += 1
+                        log(f"  ✖ 単独でも解析できないため、このファイルを飛ばして続けます: {a.name}")
+                    failed += 1
                     record_run(**row, out="", seconds=f"{time.perf_counter() - t0:.1f}",
                                status="error", error=str(e))
-                    live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
+                    count = len(completed[key])
+                    live.update(key, count=count, state=state_of(key, t, count))
                     return
+                work["done"] += n_bytes
+                work["saved"] += 1
                 for part, seconds in spent.items():
                     timings[part] += seconds
                 recent.append((time.perf_counter(), sum(spent.values())))
-                counts[key] += 1
-                made[key] = made.get(key, 0) + 1
-                live.update(key, count=counts[key], state=state_of(key, t, counts[key]))
-                self.run_count.emit(key[0], name, made[key])
+                completed[key].add(server_anal.anal_key(a.name))
+                count = len(completed[key])
+                live.update(key, count=count, state=state_of(key, t, count))
+                self.run_count.emit(key[0], name, count)
                 log(f"  ● {name}  {Path(out).name}  長い信号 {n_long}  MAX Right Read {max_rr}")
                 record_run(**row, out=out, seconds=f"{sum(spent.values()):.1f}",
                            status="ok", error="")
@@ -4562,47 +4611,74 @@ class ServerBnalPage(QWidget):
                 show(name, a)
 
             context = multiprocessing.get_context("spawn")
-            pool_size = max(second_step_io.max_workers(), n_workers)  # processes start only when needed
-            with concurrent.futures.ProcessPoolExecutor(max_workers=pool_size, mp_context=context) as pool:
-                log(f"  {limit()} 並列で解析します（解析中も ③ の並列数で変えられます）")
-                broken, stopping = False, False
-                while True:
-                    if not (broken or stopping or cancelled()):
-                        queue.extend(by_input(take_extra(remaining)))
-                    while not (broken or stopping) and len(in_flight) < limit():
-                        if cancelled():
-                            break
-                        try:
-                            if not submit_next(pool):
+            stalls = 0  # pools in a row that stopped before any file finished or failed
+            while True:
+                alone = bool(solo)
+                pool_state.update(broken=False, alone=alone)
+                mark = work["saved"], failed
+                source = solo if alone else queue
+                with concurrent.futures.ProcessPoolExecutor(max_workers=1 if alone else max_parallel,
+                                                            mp_context=context,
+                                                            initializer=second_step_io.exit_with_parent) as pool:
+                    if not alone:
+                        log(f"  {limit()} 並列で解析します（解析中も ③ の並列数で変えられます）")
+                    stopping = False
+                    while True:
+                        if not (alone or retry or pool_state["broken"] or stopping or cancelled()):
+                            queue.extend(by_input(take_extra(remaining)))
+                        while not (retry or pool_state["broken"] or stopping) \
+                                and len(in_flight) < (1 if alone else limit()):
+                            if cancelled():
                                 break
-                        except concurrent.futures.BrokenExecutor as e:
-                            log(f"✖ 解析プロセスが止まりました: {e}")
-                            broken = True
-                    if cancelled() and not stopping:
-                        stopping = True
-                        log("■ 中止しました（解析中のファイルが終わるのを待っています）")
-                        for future in list(in_flight):
-                            if future.cancel():
-                                collect(future)
-                    if not in_flight:
-                        break
-                    done, _ = concurrent.futures.wait(list(in_flight), timeout=1.0,
-                                                      return_when=concurrent.futures.FIRST_COMPLETED)
-                    sync_removed(remaining)
-                    for future in done:
-                        collect(future)
-                    if not done and last["text"]:
-                        status()
+                            try:
+                                if not submit_next(pool, source):
+                                    break
+                            except concurrent.futures.BrokenExecutor as e:
+                                log(f"✖ 解析プロセスが止まりました: {e}")
+                        if cancelled() and not stopping:
+                            stopping = True
+                            log("■ 中止しました（解析中のファイルが終わるのを待っています）")
+                            for future in list(in_flight):
+                                if future.cancel():
+                                    collect(future)
+                        if not in_flight:
+                            break
+                        done, _ = concurrent.futures.wait(list(in_flight), timeout=1.0,
+                                                          return_when=concurrent.futures.FIRST_COMPLETED)
+                        sync_removed(remaining)
+                        for future in done:
+                            collect(future)
+                        if not done and last["text"]:
+                            status()
+                if cancelled():
+                    break
+                stalls = stalls + 1 if pool_state["broken"] and not retry and mark == (work["saved"], failed) else 0
+                if stalls >= 3:
+                    log("✖ 解析プロセスを起動できません。残りは「前回の続き」として記録します")
+                    break
+                if alone:
+                    if solo:
+                        continue  # the process stopped on one file: a new one for the files still to try alone
+                    if pool_state["crashes"]:
+                        log(f"  原因のファイル {pool_state['crashes']} 件を飛ばしました。並列数を戻して続けます")
+                    else:
+                        # every file ran fine alone: too many at once (memory), so fewer from now on
+                        max_parallel = max(1, used["n"] // 2)
+                        log(f"  単独ではすべて解析できました。並列数を {max_parallel} 以下に下げて続けます")
+                    pool_state["crashes"] = 0
+                    continue
+                if retry:
+                    log(f"  ワーカーを再起動し、止まったときに解析中だった {len(retry)} ファイルを 1 つずつ解析し直します")
+                    for entry in reversed(retry):
+                        requeue(entry, solo)
+                    retry.clear()
+                    continue
+                if pool_state["broken"] and queue:
+                    continue  # the pool stopped with nothing in flight: start a new one for the rest
+                break
             return outs, failed
 
-        def finish(pairs, refresh, outs, failed, work, started, log, cancelled):
-            result = f"{len(outs)} / {work['files']} ファイル" + (f"　失敗 {failed}" if failed else "") \
-                + ("　中止" if cancelled() else "")
-            log(f"完了 {result}　実行履歴: {BNAL_LOG}")
-            if work["log_failures"]:
-                log(f"  実行履歴に記録できなかった件数: {work['log_failures']}")
-            server_bnal.add_history({"time": started.strftime("%Y-%m-%d %H:%M:%S"), **history, "result": result})
-            log(f"  条件を履歴に保存しました: {server_bnal.HISTORY}")
+        def finish(pairs, refresh, outs, failed, work, started, log, cancelled, redo_failed):
             if db_path:
                 for r in {self.key(r): r for r, *_ in refresh}.values():
                     try:
@@ -4611,29 +4687,44 @@ class ServerBnalPage(QWidget):
                     except Exception as e:
                         log(f"  ✖ DB 更新 {r['experiment']} / {r['sample']}: {e}")
                 self.db_changed.emit()
-            # combinations with nothing left to analyse leave the list
-            done = []
-            for r, name, _ in pairs:
+            done, left = [], []
+            for r, name, seq in pairs:
+                key = self.key(r), name
                 try:
                     pending = server_bnal.pending(server_anal.t_dir(r), name)
-                    live.update((self.key(r), name), count=pending["done"], total=pending["anal"],
-                                state="checked" if not pending["todo"] else "pending")
-                    if not pending["todo"]:
-                        done.append([self.key(r), name])
-                except Exception:
-                    pass
+                except Exception as e:
+                    log(f"  ✖ 保存結果を確認できませんでした {r['sample']} / {name}: {e}")
+                    live.update(key, state="error")
+                else:
+                    complete = not pending["todo"] and key not in redo_failed
+                    live.update(key, count=pending["done"], total=pending["anal"],
+                                state="checked" if complete else "pending")
+                    if complete:
+                        done.append([key[0], name])
+                        continue
+                    self.run_count.emit(key[0], name, pending["done"])
+                left.append((r, name, seq))
             if done:
                 log(f"  解析が終わった {len(done)} 組を組み合わせから外しました")
                 self.combos_done.emit(done)
-            # what is left can be started again later (also after the program stops); nothing left: forget the run
-            finished = {(tuple(k), n) for k, n in done}
-            left = [c for c in pairs if (self.key(c[0]), c[1]) not in finished]
             if left:
                 remember(left, started)
-                log(f"  未解析が残る {len(left)} 組を「前回の続き」として記録しました")
+                log(f"  未解析または確認できなかった {len(left)} 組を「前回の続き」として記録しました")
             else:
                 server_bnal.clear_resume()
-            return outs
+            state = "中止" if cancelled() else "未完了" if left or failed or len(outs) < work["files"] else "完了"
+            detail = f"{len(outs)} / {work['files']} ファイル"
+            if failed:
+                detail += f"　失敗 {failed}"
+            if left:
+                detail += f"　残り {len(left)} 組"
+            log(f"{state} {detail}　実行履歴: {BNAL_LOG}")
+            if work["log_failures"]:
+                log(f"  実行履歴に記録できなかった件数: {work['log_failures']}")
+            server_bnal.add_history({"time": started.strftime("%Y-%m-%d %H:%M:%S"), **history,
+                                     "result": f"{state} {detail}"})
+            log(f"  条件を履歴に保存しました: {server_bnal.HISTORY}")
+            return RunResult(outs, state, detail)
         names = sorted(conds)
         return {"kind": "BNAL（サーバー）", "desc": f"{len({self.key(r) for r, *_ in pairs})} サンプル・{len(pairs)} 組"
                 f"  ({', '.join(names)[:80]})", "fn": job, "a_files": [], "ctx": ctx}
@@ -4696,7 +4787,7 @@ class ServerBnalPage(QWidget):
 class QueuePage(QWidget):
     """Jobs sent from the 1st / 2nd step pages, run one after another."""
     status = pyqtSignal(int, str)
-    STATE_COLORS = {"待機": MUTED, "実行中": ACCENT, "完了": SUCCESS, "エラー": DANGER, "中止": WARNING}
+    STATE_COLORS = {"待機": MUTED, "実行中": ACCENT, "完了": SUCCESS, "エラー": DANGER, "中止": WARNING, "未完了": WARNING}
 
     def __init__(self, open_in_viewer, on_change):
         super().__init__()
@@ -4789,19 +4880,25 @@ class QueuePage(QWidget):
 
         def job(log, progress, cancelled=lambda: False):
             outs = []
+            state = "完了"
             for k, j in enumerate(pending):
                 if cancelled():
                     break
                 self.status.emit(j["id"], "実行中")
                 log(f"■ ジョブ {k + 1}/{n}  {j['kind']}  {j['desc']}")
                 try:
-                    outs += j["fn"](log, lambda v, t, k=k: progress(int((k + v / 100) * 100 / n),
-                                                                    f"[{k + 1}/{n}] {t}"), cancelled)
-                    self.status.emit(j["id"], "中止" if cancelled() else "完了")
+                    result = j["fn"](log, lambda v, t, k=k: progress(int((k + v / 100) * 100 / n),
+                                                                      f"[{k + 1}/{n}] {t}"), cancelled)
+                    result = result if isinstance(result, RunResult) else RunResult(result)
+                    outs.extend(result.outputs)
+                    self.status.emit(j["id"], "中止" if cancelled() else result.state)
+                    if result.state != "完了":
+                        state = "未完了"
                 except Exception:
                     log("エラー:\n" + traceback.format_exc())
                     self.status.emit(j["id"], "エラー")
-            return outs
+                    state = "未完了"
+            return RunResult(outs, state)
         self.pending = pending
         self.run.start(job)
 

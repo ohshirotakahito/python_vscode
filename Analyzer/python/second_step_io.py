@@ -294,6 +294,21 @@ def worker_count(chosen=None):
     return default_workers()
 
 
+def exit_with_parent():
+    """Pool initializer: end this worker as soon as the program that started it is gone (closed or crashed), so
+    workers left behind do not keep holding memory (each keeps an A@@ loaded) and starve later runs."""
+    import multiprocessing
+    import threading
+    parent = multiprocessing.parent_process()
+    if parent is None:
+        return
+
+    def watch():
+        parent.join()
+        os._exit(1)
+    threading.Thread(target=watch, daemon=True, name="exit-with-parent").start()
+
+
 def process_in_worker(a_path, cond, out_dir):
     """One A@@ x target in a pool process (picklable in and out): (B@@ path, long signals, MAX Right Read, timings)."""
     global _WORKER_SOURCE
