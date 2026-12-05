@@ -14,6 +14,8 @@ import tkinter as tk
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
+import pandas as pd
+
 import matplotlib
 matplotlib.use('Agg')  # 画面のグラフは FigureCanvasTkAgg で描く
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk  # noqa: E402
@@ -1288,6 +1290,8 @@ class ModificationPanel(ttk.Frame):
         buttons.pack(fill='x', pady=(8, 0))
         ttk.Button(buttons, text='計算', style='Execute.TButton', command=self.draw).pack(side='left')
         ttk.Button(buttons, text='表をCSV保存', command=self.save_csv).pack(side='left', padx=6)
+        ttk.Button(left, text='サンプル別の修飾率をCSV保存…',
+                   command=self.save_sample_matrix_csv).pack(anchor='w', pady=(6, 0))
 
         right = ttk.Panedwindow(self, orient='vertical')
         right.pack(side='left', fill='both', expand=True, padx=(10, 0))
@@ -1494,6 +1498,42 @@ class ModificationPanel(ttk.Frame):
         else:
             mod.plot_rates(self.table, self.figure, mod.METHODS[self.method.get()], detail=self.selected_site())
         self.canvas.draw_idle()
+
+    def save_sample_matrix_csv(self):
+        if self._job:
+            self.after_cancel(self._job)
+        if self._job or self._dirty:
+            self.draw()
+        self.remember_sample_selection()
+        membership = {key: name for name, members in self.sample_groups.items() for key in members}
+        samples = sorted(membership if self.group_mode.get() else self.selected_sample_keys)
+        targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
+        sample_set = set(samples)
+        method = mod.METHODS[self.method.get()]
+        zero, full = self.control_key(self.zero), self.control_key(self.full)
+        included = sample_set | {zero, full}
+        sites = [s for s in self.sites if s.sequence in targets and s.sample_key in included]
+        rates = mod.rate_table(sites, method, zero=zero, full=full, ci='wilson')
+        rates = rates.loc[[key in sample_set for key in zip(rates['experiment'], rates['sample'])]]
+        if rates.empty:
+            messagebox.showinfo('保存', '保存する結果がありません。サンプルとターゲットを選んでください。', parent=self)
+            return
+
+        index = pd.MultiIndex.from_tuples(samples, names=['experiment', 'sample'])
+        out = rates.pivot(index=['experiment', 'sample'], columns='target', values='rate').reindex(index)
+        out = out.mul(100).rename(columns=lambda target: f'{target} (%)')
+        out = out.reset_index().rename(columns={'experiment': 'プロジェクト', 'sample': 'サンプル'})
+        out.insert(2, 'グループ', [membership.get(key, '') for key in samples])
+
+        path = filedialog.asksaveasfilename(
+            parent=self, title='サンプル別の修飾率をCSV保存', defaultextension='.csv',
+            filetypes=[('CSV', '*.csv')],
+            initialfile=f'{datetime.now():%Y%m%d%H%M%S}_modification_samples_{method}.csv')
+        if path:
+            try:
+                out.to_csv(path, index=False, encoding='utf-8-sig')
+            except OSError as exc:
+                messagebox.showerror('保存できませんでした', str(exc), parent=self)
 
     def save_csv(self):
         if self._job:
