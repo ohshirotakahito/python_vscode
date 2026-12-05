@@ -20,14 +20,19 @@ def bnal_folder_path(row):
     return Path(root) / project / sample / f'{sample}_10k_Sample' / 'T' / f'BNAL@{target}'
 
 
-def read_folder(path, cancelled):
-    """List immediate entries using directory metadata only."""
+def local_path(path):
+    """Use the Windows extended path prefix when needed."""
     if os.name == 'nt':
         path = os.path.abspath(path)
         if len(path) >= 248 and not path.startswith('\\\\?\\'):
             path = '\\\\?\\UNC\\' + path[2:] if path.startswith('\\\\') else '\\\\?\\' + path
+    return path
+
+
+def read_folder(path, cancelled):
+    """List immediate entries using directory metadata only."""
     entries = []
-    with os.scandir(path) as stream:
+    with os.scandir(local_path(path)) as stream:
         for item in stream:
             if cancelled():
                 return []

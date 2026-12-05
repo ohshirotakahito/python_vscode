@@ -15,9 +15,9 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 try:
-    from . import bnal_folder_view, rackstation_view
+    from . import bnal_folder_view, bnal_signal_export, rackstation_view
 except ImportError:
-    import bnal_folder_view, rackstation_view
+    import bnal_folder_view, bnal_signal_export, rackstation_view
 from shared import catalog, ui_theme  # noqa: E402  (rackstation_view puts the repository root on sys.path)
 from shared.seq_targets import DEFAULT_TARGET_DIR, list_target_csvs, read_targets  # noqa: E402,F401
 from shared import bnal_live, naming, progress, sample_plan  # noqa: E402
@@ -1515,6 +1515,8 @@ def create_panel(parent, window):
     ttk.Button(folder_bar, text='参照', command=browse).pack(side='left')
     ttk.Button(folder_bar, text='再読込', command=fill_csvs).pack(side='left', padx=4)
     ttk.Button(actions, text='進捗を表示', command=show).pack(side='left')
+    ttk.Button(actions, text='シグナル集計CSV…',
+               command=lambda: bnal_signal_export.show_export(window, list(detail_rows.values()))).pack(side='left', padx=6)
     settings_button = ttk.Button(actions, text='選択欄を隠す',
                                  command=lambda: show_settings(not top.winfo_manager()))
     settings_button.pack(side='left', padx=(6, 0))

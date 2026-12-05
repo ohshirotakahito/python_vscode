@@ -532,8 +532,15 @@
     },
     "database": {
       "name": "実験ファイルDB",
-      "version": "0.21.0",
+      "version": "0.22.0",
       "releases": [
+        {
+          "version": "0.22.0",
+          "date": "2026-12-05",
+          "notes": [
+            "BNAL進捗の表示明細をCSVに保存できるようにしました。共有別のANAL・BNALのTDMS件数と、B@@の検出・BNAL・ロングシグナル数を出力できます。"
+          ]
+        },
         {
           "version": "0.21.0",
           "date": "2026-12-04",
