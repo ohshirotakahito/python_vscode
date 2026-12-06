@@ -3,6 +3,7 @@
 import os
 from queue import Empty, SimpleQueue
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -86,9 +87,12 @@ def show_export(window, rows):
     scan = tk.BooleanVar(dialog, value=True)
     status = tk.StringVar(dialog, value=f'表示中の明細 {len(rows):,} 行を出力します。')
     ttk.Label(frame, textvariable=status).pack(anchor='w')
+    elapsed = tk.StringVar(dialog)
+    activity = ttk.Progressbar(frame, mode='indeterminate')
     option = ttk.Checkbutton(frame, variable=scan, text='B@@のシグナル表の行数も集計する（共有を読み取ります）')
     option.pack(anchor='w', pady=6)
     ttk.Label(frame, text='共有ごとに集計します。同じ測定の再解析や別の共有にあるコピーも含まれます。').pack(anchor='w')
+    elapsed_label = ttk.Label(frame, textvariable=elapsed)
     buttons = ttk.Frame(frame)
     buttons.pack(anchor='e', pady=(12, 0))
     cancelled = threading.Event()
@@ -105,18 +109,6 @@ def show_export(window, rows):
 
     def start():
         nonlocal timer
-        try:
-            from .publish import write_csv
-        except ImportError:
-            from publish import write_csv
-        read_metadata = None
-        if scan.get():
-            try:
-                from nptdms import TdmsFile
-            except ImportError:
-                messagebox.showerror(TITLE, '行数の集計にはnpTDMSが必要です。ファイル数のみ出力できます。', parent=dialog)
-                return
-            read_metadata = TdmsFile.read_metadata
         path = filedialog.asksaveasfilename(parent=dialog, title=TITLE, defaultextension='.csv',
                                             initialfile='bnal_signals.csv', filetypes=[('CSV', '*.csv')])
         if not path:
@@ -124,43 +116,90 @@ def show_export(window, rows):
 
         save.state(['disabled'])
         option.state(['disabled'])
+        count_signals = scan.get()
         results = SimpleQueue()
-        status.set('集計を開始しています…')
+        started = time.monotonic()
+        elapsed.set('経過時間 00:00')
+        activity.pack(fill='x', pady=(8, 0), before=buttons)
+        elapsed_label.pack(anchor='w', before=buttons)
+        activity.start()
+        status.set(f'出力準備中… 0 / {len(rows):,} 行')
 
         def worker():
-            output = []
-            for index, row in enumerate(rows, 1):
-                if cancelled.is_set():
-                    return
-                output.append(export_row(row, read_metadata, cancelled))
-                if index % 50 == 0:
-                    results.put(index)
-            results.put(output)
+            try:
+                read_metadata = None
+                if count_signals:
+                    try:
+                        from nptdms import TdmsFile
+                    except ImportError as exc:
+                        raise RuntimeError('行数の集計にはnpTDMSが必要です。ファイル数のみ出力できます。') from exc
+                    read_metadata = TdmsFile.read_metadata
+                results.put(('progress', 0))
+                output = []
+                for index, row in enumerate(rows, 1):
+                    if cancelled.is_set():
+                        return
+                    output.append(export_row(row, read_metadata, cancelled))
+                    results.put(('progress', index))
+                results.put(('ready', output))
+            except Exception as exc:
+                results.put(('error', exc))
+
+        def save_csv(output):
+            try:
+                try:
+                    from .publish import write_csv
+                except ImportError:
+                    from publish import write_csv
+                write_csv(path, FIELDS, output)
+            except Exception as exc:
+                results.put(('error', exc))
+            else:
+                results.put(('saved', len(output)))
 
         def poll():
             nonlocal timer
             timer = None
+            minutes, seconds = divmod(int(time.monotonic() - started), 60)
+            elapsed.set(f'経過時間 {minutes:02d}:{seconds:02d}')
+            completed = None
             try:
-                while isinstance(result := results.get_nowait(), int):
-                    status.set(f'集計中 {result:,} / {len(rows):,} 行')
+                while (event := results.get_nowait())[0] == 'progress':
+                    completed = event[1]
             except Empty:
+                if completed is not None:
+                    stage = '共有から集計中' if count_signals else '明細を準備中'
+                    status.set(f'{stage}… {completed:,} / {len(rows):,} 行')
                 timer = dialog.after(100, poll)
                 return
-            try:
-                write_csv(path, FIELDS, result)
-            except OSError as exc:
-                status.set('CSVの保存に失敗しました。')
-                messagebox.showerror(TITLE, str(exc), parent=dialog)
+            stage, result = event
+            if stage == 'ready':
+                status.set(f'CSVを保存中… {len(result):,} 行')
+                cancel.state(['disabled'])
+                dialog.protocol('WM_DELETE_WINDOW', lambda: None)
+                threading.Thread(target=save_csv, args=(result,), daemon=True).start()
+                timer = dialog.after(100, poll)
+                return
+            activity.stop()
+            if stage == 'error':
+                status.set('CSVの出力に失敗しました。')
+                messagebox.showerror(TITLE, str(result), parent=dialog)
                 save.state(['!disabled'])
                 option.state(['!disabled'])
+                cancel.state(['!disabled'])
+                dialog.protocol('WM_DELETE_WINDOW', close)
                 return
             close()
-            messagebox.showinfo(TITLE, f'{len(result):,} 行を保存しました。\n{path}', parent=window)
+            messagebox.showinfo(TITLE, f'{result:,} 行を保存しました。\n{path}', parent=window)
 
         threading.Thread(target=worker, daemon=True).start()
         timer = dialog.after(100, poll)
 
     save = ttk.Button(buttons, text='CSVに保存…', command=start)
     save.pack(side='left', padx=6)
-    ttk.Button(buttons, text='キャンセル', command=close).pack(side='left')
+    cancel = ttk.Button(buttons, text='キャンセル', command=close)
+    cancel.pack(side='left')
+    dialog.protocol('WM_DELETE_WINDOW', close)
     dialog.bind('<Destroy>', stop)
+    dialog.lift()
+    save.focus_set()
