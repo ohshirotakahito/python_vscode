@@ -81,6 +81,8 @@ def estimate_remaining(elapsed, done, total, now):
 
 
 LOAD_WORKERS = 2   # TDMS 読込中の一時データが同時に積み上がる件数を抑える
+# 1回にまとめて渡す件数。キャッシュから読む時は1件が数ミリ秒なので、区切りごとの待ち（画面の確認間隔）を減らす
+LOAD_BATCH = 32
 CACHE_FREE_RESERVE = 5 * 1024**3
 WINDOWS_MEMORY_RESERVE = 4 * 1024**3
 
@@ -166,6 +168,7 @@ class LoadPanel(ttk.Frame):
         super().__init__(parent, padding=10)
         self.app = app
         self.entries: dict[tuple, src.TargetEntry] = {}
+        self.site_positions: dict[tuple, list[int]] = {}   # 読み込み時に数えておく修飾位置
         self.choice: dict[tuple, str] = {}      # (実験, サンプル, target) -> 読む共有
         self.pilot_root = ''
         self.queue: queue.Queue = queue.Queue()
@@ -422,6 +425,7 @@ class LoadPanel(ttk.Frame):
             self.status.set('')
             self.share_filter.set(ALL_SHARES)
         self.entries = {e.key: e for e in entries}
+        self.site_positions = mod.site_positions(self.entries)    # 読み込み時に数えておく修飾位置
         # 変更済みの読込元は、その共有がまだDBにあれば引き継ぐ
         old = {} if changed_source else self.choice
         self.choice = {key: old[key] if e.occurrence(old.get(key)) else e.default_occurrence().group
@@ -690,10 +694,10 @@ class LoadPanel(ttk.Frame):
                 self.enqueue(ident, entry, occurrence)
         self.update_pending_count()
 
-    def enqueue(self, ident, entry, occurrence):
+    def enqueue(self, ident, entry, occurrence, index='end'):
         if ident not in self.pending_jobs:
             self.pending_jobs[ident] = (entry, occurrence)
-            self.planned.insert('', 'end', iid=ident,
+            self.planned.insert('', index, iid=ident,
                                 values=(occurrence.group, ' / '.join(entry.key), fmt_count(occurrence.tdms)))
 
     def remove_pending(self, ids=None):
@@ -834,22 +838,32 @@ class LoadPanel(ttk.Frame):
         if self.cancel_flag.is_set() or self.load_pause or not self.pending_jobs:
             self.finish(self._errors)
             return
-        ids = self.planned.get_children()[:LOAD_WORKERS]
+        ids = self.planned.get_children()[:LOAD_BATCH]
         self.batch_jobs = {ident: self.pending_jobs[ident] for ident in ids}
         self._batch_start = self._load_done
         self.worker = threading.Thread(target=self.run_jobs,
-                                       args=(list(self.batch_jobs.values()), self._load_offline, self.memory_pause),
+                                       args=(list(self.batch_jobs.values()), self._load_offline, self.memory_pause,
+                                             self.precount_plan()),
                                        daemon=True)
         self.remove_pending(ids)
         self.status.set(self.progress_text())
         self.worker.start()
         self.after(100, self.poll)
 
-    def run_jobs(self, jobs, offline, memory_pause=None):
+    def precount_plan(self):
+        """(Q の下限, {target のキー: 数える修飾位置})。読み込みと一緒に修飾率を数えて保存しておくため"""
+        try:
+            min_q = max(float(self.app.modification_panel.min_q.get() or 0), 0.0)
+        except (AttributeError, ValueError, tk.TclError):
+            min_q = 0.0
+        return min_q, self.site_positions
+
+    def run_jobs(self, jobs, offline, memory_pause=None, precount=None):
         """ワーカースレッド: target を LOAD_WORKERS 件ずつ同時に読む（Tk には queue 経由でだけ触れる）。
 
         1件ごとにサーバーへファイル一覧を問い合わせる待ち時間を重ねて短くする。
         結果は選んだ順に渡す（先に終わったものは前の target が終わるまで待たせる）。
+        precount=(Q の下限, {キー: 位置}) なら、読み終えた target の修飾率も数えて保存しておく。
         """
         def should_stop():
             if memory_pause is not None:
@@ -870,6 +884,11 @@ class LoadPanel(ttk.Frame):
                 raise FileNotFoundError('キャッシュがありません。')
             result = src.load_target(entry, occ, offline=offline, progress=progress, cancel=should_stop)
             should_stop()
+            if precount is not None and precount[1].get(entry.key):
+                try:
+                    mod.precount(result, precount[1][entry.key], precount[0])
+                except Exception:  # 数えられなくても読み込みは続ける（修飾率タブを開いた時に数える）
+                    pass
             return result
 
         with ThreadPoolExecutor(max_workers=LOAD_WORKERS) as pool:
@@ -924,8 +943,9 @@ class LoadPanel(ttk.Frame):
                 self.update_candidate(result.entry.key)
         if done:
             dispatched = 0 if self.memory_pause.is_set() else self._load_done - self._batch_start
-            for ident, (entry, occurrence) in list(self.batch_jobs.items())[dispatched:]:
-                self.enqueue(ident, entry, occurrence)
+            # 読み残した分は予定の先頭へ、元の順番のまま戻す
+            for index, (ident, (entry, occurrence)) in enumerate(list(self.batch_jobs.items())[dispatched:]):
+                self.enqueue(ident, entry, occurrence, index)
             self.batch_jobs.clear()
             self._load_detail = ''
             self.start_batch()

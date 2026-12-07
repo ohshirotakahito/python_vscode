@@ -222,5 +222,32 @@ class SavedSiteCountsTests(unittest.TestCase):
         self.assertFalse(sites.exists())
 
 
+class PrecountTests(unittest.TestCase):
+    """読み込みの時に修飾率も数えて保存しておく"""
+
+    def test_positions_for_variants_and_their_unmodified_sequence(self):
+        targets = [('P', 'S', 'seq'), ('P', 'S', 'seq_M_22'), ('P', 'S', 'seq_N_8'), ('P', 'T', 'seq'),
+                   ('P', 'S', 'other')]
+        self.assertEqual(mod.site_positions(targets),
+                         {('P', 'S', 'seq'): [8, 22], ('P', 'S', 'seq_M_22'): [22], ('P', 'S', 'seq_N_8'): [8]})
+
+    def test_loading_saves_counts_so_the_panel_does_not_read_the_cache(self):
+        case = LoadTargetTests('test_result_keeps_only_counts_and_reads_rows_from_cache')
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        jobs = [(case.entry, case.occ)]
+        panel = SimpleNamespace(queue=__import__('queue').Queue(), cancel_flag=__import__('threading').Event())
+        original = src.load_target
+        with case.read, mock.patch.object(app.src, 'load_target',
+                                          lambda e, o, **kw: original(e, o, cache_dir=case.temp / 'cache', **kw)):
+            app.LoadPanel.run_jobs(panel, jobs, False, None, (0.0, {case.entry.key: [22]}))
+        result = next(item[1] for item in panel.queue.queue if item[0] == 'result')
+        self.assertTrue(result.cache_path.with_suffix(src.SITE_SUFFIX).exists())
+        dataset = mod.dataset_from(result)
+        with mock.patch.object(src.LoadResult, 'read', side_effect=AssertionError('read')):
+            sites = mod.collect_sites([dataset])
+        self.assertEqual((sites[0].n_mod, sites[0].n_unmod), (7, 0))
+
+
 if __name__ == '__main__':
     unittest.main()

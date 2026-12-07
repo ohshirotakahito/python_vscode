@@ -104,6 +104,31 @@ def dataset_from(result) -> Dataset:
                    store=_site_store(result))
 
 
+def precount(result, positions, min_q=0.0):
+    """読み込み直後に、その target の修飾位置を数えて保存しておく（修飾率タブを開いた時に数えずに済む）。
+
+    positions: 修飾配列ならその位置、未修飾の配列なら同じサンプルにある修飾配列の位置。保存済みなら読まない。
+    """
+    if positions and getattr(result, 'rows', 0):
+        _Prepared(dataset_from(result), min_q).ensure(positions)
+
+
+def site_positions(targets) -> dict[tuple, list[int]]:
+    """{(プロジェクト, サンプル, target): 数える位置}。targets は (プロジェクト, サンプル, target) の並び"""
+    by_sequence: dict[tuple, set] = {}
+    for experiment, sample, target in targets:
+        site = parse_site(target)
+        if site:
+            by_sequence.setdefault((experiment, sample, site[0]), set()).add(site[2])
+    out = {}
+    for experiment, sample, target in targets:
+        site = parse_site(target)
+        positions = {site[2]} if site else by_sequence.get((experiment, sample, target), set())
+        if positions:
+            out[(experiment, sample, target)] = sorted(positions)
+    return out
+
+
 def _site_store(result):
     """読み込み結果のキャッシュの隣に、修飾率の集計結果を保存する（キャッシュが無ければ保存しない）"""
     if getattr(result, 'cache_path', None) is None:
