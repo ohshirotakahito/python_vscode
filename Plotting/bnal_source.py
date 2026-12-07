@@ -534,6 +534,41 @@ def compact_frame(df: pd.DataFrame, strings=True) -> pd.DataFrame:
     return df
 
 
+SITE_SUFFIX = '.sites'     # 修飾率の集計結果（キャッシュの parquet の隣に置く）
+SITE_FORMAT = 1            # 集計結果の形式。数え方を変えたら上げる（古い結果は使わず数え直す）
+
+
+class SiteStore:
+    """修飾率の集計結果を、キャッシュの parquet の隣に保存して次の起動でも使う。
+
+    作った時のキャッシュの更新時刻・大きさ（と使うファイル）を一緒に記録し、キャッシュが書き換わって
+    いたら使わない。中身は JSON（{Q の下限: {位置: 集計}}）。読み書きに失敗しても数え直すだけで止めない。
+    """
+
+    def __init__(self, cache_path, stamp):
+        self.path = Path(cache_path).with_suffix(SITE_SUFFIX)
+        self.stamp = json.loads(json.dumps([SITE_FORMAT, *stamp[1:]]))   # JSON と同じ形で比べる
+
+    def load(self) -> dict:
+        try:
+            saved = json.loads(self.path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        return saved.get('entries', {}) if saved.get('stamp') == self.stamp else {}
+
+    def save(self, min_q_key, counts: dict):
+        """counts: {位置: 集計}。同じキャッシュから作った保存済みの結果に足して書く"""
+        try:
+            entries = self.load()
+            entries.setdefault(min_q_key, {}).update(counts)
+            tmp = self.path.with_name(self.path.name + '.tmp')
+            tmp.write_text(json.dumps(dict(stamp=self.stamp, entries=entries), ensure_ascii=False),
+                           encoding='utf-8')
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+
 def _save_cache(data_path, meta_path, data, files, occurrence, list_kind=''):
     """一時ファイルに書き終えてから置き換える（途中で止まっても前のキャッシュか新しいキャッシュが残る）"""
     data_path.parent.mkdir(parents=True, exist_ok=True)
@@ -545,6 +580,7 @@ def _save_cache(data_path, meta_path, data, files, occurrence, list_kind=''):
         data.to_parquet(data_tmp, index=False)
         meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
         meta_path.unlink(missing_ok=True)   # 置き換えの間に止まっても、古い一覧と新しいデータが組にならない
+        data_path.with_suffix(SITE_SUFFIX).unlink(missing_ok=True)   # 古い修飾率の集計は使えない
         os.replace(data_tmp, data_path)
         os.replace(meta_tmp, meta_path)
     finally:

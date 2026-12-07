@@ -22,7 +22,9 @@ BNAL@ の target は基本配列（例: hsa-miR-3613-5p）と、修飾配列（�
 from __future__ import annotations
 
 import math
+import base64
 import re
+import zlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
@@ -73,6 +75,7 @@ class Dataset:
     reader: object = None
     rows: int | None = None
     stamp: object = None
+    store: object = None      # 集計結果の保存先（bnal_source.SiteStore）。次の起動でも数え直さない
 
     @property
     def sample_key(self):
@@ -97,7 +100,16 @@ def dataset_from(result) -> Dataset:
     return Dataset(result.entry.experiment, result.entry.sample, result.entry.target, None,
                    result.occurrence.group,
                    reader=lambda columns, positions: result.read(columns, positions, strings=False),
-                   rows=result.rows, stamp=result.stamp)
+                   rows=result.rows, stamp=result.stamp,
+                   store=_site_store(result))
+
+
+def _site_store(result):
+    """読み込み結果のキャッシュの隣に、修飾率の集計結果を保存する（キャッシュが無ければ保存しない）"""
+    if getattr(result, 'cache_path', None) is None:
+        return None
+    from bnal_source import SiteStore
+    return SiteStore(result.cache_path, result.stamp)
 
 
 def parse_site(target):
@@ -162,6 +174,29 @@ class _Counted:
     base: str
 
 
+def _q_key(min_q):
+    return repr(float(min_q))
+
+
+def _encode(c: '_Counted') -> dict:
+    """集計1件を JSON にできる形へ。値は32ビットの並びを圧縮して文字にする"""
+    values = np.asarray(c.values, dtype='<f4')
+    return dict(n=int(c.n), q=bool(c.q_filtered), base=c.base,
+                chunks={str(k): int(v) for k, v in c.chunks.items()},
+                values=base64.b64encode(zlib.compress(values.tobytes())).decode('ascii'))
+
+
+def _decode(d) -> '_Counted':
+    values = np.frombuffer(zlib.decompress(base64.b64decode(d['values'])), dtype='<f4').astype(np.float32)
+    chunks = (pd.Series({k: int(v) for k, v in d['chunks'].items()}, dtype='int64') if d['chunks']
+              else pd.Series(dtype=float))
+    if d['chunks']:
+        chunks.index.name = 'file'      # per_chunk と同じ形（ファイル名から数えた）
+    if len(values) != d['n']:
+        raise ValueError('件数と値の数が合いません')
+    return _Counted(int(d['n']), values, bool(d['q']), chunks, str(d['base']))
+
+
 class _Prepared:
     """1データについて、修飾位置ごとの件数・値・ファイル別行数・多数派の塩基を覚えておく。
 
@@ -172,10 +207,22 @@ class _Prepared:
         self.dataset = dataset      # data を持つ Dataset は id が使い回されないよう参照を残す
         self.min_q = min_q
         self.positions = {}
+        self.saved = None     # 保存済みの集計（初めて要る時に1回だけ読む）
 
     def ensure(self, positions):
-        """まだ数えていない位置をまとめて数える（データ1件につき1回だけ読む）"""
+        """まだ数えていない位置をまとめて数える（データ1件につき1回だけ読む）。
+        保存済みの集計があればそれを使い、新しく数えた分は保存する"""
         need = sorted({p for p in positions if p not in self.positions})
+        store = self.dataset.store
+        if need and store is not None:
+            if self.saved is None:
+                self.saved = store.load().get(_q_key(self.min_q), {})
+            for position in list(need):
+                try:
+                    self.positions[position] = _decode(self.saved[str(position)])
+                    need.remove(position)
+                except (KeyError, ValueError, TypeError, zlib.error):
+                    pass
         if not need:
             return
         df = self.dataset.frame(need)
@@ -195,6 +242,8 @@ class _Prepared:
             values = pd.to_numeric(rows[VALUE]).to_numpy() if VALUE in rows else np.array([], dtype=float)
             self.positions[position] = _Counted(len(rows), values, used, per_chunk(rows),
                                                 _major(rows[BASE]) if BASE in rows else '')
+        if store is not None:
+            store.save(_q_key(self.min_q), {str(p): _encode(self.positions[p]) for p in need})
 
     def at(self, position) -> _Counted:
         self.ensure([position])

@@ -158,5 +158,69 @@ class FrameMemoTests(unittest.TestCase):
         self.assertNotIn(app.CACHE_HINT, app.describe_error(ValueError('bin')))
 
 
+class SavedSiteCountsTests(unittest.TestCase):
+    """修飾率の集計をキャッシュの隣（.sites）に保存し、起動し直しても数え直さない"""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.calls = []
+
+    def made(self, target, rows, stamp_time=1):
+        path = self.dir / f'{target}.parquet'
+        frame = pd.DataFrame(rows, columns=['file', 'MS_IDX', 'Assigned Base', 'Relative Averaged Data',
+                                            'Q value [x]'])
+        frame['Relative Averaged Data'] = frame['Relative Averaged Data'].astype('float32')
+        stamp = (str(path), stamp_time, 100, None)
+
+        def reader(columns, positions):
+            self.calls.append(target)
+            return frame[frame['MS_IDX'].isin(positions)][list(columns)]
+        return mod.Dataset('EX', 'A', target, None, reader=reader, rows=len(frame), stamp=stamp,
+                           store=src.SiteStore(path, stamp))
+
+    def data(self, stamp_time=1):
+        return [self.made('seq', [(NAMES[0], 22, 'C', 0.5, 20.0)] * 6 + [(NAMES[1], 22, 'C', 0.4, 5.0)] * 2,
+                          stamp_time),
+                self.made('seq_M_22', [(NAMES[1], 22, 'M', 1.2, 20.0)] * 4, stamp_time)]
+
+    @staticmethod
+    def summary(sites):
+        return [(s.target, s.n_mod, s.n_unmod, s.ref_base, s.mod_base, s.chunks.to_csv(),
+                 {k: v.tolist() for k, v in s.values.items()}) for s in sites]
+
+    def test_saved_counts_are_used_after_restart(self):
+        first = mod.collect_sites(self.data())
+        self.assertEqual(len(self.calls), 2)
+        self.assertTrue((self.dir / 'seq.sites').exists())
+        again = mod.collect_sites(self.data())          # 新しい SiteCache ＝ 起動し直した状態
+        self.assertEqual(len(self.calls), 2)            # キャッシュを読まない
+        self.assertEqual(self.summary(again), self.summary(first))
+        filtered = mod.collect_sites(self.data(), min_q=10)
+        self.assertEqual(len(self.calls), 4)            # Q の下限が違えば数える
+        self.assertEqual(filtered[0].n_unmod, 6)
+        mod.collect_sites(self.data(), min_q=10)
+        self.assertEqual(len(self.calls), 4)            # その結果も保存してある
+
+    def test_rewritten_cache_or_broken_file_is_recounted(self):
+        mod.collect_sites(self.data())
+        mod.collect_sites(self.data(stamp_time=2))      # キャッシュが書き換わった
+        self.assertEqual(len(self.calls), 4)
+        (self.dir / 'seq.sites').write_text('{broken', encoding='utf-8')
+        sites = mod.collect_sites(self.data(stamp_time=2))
+        self.assertEqual(self.calls[4:], ['seq'])
+        self.assertEqual(sites[0].n_unmod, 8)
+
+    def test_rewriting_the_cache_removes_saved_counts(self):
+        data, meta = src.cache_paths('G', 'P', 'S', 'T', cache_dir=self.dir)
+        data.parent.mkdir(parents=True)
+        sites = data.with_suffix(src.SITE_SUFFIX)
+        sites.write_text('{}', encoding='utf-8')
+        occ = src.Occurrence('root', 'G', 1, None)
+        src._save_cache(data, meta, pd.DataFrame({src.FILE_COLUMN: ['a']}), {'a': [1, 2]}, occ)
+        self.assertFalse(sites.exists())
+
+
 if __name__ == '__main__':
     unittest.main()
