@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -53,18 +54,50 @@ DATASET_COLORS = ('#2f6fd0', '#e0662f', '#2a9d5c', '#b23a8f', '#8a6d1f', '#5b5b5
 UNMODIFIED_COLOR = '#7f8c8d'
 
 
+SITE_COLUMNS = ('file', VALUE, POSITION, BASE, Q_VALUE)
+READ_WORKERS = 4    # キャッシュを同時に読む数（ディスクの待ち時間を重ねて短くする）
+
+
 @dataclass
 class Dataset:
-    """読み込み済みの1 target（LoadResult から必要なものだけ）"""
+    """読み込み済みの1 target。
+
+    data（行そのもの）か、reader（reader(列, 位置) で必要な行だけキャッシュから読む）のどちらかを持つ。
+    reader の時は rows（行数）と stamp（キャッシュが書き換わったかの目印）も渡す。
+    """
     experiment: str
     sample: str
     target: str
-    data: pd.DataFrame
+    data: pd.DataFrame | None = None
     group: str = ''
+    reader: object = None
+    rows: int | None = None
+    stamp: object = None
 
     @property
     def sample_key(self):
         return (self.experiment, self.sample)
+
+    @property
+    def size(self):
+        return len(self.data) if self.data is not None else (self.rows or 0)
+
+    @property
+    def key(self):
+        """途中結果を使い回してよいかの目印。キャッシュから読む時はキャッシュの更新時刻で見分ける"""
+        return ('data', id(self.data)) if self.data is not None else ('cache', self.stamp)
+
+    def frame(self, positions):
+        """修飾率に使う列の、指定した位置の行（data を持つ時はそのまま返す）"""
+        return self.data if self.data is not None else self.reader(SITE_COLUMNS, positions)
+
+
+def dataset_from(result) -> Dataset:
+    """読み込み結果（bnal_source.LoadResult）から、キャッシュを読む Dataset を作る"""
+    return Dataset(result.entry.experiment, result.entry.sample, result.entry.target, None,
+                   result.occurrence.group,
+                   reader=lambda columns, positions: result.read(columns, positions, strings=False),
+                   rows=result.rows, stamp=result.stamp)
 
 
 def parse_site(target):
@@ -130,52 +163,60 @@ class _Counted:
 
 
 class _Prepared:
-    """1データについて、修飾位置ごとの行・ファイル別行数・多数派の塩基を覚えておく。
+    """1データについて、修飾位置ごとの件数・値・ファイル別行数・多数派の塩基を覚えておく。
 
-    数値への変換は1データにつき1回だけ行う（読み込みのたびに全データを数え直さない）。
+    行そのものは覚えない。必要な位置の行だけ読んで数え、数え終わったら手放す。
     """
 
-    def __init__(self, df: pd.DataFrame, min_q):
-        self.df = df
+    def __init__(self, dataset: Dataset, min_q):
+        self.dataset = dataset      # data を持つ Dataset は id が使い回されないよう参照を残す
         self.min_q = min_q
         self.positions = {}
-        self.pos = self.valid = None
 
-    def at(self, position) -> _Counted:
-        if position not in self.positions:
-            df = self.df
-            if df.empty:
+    def ensure(self, positions):
+        """まだ数えていない位置をまとめて数える（データ1件につき1回だけ読む）"""
+        need = sorted({p for p in positions if p not in self.positions})
+        if not need:
+            return
+        df = self.dataset.frame(need)
+        if df.empty:
+            pos = valid = None
+        else:
+            pos = pd.to_numeric(df[POSITION], errors='coerce').to_numpy()
+            valid = pd.to_numeric(df[VALUE], errors='coerce').notna().to_numpy()
+        for position in need:
+            if pos is None:
                 rows, used = df, False
             else:
-                if self.pos is None:
-                    self.pos = pd.to_numeric(df[POSITION], errors='coerce').to_numpy()
-                    self.valid = pd.to_numeric(df[VALUE], errors='coerce').notna().to_numpy()
-                rows = df[(self.pos == position) & self.valid]
+                rows = df[(pos == position) & valid]
                 used = not (self.min_q <= 0 or Q_VALUE not in rows or rows[Q_VALUE].isna().all())
                 if used:
                     rows = rows[pd.to_numeric(rows[Q_VALUE], errors='coerce') >= self.min_q]
             values = pd.to_numeric(rows[VALUE]).to_numpy() if VALUE in rows else np.array([], dtype=float)
             self.positions[position] = _Counted(len(rows), values, used, per_chunk(rows),
                                                 _major(rows[BASE]) if BASE in rows else '')
+
+    def at(self, position) -> _Counted:
+        self.ensure([position])
         return self.positions[position]
 
 
 class SiteCache:
-    """collect_sites の途中結果。データ（DataFrame）と q値の下限が同じ間だけ使い回す"""
+    """collect_sites の途中結果。同じデータ（キャッシュの更新時刻が同じ）と q値の下限の間だけ使い回す"""
 
     def __init__(self):
-        self.items: dict[int, _Prepared] = {}
-        self.sites: dict[tuple, list] = {}     # 基本配列・位置ごとの SiteCounts（キーはデータの id）
+        self.items: dict[tuple, _Prepared] = {}
+        self.sites: dict[tuple, list] = {}     # 基本配列・位置ごとの SiteCounts（キーはデータの目印）
 
-    def get(self, df, min_q) -> _Prepared:
-        item = self.items.get(id(df))
-        if item is None or item.df is not df or item.min_q != min_q:
-            item = self.items[id(df)] = _Prepared(df, min_q)
+    def get(self, dataset: Dataset, min_q) -> _Prepared:
+        item = self.items.get(dataset.key)
+        if item is None or item.dataset.data is not dataset.data or item.min_q != min_q:
+            item = self.items[dataset.key] = _Prepared(dataset, min_q)
         return item
 
-    def keep_only(self, frames, site_keys):
-        """今回使わなかったものを捨てる（データを保持し続けて id が使い回されないようにもする）"""
-        alive = {id(df) for df in frames}
+    def keep_only(self, datasets, site_keys):
+        """今回使わなかったものを捨てる"""
+        alive = {d.key for d in datasets}
         for key in [k for k in self.items if k not in alive]:
             del self.items[key]
         for key in [k for k in self.sites if k not in site_keys]:
@@ -222,13 +263,16 @@ class SiteCounts:
 
 def _pick(datasets):
     """同じ target が複数の共有から読まれていたら行数の多いほうを使う"""
-    return max(datasets, key=lambda d: len(d.data))
+    return max(datasets, key=lambda d: d.size)
 
 
-def collect_sites(datasets, min_q=0.0, cache: SiteCache | None = None) -> list[SiteCounts]:
+def collect_sites(datasets, min_q=0.0, cache: SiteCache | None = None, progress=None,
+                  cancel=None) -> list[SiteCounts] | None:
     """読み込み済みデータから、サンプル × 修飾配列ごとの行数をまとめる
 
     cache を渡すと、前回と同じデータの途中結果を使い回す（読み込みが1件増えただけなら速い）。
+    progress(done, total): 数える必要のあるデータの進み具合。cancel() が True なら None を返す
+    （そこまで数えた分は cache に残る）。
     """
     cache = cache if cache is not None else SiteCache()
     by_target: dict[tuple, list[Dataset]] = {}
@@ -244,24 +288,49 @@ def collect_sites(datasets, min_q=0.0, cache: SiteCache | None = None) -> list[S
             sequence, kind, position = site
             variants.setdefault((experiment, sample, sequence, position), []).append((kind, d))
 
-    sites, used = [], set()
+    groups = []
     for (experiment, sample, sequence, position), items in variants.items():
         unmod = chosen.get((experiment, sample, sequence))
         items = sorted(items, key=lambda kd: kd[1].target)
-        key = (experiment, sample, sequence, position, min_q, id(unmod.data) if unmod is not None else None,
-               tuple((d.target, id(d.data)) for _, d in items))
+        key = (experiment, sample, sequence, position, min_q, unmod.key if unmod is not None else None,
+               tuple((d.target, d.key) for _, d in items))
+        groups.append((key, experiment, sample, sequence, position, items, unmod))
+
+    # まだ数えていないデータは、使う位置をまとめて1回だけ読む
+    needed: dict[tuple, tuple[Dataset, set]] = {}
+    for key, *_, position, items, unmod in groups:
+        if key in cache.sites:
+            continue
+        for d in [d for _, d in items] + ([unmod] if unmod is not None else []):
+            needed.setdefault(d.key, (d, set()))[1].add(position)
+    if progress is not None:
+        progress(0, len(needed))
+    jobs = [(cache.get(d, min_q), positions) for d, positions in needed.values()]
+    with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+        futures = [pool.submit(item.ensure, positions) for item, positions in jobs]
+        for done, future in enumerate(as_completed(futures), 1):
+            future.result()     # 読めなかったデータがあれば、ここで呼び出し元へ伝える
+            if cancel is not None and cancel():
+                for f in futures:
+                    f.cancel()
+                return None
+            if progress is not None:
+                progress(done, len(needed))
+
+    sites, used = [], set()
+    for key, experiment, sample, sequence, position, items, unmod in groups:
         used.add(key)
         if key not in cache.sites:
             cache.sites[key] = _count_sites(experiment, sample, sequence, position, items, unmod, min_q, cache)
         sites.extend(cache.sites[key])
-    cache.keep_only([d.data for d in chosen.values()], used)
+    cache.keep_only(list(chosen.values()), used)
     return sorted(sites, key=lambda s: (s.experiment.casefold(), s.sample.casefold(), s.sequence, s.position, s.kind))
 
 
 def _count_sites(experiment, sample, sequence, position, items, unmod, min_q, cache):
     """1サンプルの1基本配列・1位置について、その位置の修飾配列ごとの SiteCounts"""
-    counted = [(kind, d, cache.get(d.data, min_q).at(position)) for kind, d in items]
-    u = cache.get(unmod.data, min_q).at(position) if unmod is not None else \
+    counted = [(kind, d, cache.get(d, min_q).at(position)) for kind, d in items]
+    u = cache.get(unmod, min_q).at(position) if unmod is not None else \
         _Counted(0, np.array([], dtype=float), False, pd.Series(dtype=float), '')
     q_filtered = u.q_filtered or any(c.q_filtered for _, _, c in counted)
 

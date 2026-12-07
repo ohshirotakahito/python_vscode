@@ -22,6 +22,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import pandas as pd
+import pyarrow as pa
 
 import matplotlib
 matplotlib.use('Agg')  # 画面のグラフは FigureCanvasTkAgg で描く
@@ -105,12 +106,38 @@ def available_windows_memory():
     return windows_memory()[1]
 
 
-# 読み込み済みデータの上限: 搭載メモリの1/4（最低512 MiB）。空きメモリ4 GiB未満の停止とは別の歯止め
-LOADED_DATA_LIMIT = max(512 * 1024**2, (windows_memory()[0] or 0) // 4)
+class FrameMemo:
+    """画面ごとに、選んでいる target の行だけをキャッシュから読んで覚えておく。
+
+    読み込み済みの行はメモリに持たない（bnal_source.LoadResult.read）。描画のたびに読み直さないよう、
+    いま選んでいるものだけ覚え、選ばれなくなったら手放す。キャッシュが書き換わったら読み直す。
+    """
+
+    def __init__(self, columns=None):
+        self.columns = columns
+        self.frames: dict[str, tuple] = {}
+
+    def get(self, ident, result: src.LoadResult) -> pd.DataFrame:
+        hit = self.frames.get(ident)
+        if hit is None or hit[0] != result.stamp:
+            hit = self.frames[ident] = (result.stamp, result.read(self.columns))
+        return hit[1]
+
+    def keep(self, idents):
+        for ident in [i for i in self.frames if i not in set(idents)]:
+            del self.frames[ident]
 
 
-def fmt_bytes(value):
-    return f'{value / 1024**3:.1f} GiB' if value >= 1024**3 else f'{value / 1024**2:.0f} MiB'
+# キャッシュから読めない時（消された・壊れた）に描画・計算で出る例外
+CACHE_ERRORS = (OSError, ValueError, pa.ArrowException)
+CACHE_HINT = 'キャッシュを読めません。読み込み一覧から外して、読み込み直してください。'
+PLOT_COLUMNS = (plots.VALUE, plots.POSITION, 'Assigned Base')   # グラフの描画に使う列
+
+
+def describe_error(exc):
+    """描画できなかった理由。キャッシュを読めなかった時は直し方も添える"""
+    text = f'描画できません: {exc}'
+    return f'{text}\n{CACHE_HINT}' if isinstance(exc, (OSError, pa.ArrowException)) else text
 
 
 def windows_memory_low():
@@ -793,17 +820,11 @@ class LoadPanel(ttk.Frame):
         self._errors = []
         self.start_batch()
 
-    def loaded_bytes(self):
-        return sum(int(result.data.memory_usage(index=True, deep=True).sum())
-                   for result in self.app.datasets.values())
-
     def start_batch(self):
         if self.memory_pause.is_set() or (self.pending_jobs and not self.cancel_flag.is_set() and windows_memory_low()):
             self.load_pause = 'Windowsの利用可能メモリが4 GiB未満のため停止しました。空きメモリを確保して再開できます。'
         if self.pending_jobs and not self.cancel_flag.is_set() and not self.load_pause:
-            if self.loaded_bytes() >= LOADED_DATA_LIMIT:
-                self.load_pause = '読み込み済みデータが上限に達しました。下の一覧からデータを外して再開できます。'
-            elif not self._load_offline:
+            if not self._load_offline:
                 cache_volume = src.CACHE_DIR if src.CACHE_DIR.exists() else src.CACHE_DIR.parent
                 try:
                     if shutil.disk_usage(cache_volume).free < CACHE_FREE_RESERVE:
@@ -896,23 +917,10 @@ class LoadPanel(ttk.Frame):
         except queue.Empty:
             pass
         if results and not self.memory_pause.is_set():
-            retained = self.loaded_bytes()
-            accepted = []
-            for result in results:
-                ident = self.app.ident(result)
-                previous = self.app.datasets.get(ident)
-                previous_bytes = int(previous.data.memory_usage(index=True, deep=True).sum()) if previous else 0
-                next_size = retained - previous_bytes + int(result.data.memory_usage(index=True, deep=True).sum())
-                if next_size > LOADED_DATA_LIMIT:
-                    self.load_pause = f'読み込み済みデータの上限（{fmt_bytes(LOADED_DATA_LIMIT)}）で停止しました。下の一覧からデータを外して再開できます。'
-                    self.enqueue(ident, result.entry, result.occurrence)
-                    continue
-                retained = next_size
-                accepted.append(result)
-            if accepted:
-                self.app.add_datasets(accepted)
+            # 行はキャッシュにあり、ここで持つのは一覧の情報だけなので件数の上限は無い
+            self.app.add_datasets(results)
             self.update_pending_count()
-            for result in accepted:
+            for result in results:
                 self.update_candidate(result.entry.key)
         if done:
             dispatched = 0 if self.memory_pause.is_set() else self._load_done - self._batch_start
@@ -951,8 +959,6 @@ class LoadPanel(ttk.Frame):
 
     # ---------- 読み込み済み ----------
     def show_dataset(self, ident, result: src.LoadResult):
-        data = result.data
-        missing = int(data['Relative Averaged Data'].isna().sum()) if not data.empty else 0
         source = ('キャッシュのみ' if result.offline
                   else f'サーバー {result.files_read} / キャッシュ {result.files_cached}')
         notes = []
@@ -967,7 +973,7 @@ class LoadPanel(ttk.Frame):
         if not result.offline and result.files_read + result.files_cached < result.files_total:
             notes.append('途中で中止')
         values = (result.occurrence.group, result.entry.experiment, result.entry.sample, result.entry.target,
-                  f'{result.files_total:,}', f'{len(data):,}', f'{missing:,}', source, '、'.join(notes))
+                  f'{result.files_total:,}', f'{result.rows:,}', f'{result.missing:,}', source, '、'.join(notes))
         tags = ('warn',) if notes else ()
         if self.loaded.exists(ident):
             self.loaded.item(ident, values=values, tags=tags)
@@ -988,6 +994,7 @@ class PlotPanel(ttk.Frame):
         super().__init__(parent, padding=10)
         self.app = app
         self.idents: list[str] = []          # Listbox の並び順に対応
+        self.frames = FrameMemo(PLOT_COLUMNS)    # 選んでいる target の、描画に使う3列だけ
         self.kind = tk.StringVar(value='violin')
         self.exclude = tk.BooleanVar(value=True)
         self.iqr_k = tk.DoubleVar(value=plots.OUTLIER_IQR_K)
@@ -1099,7 +1106,7 @@ class PlotPanel(ttk.Frame):
 
     def refresh_list(self):
         selected = {self.idents[i] for i in self.listbox.curselection()}
-        self.idents = [i for i in self.app.datasets if not self.app.datasets[i].data.empty]
+        self.idents = [i for i in self.app.datasets if self.app.datasets[i].rows]
         if self.pinned not in self.idents:
             self.pinned = None
         self.listbox.delete(0, 'end')
@@ -1189,13 +1196,18 @@ class PlotPanel(ttk.Frame):
     def scheme_key(self):
         return plots.POSITION_COLOR_SCHEMES[self.scheme.get()]
 
-    def selected_preps(self):
+    def selected_preps(self, full=False):
+        """選んだデータの前処理。描画は使う3列だけ（覚えておく）、保存（full）は全列を読む"""
         labels = self.labels()
         k = float(self.iqr_k.get())
         preps = []
+        chosen = [self.idents[index] for index in self.chosen_indices()]
+        self.frames.keep(chosen)
         for index in self.chosen_indices():
-            result = self.app.datasets[self.idents[index]]
-            preps.append(plots.prepare(result.data, labels[index], exclude_outliers=self.exclude.get(), iqr_k=k,
+            ident = self.idents[index]
+            result = self.app.datasets[ident]
+            data = result.read() if full else self.frames.get(ident, result)
+            preps.append(plots.prepare(data, labels[index], exclude_outliers=self.exclude.get(), iqr_k=k,
                                        per_position=self.per_position.get(), experiment=result.entry.experiment,
                                        sample=result.entry.sample, target=result.entry.target,
                                        group=result.occurrence.group))
@@ -1210,9 +1222,9 @@ class PlotPanel(ttk.Frame):
             edges = plots.shared_bin_edges(preps, bin_width=float(self.bin_width.get()))
             plots.draw(self.kind.get(), preps, edges, figure=self.figure, scheme=self.scheme_key(),
                        value_range=self.value_range())
-        except (ValueError, tk.TclError) as exc:
+        except CACHE_ERRORS + (tk.TclError,) as exc:
             self.figure.clear()
-            self.message(f'描画できません: {exc}')
+            self.message(describe_error(exc))
         else:
             self.message('\n'.join(p.summary() for p in preps))
         self.canvas.draw_idle()
@@ -1228,12 +1240,14 @@ class PlotPanel(ttk.Frame):
         self.update_idletasks()
         folders = []
         try:
-            for prep in self.selected_preps():
+            for prep in self.selected_preps(full=True):
                 if prep.clean.empty:
                     continue
                 edges = plots.shared_bin_edges([prep], bin_width=bin_width)
                 folders.append(plots.save_outputs(prep, edges, OUTPUT_DIR, timestamp=stamp,
                                                   scheme=self.scheme_key(), value_range=self.value_range()))
+        except CACHE_ERRORS as exc:
+            messagebox.showerror('保存できませんでした', describe_error(exc).replace('描画', '保存'), parent=self)
         finally:
             self.configure(cursor='')
         if folders and messagebox.askyesno('保存しました', f'{len(folders)} 件を保存しました。\n\n'
@@ -1253,6 +1267,7 @@ class AssemblyPanel(ttk.Frame):
         super().__init__(parent, padding=10)
         self.app = app
         self.idents: list[str] = []
+        self.frames = FrameMemo()     # 選んでいる target の全列（読みの組み立てに使う）
         self.sort = tk.StringVar(value=next(iter(asm.SORTS)))
         self.merge = tk.BooleanVar(value=True)
         self.direction = tk.StringVar(value='両方')
@@ -1404,7 +1419,7 @@ class AssemblyPanel(ttk.Frame):
     # ---------- データ一覧 ----------
     def refresh_list(self):
         selected = {self.idents[i] for i in self.listbox.curselection()}
-        self.idents = [i for i in self.app.datasets if not self.app.datasets[i].data.empty]
+        self.idents = [i for i in self.app.datasets if self.app.datasets[i].rows]
         self.listbox.delete(0, 'end')
         for index, ident in enumerate(self.idents):
             r = self.app.datasets[ident]
@@ -1419,11 +1434,13 @@ class AssemblyPanel(ttk.Frame):
         min_length = max(int(self.min_length.get() or 1), 1)
         min_read_q = max(float(self.min_read_q.get() or 0), 0.0)
         out = []
-        for index in self.listbox.curselection():
-            result = self.app.datasets[self.idents[index]]
+        chosen = [self.idents[index] for index in self.listbox.curselection()]
+        self.frames.keep(chosen)
+        for ident in chosen:
+            result = self.app.datasets[ident]
             label = f'{result.entry.sample} / {result.entry.target}'
-            out.append(asm.build(result.data, label, result.entry.target, direction, min_length, min_read_q,
-                                 getattr(result, 'list_kind', '')))
+            out.append(asm.build(self.frames.get(ident, result), label, result.entry.target, direction,
+                                 min_length, min_read_q, getattr(result, 'list_kind', '')))
         return out
 
     # ---------- 描画 ----------
@@ -1450,9 +1467,9 @@ class AssemblyPanel(ttk.Frame):
             else:
                 asm.plot_compare(assemblies, self.figure)
             self.write_alignment(assemblies, sort)
-        except (ValueError, tk.TclError) as exc:
+        except CACHE_ERRORS + (tk.TclError,) as exc:
             self.figure.clear()
-            self.write_message(f'描画できません: {exc}')
+            self.write_message(describe_error(exc))
         finally:
             self.configure(cursor='')
         self.canvas.draw_idle()
@@ -1537,7 +1554,11 @@ class AssemblyPanel(ttk.Frame):
         self.clipboard_append('\n'.join(self._lines))
 
     def save_csv(self):
-        assemblies = self.selected_assemblies() if self.listbox.curselection() else []
+        try:
+            assemblies = self.selected_assemblies() if self.listbox.curselection() else []
+        except CACHE_ERRORS as exc:
+            messagebox.showerror('保存できませんでした', describe_error(exc).replace('描画', '保存'), parent=self)
+            return
         if not assemblies:
             messagebox.showinfo('保存', '保存するデータを選んでください。', parent=self)
             return
@@ -1585,6 +1606,7 @@ class ModificationPanel(ttk.Frame):
         self.display_sites = []
         self._job = None
         self._dirty = True      # 読み込み済みデータか Q の下限が変わったら数え直す
+        self._counting = False  # 裏で数えている間（行はキャッシュから読むので、初回は時間がかかる）
         self._site_cache = mod.SiteCache()    # 読み込みが増えても、数え済みのデータは数え直さない
         self._pending = False   # タブが隠れている間に頼まれた描画（表示したときに行う）
         self.bind('<Map>', lambda e: self._pending and e.widget is self and self.schedule_draw())
@@ -1747,8 +1769,7 @@ class ModificationPanel(ttk.Frame):
         edit_groups(self, self.sample_keys, self.sample_groups, self.selected_sample_keys, apply)
 
     def datasets(self):
-        return [mod.Dataset(r.entry.experiment, r.entry.sample, r.entry.target, r.data, r.occurrence.group)
-                for r in self.app.datasets.values() if not r.data.empty]
+        return [mod.dataset_from(r) for r in self.app.datasets.values() if r.rows]
 
     def refresh_list(self):
         """読み込み済みデータが変わったら呼ばれる（数え直しは描画時にまとめて行う）"""
@@ -1842,21 +1863,73 @@ class ModificationPanel(ttk.Frame):
             return
         self.draw()
 
+    def show_figure_message(self, text):
+        self.figure.clear()
+        self.figure.text(0.5, 0.5, text, ha='center', va='center', fontsize=11, color='#555555')
+        self.canvas.draw_idle()
+
+    def start_count(self):
+        """修飾位置の行数を裏で数える。数え終わったら描画する（その間に読み込みが増えたら、続けて数え直す）"""
+        if self._counting:
+            return
+        try:
+            min_q = max(float(self.min_q.get() or 0), 0.0)
+        except (ValueError, tk.TclError):
+            min_q = 0.0
+        datasets, cache, updates = self.datasets(), self._site_cache, queue.Queue()
+        self._dirty = False
+        self._counting = True
+        self.show_figure_message('修飾率を数えています…')
+
+        def work():
+            try:
+                sites = mod.collect_sites(datasets, min_q=min_q, cache=cache,
+                                          progress=lambda done, total: updates.put(('progress', done, total)))
+                updates.put(('done', sites))
+            except Exception as exc:  # キャッシュが読めない等。画面に出す
+                updates.put(('error', exc))
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            item = None
+            while not updates.empty():
+                item = updates.get_nowait()
+                if item[0] != 'progress':
+                    break
+            if item is None or item[0] == 'progress':
+                if item is not None and item[2]:
+                    self.show_figure_message(f'修飾率を数えています　{item[1]:,} / {item[2]:,} target\n'
+                                             '（キャッシュから読むので、初めて数える target は時間がかかります）')
+                self.after(200, poll)
+                return
+            self._counting = False
+            if item[0] == 'error':
+                self._dirty = True       # 次に描画する時に数え直す
+                self.show_figure_message(describe_error(item[1]).replace('描画', '計算'))
+                return
+            self.sites = item[1]
+            self.draw()
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, poll)
+
+    def ready_to_save(self, title):
+        """保存の前に最新の結果にする。数えている途中なら、終わってから保存してもらう"""
+        if self._job:
+            self.after_cancel(self._job)
+        self.draw()
+        if self._counting:
+            messagebox.showinfo(title, '修飾率を数えています。数え終わってから、もう一度保存してください。', parent=self)
+            return False
+        return True
+
     def draw(self):
         self._job = None
         self._pending = False
-        if self._dirty:
-            try:
-                min_q = max(float(self.min_q.get() or 0), 0.0)
-            except (ValueError, tk.TclError):
-                min_q = 0.0
-            self.configure(cursor='watch')
-            self.update_idletasks()
-            try:
-                self.sites = mod.collect_sites(self.datasets(), min_q=min_q, cache=self._site_cache)
-            finally:
-                self.configure(cursor='')
-            self._dirty = False
+        if self._dirty or self._counting:
+            self.start_count()
+            return
         method = mod.METHODS[self.method.get()]
         self.remember_sample_selection()
         chosen = self.selected_sample_keys
@@ -1923,10 +1996,8 @@ class ModificationPanel(ttk.Frame):
         self.canvas.draw_idle()
 
     def save_sample_matrix_csv(self):
-        if self._job:
-            self.after_cancel(self._job)
-        if self._job or self._dirty:
-            self.draw()
+        if not self.ready_to_save('サンプル別の修飾率をCSV保存'):
+            return
         self.remember_sample_selection()
         membership = {key: name for name, members in self.sample_groups.items() for key in members}
         samples = sorted(membership if self.group_mode.get() else self.selected_sample_keys)
@@ -1964,10 +2035,8 @@ class ModificationPanel(ttk.Frame):
             messagebox.showinfo(title, '「グループ名・所属を設定」で、比べる2つのグループを登録してください。'
                                 f'（現在 {len(self.sample_groups)} グループ）', parent=self)
             return
-        if self._job:
-            self.after_cancel(self._job)
-        if self._job or self._dirty:
-            self.draw()
+        if not self.ready_to_save(title):
+            return
         targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
         method = mod.METHODS[self.method.get()]
         self.configure(cursor='watch')
@@ -1994,9 +2063,8 @@ class ModificationPanel(ttk.Frame):
                 messagebox.showerror('保存できませんでした', str(exc), parent=self)
 
     def save_csv(self):
-        if self._job:
-            self.after_cancel(self._job)
-        self.draw()
+        if not self.ready_to_save('表をCSV保存'):
+            return
         if self.table is None or self.table.empty:
             messagebox.showinfo('保存', '保存する結果がありません。', parent=self)
             return

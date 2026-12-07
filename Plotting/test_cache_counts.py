@@ -52,8 +52,8 @@ class BrokenCacheTest(unittest.TestCase):
             data.parent.mkdir(parents=True)
             data.write_bytes(b'not parquet')
             meta.write_text(json.dumps(dict(version=src.CACHE_VERSION, files={'a': [1, 2]})), encoding='utf-8')
-            frame, files, current, _ = src._load_cache(data, meta)
-        self.assertTrue(frame.empty)
+            files, current, _, usable = src._cache_state(data, meta)
+        self.assertFalse(usable)
         self.assertEqual(files, {})      # 一覧を捨てるので全ファイルを読み直す
         self.assertTrue(current)
 
@@ -64,8 +64,9 @@ class BrokenCacheTest(unittest.TestCase):
             data.write_bytes(b'not parquet')
             occ = src.Occurrence('root', 'G', 1, None)
             src._save_cache(data, meta, pd.DataFrame({src.FILE_COLUMN: ['a', 'a']}), {'a': [1, 2]}, occ)
-            frame, files, _, _ = src._load_cache(data, meta)
-            self.assertEqual(len(frame), 2)
+            files, _, _, usable = src._cache_state(data, meta)
+            self.assertTrue(usable)
+            self.assertEqual(len(src.read_cache(data)), 2)
             self.assertEqual(files, {'a': [1, 2]})
             self.assertEqual(sorted(p.name for p in data.parent.iterdir()), ['T.json', 'T.parquet'])
 

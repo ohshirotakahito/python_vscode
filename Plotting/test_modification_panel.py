@@ -22,7 +22,7 @@ def panel():
     sites = mod.collect_sites([dataset(sample, target, site_rows(n, base, signal))
                               for sample in ['A', 'B']
                               for target, n, base, signal in [('seq', 80, 'C', .5), ('seq_M_22', 20, 'M', 1.2)]])
-    return SimpleNamespace(_job=None, _dirty=False, sites=sites,
+    return SimpleNamespace(_job=None, _dirty=False, _counting=False, sites=sites,
         group_mode=value(True), sample_groups={'任意群': [('EX', 'A'), ('EX', 'B')]},
         group_aggregation=value(next(iter(mod.GROUP_METHODS))),
         method=value(next(iter(mod.METHODS))), ci=value(next(iter(mod.CI_METHODS))),
@@ -56,6 +56,7 @@ def test_switch_back_uses_sample_filter_and_original_detail():
 def test_csv_recomputes_and_records_group_membership_and_method(tmp_path):
     p = panel()
     p.draw = lambda: app.ModificationPanel.draw(p)
+    p.ready_to_save = lambda title: app.ModificationPanel.ready_to_save(p, title)
     p.table = None
     with patch.object(app, 'OUTPUT_DIR', tmp_path), patch.object(app.messagebox, 'askyesno', return_value=False):
         app.ModificationPanel.save_csv(p)

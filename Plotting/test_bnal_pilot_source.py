@@ -43,7 +43,8 @@ class PilotSourceTests(TestCase):
             loaded = src.load_target(entry, occurrence, cache_dir=self.cache)
         read.assert_called_once_with(src.bnal_dir(first, *self.key) / self.included)
         self.assertEqual(loaded.files_total, 1)
-        self.assertEqual(loaded.data[src.FILE_COLUMN].tolist(), [self.included])
+        self.assertEqual(loaded.read()[src.FILE_COLUMN].tolist(), [self.included])
+        self.assertEqual(loaded.rows, 1)
         self.assertEqual(src.cache_info(entry, occurrence, self.cache), (1, True))
         other = src.load_pilot_entries(second)[0]
         self.assertIsNone(src.cache_info(other, other.default_occurrence(), self.cache))

@@ -88,7 +88,7 @@ class CountTests(TestCase):
         # 同じ target を別のデータに差し替えたら数え直し、外したデータは手放す
         a2 = [a[0], dataset('A', 'seq_M_22', site_rows(3, 'M', 1.2))]
         self.assertEqual(mod.collect_sites(a2, cache=cache)[0].n_mod, 3)
-        self.assertNotIn(id(a[1].data), cache.items)
+        self.assertNotIn(a[1].key, cache.items)
 
 
 class RateTests(TestCase):

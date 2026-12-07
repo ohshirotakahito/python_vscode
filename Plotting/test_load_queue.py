@@ -35,6 +35,16 @@ class LoadQueueFileTest(unittest.TestCase):
 
 
 class RestoreQueueTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Tk はクラスで1回だけ作る（Windows では作り直しを繰り返すと Tcl の初期化がまれに失敗する）
+        cls.tk_root = tk.Tk()
+        cls.tk_root.withdraw()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tk_root.destroy()
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -47,7 +57,7 @@ class RestoreQueueTest(unittest.TestCase):
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
-        self.root = tk.Tk()
+        self.root = tk.Toplevel(self.tk_root)
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
         self.panel = app.App(self.root).load_panel

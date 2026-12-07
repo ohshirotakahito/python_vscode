@@ -414,9 +414,13 @@ def _list_pilot_tdms(folder, occurrence):
 # ============= 読み込み（キャッシュ付き） =============
 @dataclass
 class LoadResult:
+    """1 target の読み込み結果。行そのものは持たず、使う時に read() でキャッシュから読む。
+
+    メモリに置くのは一覧に出す情報（行数・値なし行）とキャッシュの場所だけなので、
+    読み込める target 数はメモリでは決まらない。
+    """
     entry: TargetEntry
     occurrence: Occurrence
-    data: pd.DataFrame
     files_total: int = 0
     files_read: int = 0           # 今回サーバーから読んだ数
     files_cached: int = 0         # キャッシュから使った数
@@ -425,6 +429,18 @@ class LoadResult:
     offline: bool = False         # サーバーを見ずにキャッシュだけで読んだ
     old_cache: bool = False       # 古い形式のキャッシュ（q値なし）をそのまま使った
     list_kind: str = ''           # 'Nucleotide' / 'Peptide'（B@@ に記録が無ければ空）
+    cache_path: Path | None = None    # 行の置き場所（キャッシュの parquet）。行が無ければ None
+    file_filter: tuple[str, ...] | None = None    # テスト用共有: キャッシュのうち使うファイル
+    rows: int = 0
+    missing: int = 0              # 値（Relative Averaged Data）の無い行
+    stamp: tuple = ()             # キャッシュが書き換わったかの目印（場所・更新時刻・大きさ）
+
+    def read(self, columns=None, positions=None, strings=True) -> pd.DataFrame:
+        """行をキャッシュから読む。columns: 読む列（None は全列）、positions: 読む位置（MS_IDX）だけに絞る。
+        strings=False は文字列の列をカテゴリ型にしない（すぐ数えて捨てる時は、そのほうが速い）"""
+        if self.cache_path is None:
+            return _empty_frame(columns)
+        return read_cache(self.cache_path, columns, self.file_filter, positions, strings=strings)
 
     @property
     def label(self):
@@ -434,23 +450,54 @@ class LoadResult:
 _ARROW_STRINGS = {pa.string(): pd.StringDtype('pyarrow'), pa.large_string(): pd.StringDtype('pyarrow')}
 
 
-def _load_cache(data_path, meta_path):
-    """(data, files, 現行形式か)。古い形式もキャッシュだけで読む時のために返す（無い列は空で足す）"""
-    empty = pd.DataFrame(columns=[FILE_COLUMN, *CHANNELS]), {}, True, ''
+def _cache_state(data_path, meta_path):
+    """(ファイル一覧, 現行形式か, list_kind, 使えるか)。行は読まない。
+
+    壊れたキャッシュ（書き込み途中で止まった等）は使えないものとし、全ファイルを読み直させる。
+    """
     if not (data_path.exists() and meta_path.exists()):
-        return empty
+        return {}, True, '', False
     try:
         meta = json.loads(meta_path.read_text(encoding='utf-8'))
-        # 文字列の列（file・Assigned Base・Direction・ASCII_Q）は pyarrow の文字列型で持つ。
-        # Python の文字列を1行ずつ作らないので約3倍速く読め、メモリも約1/3になる
-        data = pq.read_table(data_path).to_pandas(types_mapper=_ARROW_STRINGS.get)
+        pq.read_metadata(data_path)     # 末尾の見出しが読めるか（途中で切れたファイルはここで分かる）
     except (OSError, ValueError, pa.ArrowException):
-        # 壊れたキャッシュ（書き込み途中で止まった等）は無かったことにして、全ファイルを読み直す
-        return empty
-    for name in CHANNELS:
+        return {}, True, '', False
+    return meta.get('files', {}), meta.get('version', 1) == CACHE_VERSION, meta.get('list_kind', ''), True
+
+
+def _blank(name):
+    return '' if name in (Q_ASCII, 'Direction') else np.nan
+
+
+def _empty_frame(columns=None):
+    return pd.DataFrame(columns=list(columns) if columns is not None else [FILE_COLUMN, *CHANNELS])
+
+
+def read_cache(path, columns=None, files=None, positions=None, compact=True, strings=True) -> pd.DataFrame:
+    """キャッシュの parquet から行を読む。
+
+    columns: 読む列（None は全列）。古い形式で無い列は空で足す。
+    files: このファイルの行だけ（テスト用共有）。positions: この位置（MS_IDX）の行だけ。
+    compact=False はキャッシュへ書き戻す時用（型を小さくしない）。
+    """
+    names = pq.read_schema(path).names
+    wanted = list(columns) if columns is not None else [*names, *(c for c in CHANNELS if c not in names)]
+    if files is not None and not files:
+        return _empty_frame(wanted)
+    read = [c for c in dict.fromkeys([*wanted, *([FILE_COLUMN] if files is not None else [])]) if c in names]
+    filters = []
+    if files is not None and FILE_COLUMN in names:
+        filters.append((FILE_COLUMN, 'in', sorted(files)))
+    if positions is not None and 'MS_IDX' in names:
+        filters.append(('MS_IDX', 'in', sorted({int(p) for p in positions})))
+    # 文字列の列（file・Assigned Base・Direction・ASCII_Q）は pyarrow の文字列型で持つ。
+    # Python の文字列を1行ずつ作らないので約3倍速く読め、メモリも約1/3になる
+    data = pq.read_table(path, columns=read, filters=filters or None).to_pandas(types_mapper=_ARROW_STRINGS.get)
+    for name in wanted:
         if name not in data:
-            data[name] = '' if name in (Q_ASCII, 'Direction') else np.nan
-    return data, meta.get('files', {}), meta.get('version', 1) == CACHE_VERSION, meta.get('list_kind', '')
+            data[name] = _blank(name)
+    data = data[wanted]
+    return compact_frame(data, strings=strings) if compact else data
 
 
 _CATEGORY_COLUMNS = (FILE_COLUMN, 'Assigned Base', 'Direction', Q_ASCII)
@@ -458,14 +505,14 @@ _INT32_COLUMNS = ('MS_IDX', 'L#')
 _INT16_COLUMNS = ('MS_IDX',)    # 位置は数百まで
 
 
-def compact_frame(df: pd.DataFrame) -> pd.DataFrame:
+def compact_frame(df: pd.DataFrame, strings=True) -> pd.DataFrame:
     """読み込み済みデータをメモリ上で小さく持つ（キャッシュの形式は変えない）。
 
     種類の少ない文字列の列（ファイル名・塩基・向き・ASCII_Q）は「種類の一覧＋番号」の
     カテゴリ型に、位置と読み番号は32ビット整数（位置は収まれば16ビット）に、小数の列は32ビットにする。
     小数はTDMSでは小数4桁程度なので32ビット（有効7桁）で足りる。メモリは元の約1/4になる。
     """
-    for name in _CATEGORY_COLUMNS:
+    for name in _CATEGORY_COLUMNS if strings else ():
         if name in df and not isinstance(df[name].dtype, pd.CategoricalDtype):
             values = pd.Categorical(df[name].to_numpy(dtype=object, na_value=None))
             if '' not in values.categories:     # fillna('') をそのまま使えるように
@@ -505,27 +552,41 @@ def _save_cache(data_path, meta_path, data, files, occurrence, list_kind=''):
         meta_tmp.unlink(missing_ok=True)
 
 
+def _attach_cache(result: LoadResult, data_path, data=None):
+    """読み込み結果にキャッシュの場所と、一覧に出す行数・値なし行を付ける（行そのものは持たせない）"""
+    if data_path is None or not data_path.exists():
+        return result
+    if data is None:     # キャッシュを書き換えなかった時は、値の列だけ読んで数える
+        data = read_cache(data_path, ['Relative Averaged Data'], result.file_filter, compact=False)
+    values = pd.to_numeric(data['Relative Averaged Data'], errors='coerce') if len(data) else pd.Series(dtype=float)
+    stat = data_path.stat()
+    result.cache_path = data_path
+    result.rows = len(data)
+    result.missing = int(values.isna().sum())
+    result.stamp = (str(data_path), stat.st_mtime_ns, stat.st_size, result.file_filter)
+    return result
+
+
 def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache_dir=None,
                 progress=None, cancel=None) -> LoadResult:
-    """1つの BNAL@<target> を読み込む。
+    """1つの BNAL@<target> をキャッシュへ取り込み、一覧に出す情報を返す（行は result.read() で読む）。
 
+    サーバーで変わったファイルだけ読み直してキャッシュを書き換える。変わっていなければ行は読まない。
     progress(done, total, name): ファイルごとの進捗通知（任意）
     cancel(): True を返したら途中で止める（それまでの読み込み分はキャッシュに残す）
     """
     data_path, meta_path = _occurrence_cache_paths(entry, occurrence, cache_dir)
-    cached, cached_files, current_format, cached_kind = _load_cache(data_path, meta_path)
+    cached_files, current_format, cached_kind, usable = _cache_state(data_path, meta_path)
     if occurrence.pilot_files is not None:
         cached_files = {name: cached_files[name] for name in occurrence.pilot_files if name in cached_files}
-        cached = cached[cached[FILE_COLUMN].isin(cached_files)]
-    result = LoadResult(entry, occurrence, cached, offline=offline, old_cache=not current_format,
-                        list_kind=cached_kind)
+    result = LoadResult(entry, occurrence, offline=offline, old_cache=not current_format,
+                        list_kind=cached_kind, file_filter=occurrence.pilot_files)
 
     if offline:
         result.files_total = result.files_cached = len(cached_files)
-        result.data = compact_frame(cached.copy() if occurrence.pilot_files is not None else cached)
-        return result
+        return _attach_cache(result, data_path if usable else None)
     if not current_format:     # 古い形式（q値なし）は全ファイルを読み直す
-        cached, cached_files = cached.iloc[0:0], {}
+        cached_files = {}
         result.old_cache = False
 
     folder = bnal_dir(occurrence.root, *entry.key)
@@ -534,7 +595,7 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
     # 変化なし（同名・同サイズ・同更新時刻）はキャッシュを使い、それ以外を読み直す
     keep = {name for name, stat in current.items() if cached_files.get(name) == list(stat)}
     todo = sorted(set(current) - keep)
-    frames = [cached[cached[FILE_COLUMN].isin(keep)]] if keep else []
+    frames = []
     files = {name: list(current[name]) for name in keep}
     result.files_cached = len(keep)
 
@@ -560,13 +621,15 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
     if progress is not None:
         progress(len(todo), len(todo), '')
 
+    if not (todo or set(cached_files) != set(files) or result.list_kind != cached_kind):
+        return _attach_cache(result, data_path if usable else None)
+    # 書き換える時だけ、残すファイルの行をキャッシュから読んで新しい行とつなぐ（型は変えずに書き戻す）
+    if keep:
+        frames.insert(0, read_cache(data_path, None, keep, compact=False))
     frames = [f for f in frames if not f.empty]
-    result.data = (pd.concat(frames, ignore_index=True) if frames
-                   else pd.DataFrame(columns=[FILE_COLUMN, *CHANNELS]))
-    if todo or set(cached_files) != set(files) or result.list_kind != cached_kind:
-        _save_cache(data_path, meta_path, result.data, files, occurrence, result.list_kind)
-    result.data = compact_frame(result.data)
-    return result
+    data = pd.concat(frames, ignore_index=True) if frames else _empty_frame()
+    _save_cache(data_path, meta_path, data, files, occurrence, result.list_kind)
+    return _attach_cache(result, data_path, data)
 
 
 def cache_info(entry: TargetEntry, occurrence: Occurrence, cache_dir=None) -> tuple[int, bool] | None:
