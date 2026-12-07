@@ -474,26 +474,54 @@ def validate(data):
     return d
 
 
-def stocked_files(d, common):
-    """選択サンプル・接尾辞配下のstocked直下を列挙する（移動はしない）。"""
+def stocked_files(d, common, report=False):
+    """選択サンプル・接尾辞配下のstocked直下を列挙する（移動はしない）。
+
+    report=True なら進み具合を GUI へ通知する。サンプル直下と T 直下などの 2 段目までのフォルダを
+    1 単位として数え、終わった単位の割合を % にする（BNAL@ が多いサンプルでも進みが見える）。"""
     root = common.server_path(d['server'], d['share'], d['experiment'])
     require_directory(root)
     samples = d['samples'] or common.list_subfolder_names(root)
     found = []
     def fail(error):
         raise error
+
+    def collect(folder, files):
+        if os.path.basename(folder).casefold() != 'stocked':
+            return
+        for name in sorted(files):
+            old = os.path.join(folder, name)
+            if os.path.isfile(old) and not os.path.islink(old):
+                found.append((old, os.path.join(os.path.dirname(folder), name)))
+
+    def listing(folder):
+        with os.scandir(folder) as entries:
+            entries = list(entries)
+        return ([e.path for e in entries if e.is_dir(follow_symlinks=False)],
+                [e.name for e in entries if e.is_file()])
+
+    started = last = time.monotonic()
+    units = []  # (フォルダ, 下までたどるか)
     for sample in samples:
+        check_cancel()
         source = common.server_path(d['server'], d['share'], d['experiment'], sample, sample + d['suffix'])
         require_directory(source)
-        for folder, dirs, files in os.walk(source, onerror=fail):
+        dirs, files = listing(source)
+        collect(source, files)
+        for child in dirs:
             check_cancel()
-            if os.path.basename(folder).casefold() != 'stocked':
-                continue
-            for name in sorted(files):
-                old = os.path.join(folder, name)
-                if os.path.isfile(old) and not os.path.islink(old):
-                    new = os.path.join(os.path.dirname(folder), name)
-                    found.append((old, new))
+            grand, child_files = listing(child)
+            collect(child, child_files)
+            units += [(path, True) for path in grand]
+        if report:
+            report_scan('stocked', 0, max(1, len(units)), len(found), started)
+    for index, (folder, _) in enumerate(units, 1):
+        for current, dirs, files in os.walk(folder, onerror=fail):
+            check_cancel()
+            collect(current, files)
+        if report and (time.monotonic() - last >= 0.25 or index == len(units)):
+            report_scan('stocked', index, len(units), len(found), started)
+            last = time.monotonic()
     return sorted(found)
 
 
@@ -626,7 +654,7 @@ def copy_selected_targets(d, samples, common, create_folders):
     import fnmatch
     if is_collect(d):
         return send_collect(d, samples, common)
-    stocked = stocked_files({**d, 'samples': samples}, common)
+    stocked = stocked_files({**d, 'samples': samples}, common, report=True)
     if stocked:
         print(f'\n【stockedに{len(stocked)}件あります・通常のコピー対象には含まれません】')
         for source, destination in stocked:

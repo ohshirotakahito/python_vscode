@@ -1185,17 +1185,20 @@ class FileOpsPanel(ttk.Frame):
         percent = done / count * 100 if count else 0
         self.progress.stop()
         self.progress.configure(mode='determinate', maximum=100, value=percent)
-        if progress['stage'] == 'samples':
-            self.status.set(f'対象フォルダを一覧中: サンプル {done}/{count}（見つかったフォルダ {progress["files"]:,}）')
+        stage = {'stocked': 'stockedの確認', 'samples': '対象フォルダの一覧'}.get(
+            progress['stage'], '各フォルダのファイル確認')
+        if progress['stage'] == 'stocked':
+            detail = f'フォルダ {done:,}/{count:,} / stocked内 {progress["files"]:,}件'
+        elif progress['stage'] == 'samples':
+            detail = f'サンプル {done}/{count} / 見つかったフォルダ {progress["files"]:,}'
         else:
-            self.status.set(f'ファイルを確認中: フォルダ {done:,}/{count:,}（{percent:.1f}%）'
-                            f' / ファイル {progress["files"]:,}件')
+            detail = f'フォルダ {done:,}/{count:,} / ファイル {progress["files"]:,}件'
+        self.status.set(f'{stage}: {percent:.1f}%（{detail}）')
         text = f'経過: {self.duration(elapsed)}'
         if done and elapsed >= 2 and done < count:
             remaining = elapsed / done * (count - done)
             text += f' / この段階の残り 約{self.duration(remaining)}（{done / elapsed:.1f} フォルダ/秒）'
-        stage = '1/2 対象フォルダの一覧' if progress['stage'] == 'samples' else '2/2 各フォルダのファイル確認'
-        self.timing.set(f'予定づくり {stage} — {text}')
+        self.timing.set(f'予定づくり「{stage}」 {percent:.0f}% — {text}')
 
     def show_copy_progress(self, progress):
         if progress.get('phase') == 'scan':
