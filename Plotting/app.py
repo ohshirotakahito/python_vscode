@@ -33,6 +33,7 @@ import bnal_source as src  # noqa: E402
 from shared import ui_theme  # noqa: E402  (bnal_source がリポジトリ直下を sys.path に追加している)
 
 OUTPUT_DIR = src.PLOTTING_DIR / 'heat_data'
+COUNT_BUTTON_TEXT = 'キャッシュの行数をCSV保存…'
 def estimate_remaining(elapsed, done, total, now):
     """これまでの1 target あたりの時間から、残り時間と終了時刻の目安を文字にする"""
     if done <= 0 or done >= total or elapsed < 2:
@@ -134,6 +135,8 @@ class LoadPanel(ttk.Frame):
                                         command=lambda: self.load_pilot(self.pilot_root))
         self.source_label = ttk.Label(source_bar, text='読込元　実験ファイルDB', style='Muted.TLabel')
         self.source_label.pack(side='left', padx=6)
+        self.count_button = ttk.Button(source_bar, text=COUNT_BUTTON_TEXT, command=self.save_cache_counts)
+        self.count_button.pack(side='right')
 
         top = ttk.Frame(self)
         top.pack(fill='x')
@@ -256,6 +259,52 @@ class LoadPanel(ttk.Frame):
         frame.rowconfigure(0, weight=1)
         frame.columnconfigure(0, weight=1)
         return tree
+
+    # ---------- キャッシュの行数 ----------
+    def save_cache_counts(self):
+        """cache/ にある全サンプル・全 target の行数を CSV に保存する（裏で数える）。"""
+        path = filedialog.asksaveasfilename(
+            parent=self, title='キャッシュの行数をCSV保存', defaultextension='.csv',
+            filetypes=[('CSV', '*.csv')], initialfile=f'{datetime.now():%Y%m%d%H%M%S}_cache_rows.csv')
+        if not path:
+            return
+        self.count_button.configure(state='disabled', text='行数を数えています…')
+        updates = queue.Queue()
+
+        def work():
+            try:
+                out = src.cache_row_counts(progress=lambda done, total: updates.put(('progress', done, total)))
+                out.to_csv(path, index=False, encoding='utf-8-sig')
+                updates.put(('done', out))
+            except Exception as exc:  # 保存失敗も画面に出す
+                updates.put(('error', exc))
+
+        def poll():
+            item = None
+            while not updates.empty():
+                item = updates.get_nowait()
+                if item[0] != 'progress':
+                    break
+            if item is None or item[0] == 'progress':
+                if item is not None:
+                    self.count_button.configure(text=f'行数を数えています {item[1]:,} / {item[2]:,}')
+                self.after(200, poll)
+                return
+            self.count_button.configure(state='normal', text=COUNT_BUTTON_TEXT)
+            if item[0] == 'error':
+                messagebox.showerror('保存できませんでした', str(item[1]), parent=self)
+                return
+            out = item[1]
+            unread = int(out['行数'].isna().sum())
+            messagebox.showinfo(
+                'キャッシュの行数をCSV保存',
+                f'{len(out):,} target（{out[["共有", "プロジェクト", "サンプル"]].drop_duplicates().shape[0]:,} サンプル）'
+                f'・合計 {int(out["行数"].sum()):,} 行を保存しました。'
+                + (f'\n読めないキャッシュが {unread:,} 件あります（備考を見てください）。' if unread else '')
+                + f'\n{path}', parent=self)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, poll)
 
     # ---------- 一覧 ----------
     def reload_db(self):

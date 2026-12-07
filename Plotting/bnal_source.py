@@ -436,12 +436,17 @@ _ARROW_STRINGS = {pa.string(): pd.StringDtype('pyarrow'), pa.large_string(): pd.
 
 def _load_cache(data_path, meta_path):
     """(data, files, 現行形式か)。古い形式もキャッシュだけで読む時のために返す（無い列は空で足す）"""
+    empty = pd.DataFrame(columns=[FILE_COLUMN, *CHANNELS]), {}, True, ''
     if not (data_path.exists() and meta_path.exists()):
-        return pd.DataFrame(columns=[FILE_COLUMN, *CHANNELS]), {}, True, ''
-    meta = json.loads(meta_path.read_text(encoding='utf-8'))
-    # 文字列の列（file・Assigned Base・Direction・ASCII_Q）は pyarrow の文字列型で持つ。
-    # Python の文字列を1行ずつ作らないので約3倍速く読め、メモリも約1/3になる
-    data = pq.read_table(data_path).to_pandas(types_mapper=_ARROW_STRINGS.get)
+        return empty
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        # 文字列の列（file・Assigned Base・Direction・ASCII_Q）は pyarrow の文字列型で持つ。
+        # Python の文字列を1行ずつ作らないので約3倍速く読め、メモリも約1/3になる
+        data = pq.read_table(data_path).to_pandas(types_mapper=_ARROW_STRINGS.get)
+    except (OSError, ValueError, pa.ArrowException):
+        # 壊れたキャッシュ（書き込み途中で止まった等）は無かったことにして、全ファイルを読み直す
+        return empty
     for name in CHANNELS:
         if name not in data:
             data[name] = '' if name in (Q_ASCII, 'Direction') else np.nan
@@ -473,11 +478,21 @@ def compact_frame(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _save_cache(data_path, meta_path, data, files, occurrence, list_kind=''):
+    """一時ファイルに書き終えてから置き換える（途中で止まっても前のキャッシュか新しいキャッシュが残る）"""
     data_path.parent.mkdir(parents=True, exist_ok=True)
-    data.to_parquet(data_path, index=False)
     meta = dict(version=CACHE_VERSION, root=occurrence.root, group=occurrence.group, files=files,
                 list_kind=list_kind)
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
+    data_tmp = data_path.with_name(data_path.name + '.tmp')
+    meta_tmp = meta_path.with_name(meta_path.name + '.tmp')
+    try:
+        data.to_parquet(data_tmp, index=False)
+        meta_tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding='utf-8')
+        meta_path.unlink(missing_ok=True)   # 置き換えの間に止まっても、古い一覧と新しいデータが組にならない
+        os.replace(data_tmp, data_path)
+        os.replace(meta_tmp, meta_path)
+    finally:
+        data_tmp.unlink(missing_ok=True)
+        meta_tmp.unlink(missing_ok=True)
 
 
 def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache_dir=None,
@@ -556,6 +571,52 @@ def cache_info(entry: TargetEntry, occurrence: Occurrence, cache_dir=None) -> tu
     files = meta.get('files', {})
     count = len(files) if occurrence.pilot_files is None else sum(name in files for name in occurrence.pilot_files)
     return count, meta.get('version', 1) == CACHE_VERSION
+
+
+CACHE_COUNT_COLUMNS = ('共有', 'プロジェクト', 'サンプル', 'target', 'ファイル数', '行数', '備考')
+
+
+def cache_row_counts(cache_dir=None, progress=None, cancel=None) -> pd.DataFrame | None:
+    """cache/ にある全 target の行数（共有・プロジェクト・サンプル・target ごと1行）。
+
+    行数は parquet のメタデータから取るので中身は読まない。サーバーにはアクセスしない。
+    progress(done, total): 進捗通知（任意）。cancel() が True を返したら None を返す。
+    """
+    base = Path(cache_dir or CACHE_DIR)
+    paths = sorted(base.rglob('*.parquet')) if base.exists() else []
+    rows = []
+    for i, path in enumerate(paths):
+        if cancel is not None and cancel():
+            return None
+        if progress is not None and i % 50 == 0:
+            progress(i, len(paths))
+        parts = path.relative_to(base).parts
+        if len(parts) < 4:
+            continue
+        notes = []
+        if parts[0] == '.pilot':
+            notes.append('テスト用共有')
+        meta_path = path.with_suffix('.json')
+        group, files = parts[-4], None
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            group, files = meta.get('group') or group, len(meta.get('files', {}))
+            if meta.get('version', 1) != CACHE_VERSION:
+                notes.append('古い形式（Qなし）')
+        except (OSError, ValueError):
+            notes.append('一覧ファイルなし')
+        try:
+            count = pq.ParquetFile(path).metadata.num_rows
+        except Exception:  # 書き込み途中・壊れたファイルでも全体は止めない
+            count = None
+            notes.append('読めません（次の読み込みでサーバーから読み直します）')
+        rows.append((group, parts[-3], parts[-2], path.stem, files, count, '・'.join(notes)))
+    if progress is not None:
+        progress(len(paths), len(paths))
+    out = pd.DataFrame(rows, columns=list(CACHE_COUNT_COLUMNS))
+    for name in ('ファイル数', '行数'):
+        out[name] = out[name].astype('Int64')
+    return out
 
 
 def cache_state(entry: TargetEntry, occurrence: Occurrence, cache_dir=None) -> int | None:
