@@ -115,14 +115,16 @@ class FrameMemo:
     いま選んでいるものだけ覚え、選ばれなくなったら手放す。キャッシュが書き換わったら読み直す。
     """
 
-    def __init__(self, columns=None):
+    def __init__(self, columns=None, make=None):
         self.columns = columns
+        self.make = make          # 読んだ行から作るもの（アセンブリは切り分けた読み）。None は行そのもの
         self.frames: dict[str, tuple] = {}
 
-    def get(self, ident, result: src.LoadResult) -> pd.DataFrame:
+    def get(self, ident, result: src.LoadResult):
         hit = self.frames.get(ident)
         if hit is None or hit[0] != result.stamp:
-            hit = self.frames[ident] = (result.stamp, result.read(self.columns))
+            frame = result.read(self.columns)
+            hit = self.frames[ident] = (result.stamp, frame if self.make is None else self.make(frame))
         return hit[1]
 
     def keep(self, idents):
@@ -1287,7 +1289,7 @@ class AssemblyPanel(ttk.Frame):
         super().__init__(parent, padding=10)
         self.app = app
         self.idents: list[str] = []
-        self.frames = FrameMemo()     # 選んでいる target の全列（読みの組み立てに使う）
+        self.frames = FrameMemo(make=asm.extract)    # 選んでいる target の切り分けた読みと参照配列
         self.sort = tk.StringVar(value=next(iter(asm.SORTS)))
         self.merge = tk.BooleanVar(value=True)
         self.direction = tk.StringVar(value='両方')
@@ -1459,8 +1461,8 @@ class AssemblyPanel(ttk.Frame):
         for ident in chosen:
             result = self.app.datasets[ident]
             label = f'{result.entry.sample} / {result.entry.target}'
-            out.append(asm.build(self.frames.get(ident, result), label, result.entry.target, direction,
-                                 min_length, min_read_q, getattr(result, 'list_kind', '')))
+            out.append(asm.build(None, label, result.entry.target, direction, min_length, min_read_q,
+                                 getattr(result, 'list_kind', ''), extracted=self.frames.get(ident, result)))
         return out
 
     # ---------- 描画 ----------

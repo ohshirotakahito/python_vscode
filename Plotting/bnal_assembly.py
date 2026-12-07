@@ -187,10 +187,26 @@ def reference(df: pd.DataFrame) -> pd.Series:
 
 
 def coverage(reads: pd.DataFrame, positions) -> pd.DataFrame:
-    """位置ごとの読みの数（順方向・逆方向）"""
-    out = pd.DataFrame(0, index=list(positions), columns=[FORWARD, REVERSE])
-    for row in reads.itertuples():
-        out.loc[row.start:row.end, row.direction] += 1
+    """位置ごとの読みの数（順方向・逆方向）。各読みは start〜end の位置を通る"""
+    index = list(positions)
+    out = pd.DataFrame(0, index=index, columns=[FORWARD, REVERSE])
+    if reads.empty or not index:
+        return out
+    pos = np.asarray(index)
+    if not (np.issubdtype(pos.dtype, np.number) and np.all(np.diff(pos) >= 0)):
+        for row in reads.itertuples():     # 位置が昇順でない時（ふつうは無い）は1本ずつ足す
+            out.loc[row.start:row.end, row.direction] += 1
+        return out
+    # 読みの始まりで +1、終わりの次で -1 を置いて足し上げる（数万本でも一瞬）
+    for direction in (FORWARD, REVERSE):
+        chosen = reads[reads['direction'] == direction]
+        lo = np.searchsorted(pos, chosen['start'].to_numpy(), side='left')
+        hi = np.searchsorted(pos, chosen['end'].to_numpy(), side='right')
+        keep = lo < hi
+        steps = np.zeros(len(pos) + 1, dtype=np.int64)
+        np.add.at(steps, lo[keep], 1)
+        np.add.at(steps, hi[keep], -1)
+        out[direction] = np.cumsum(steps[:-1])
     return out
 
 
@@ -305,17 +321,23 @@ class Assembly:
         return text
 
 
+def extract(raw: pd.DataFrame):
+    """(読み, 参照配列)。行数の多い target では時間がかかるので、画面側で覚えて使い回す"""
+    return extract_reads(raw), reference(raw)
+
+
 def build(raw: pd.DataFrame, label, target='', direction='both', min_length=1, min_read_q=0.0,
-          list_kind='') -> Assembly:
-    """min_read_q: 読みの平均Q がこれ未満の読みを除く（q値の無い読みは残す）"""
-    reads = extract_reads(raw)
+          list_kind='', extracted=None) -> Assembly:
+    """min_read_q: 読みの平均Q がこれ未満の読みを除く（q値の無い読みは残す）。
+    extracted: extract(raw) の結果があれば切り分けを省く（raw は使わない）"""
+    reads, ref = extracted if extracted is not None else extract(raw)
     total = len(reads)
     if direction in (FORWARD, REVERSE):
         reads = reads[reads['direction'] == direction]
     reads = reads[reads['length'] >= min_length]
     if min_read_q > 0:
         reads = reads[~(reads['mean_q'] < min_read_q)]
-    return Assembly(label, target, reference(raw), reads.reset_index(drop=True), total, list_kind or '')
+    return Assembly(label, target, ref, reads.reset_index(drop=True), total, list_kind or '')
 
 
 # ============= 図 =============

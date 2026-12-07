@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 import app
+import bnal_assembly as asm
 import bnal_modification as mod
 import bnal_source as src
 
@@ -247,6 +248,42 @@ class PrecountTests(unittest.TestCase):
         with mock.patch.object(src.LoadResult, 'read', side_effect=AssertionError('read')):
             sites = mod.collect_sites([dataset])
         self.assertEqual((sites[0].n_mod, sites[0].n_unmod), (7, 0))
+
+
+class AssemblySpeedTests(unittest.TestCase):
+    """アセンブリ: カバレッジの一括計算と、切り分けた読みの使い回し"""
+
+    @staticmethod
+    def slow_coverage(reads, positions):
+        out = pd.DataFrame(0, index=list(positions), columns=[asm.FORWARD, asm.REVERSE])
+        for row in reads.itertuples():
+            out.loc[row.start:row.end, row.direction] += 1
+        return out
+
+    def test_coverage_matches_counting_each_read(self):
+        rng = np.random.default_rng(1)
+        for _ in range(200):
+            n = int(rng.integers(0, 30))
+            start = rng.integers(-5, 30, n)
+            reads = pd.DataFrame({'start': start, 'end': start + rng.integers(0, 10, n),
+                                  'direction': rng.choice([asm.FORWARD, asm.REVERSE], n)})
+            positions = sorted(set(rng.integers(0, 30, int(rng.integers(1, 25))).tolist()))
+            pd.testing.assert_frame_equal(asm.coverage(reads, positions), self.slow_coverage(reads, positions))
+
+    def test_extracted_reads_are_reused_with_any_filter(self):
+        raw = pd.DataFrame({'file': ['f'] * 6, 'L#': [1] * 6, 'MS_IDX': [0, 1, 2, 3, 4, 5],
+                            'Assigned Base': ['B', 'A', 'C', 'G', 'T', 'B'], 'Relative Averaged Data': [0.1] * 6,
+                            'Q value [x]': [30.0] * 6, 'Direction': ["5'→3'"] * 6})
+        direct = asm.build(raw, 'x', 'seq', min_length=2)
+        reused = asm.build(None, 'x', 'seq', min_length=2, extracted=asm.extract(raw))
+        self.assertEqual(reused.sequence, direct.sequence)
+        self.assertEqual(reused.reads['sequence'].tolist(), direct.reads['sequence'].tolist())
+        made = []
+        memo = app.FrameMemo(make=lambda frame: made.append(1) or asm.extract(frame))
+        result = SimpleNamespace(stamp=1, read=lambda columns: raw)
+        memo.get('x', result)
+        memo.get('x', result)
+        self.assertEqual(len(made), 1)
 
 
 if __name__ == '__main__':
