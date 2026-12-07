@@ -455,13 +455,15 @@ def _load_cache(data_path, meta_path):
 
 _CATEGORY_COLUMNS = (FILE_COLUMN, 'Assigned Base', 'Direction', Q_ASCII)
 _INT32_COLUMNS = ('MS_IDX', 'L#')
+_INT16_COLUMNS = ('MS_IDX',)    # 位置は数百まで
 
 
 def compact_frame(df: pd.DataFrame) -> pd.DataFrame:
     """読み込み済みデータをメモリ上で小さく持つ（キャッシュの形式は変えない）。
 
     種類の少ない文字列の列（ファイル名・塩基・向き・ASCII_Q）は「種類の一覧＋番号」の
-    カテゴリ型に、位置と読み番号は32ビット整数にする。値は変わらず、メモリは約4割になる。
+    カテゴリ型に、位置と読み番号は32ビット整数（位置は収まれば16ビット）に、小数の列は32ビットにする。
+    小数はTDMSでは小数4桁程度なので32ビット（有効7桁）で足りる。メモリは元の約1/4になる。
     """
     for name in _CATEGORY_COLUMNS:
         if name in df and not isinstance(df[name].dtype, pd.CategoricalDtype):
@@ -474,6 +476,14 @@ def compact_frame(df: pd.DataFrame) -> pd.DataFrame:
             col = df[name]
             if col.empty or (col.min() >= np.iinfo(np.int32).min and col.max() <= np.iinfo(np.int32).max):
                 df[name] = col.astype(np.int32)
+    for name in _INT16_COLUMNS:
+        if name in df and pd.api.types.is_integer_dtype(df[name].dtype) and df[name].dtype.itemsize > 2:
+            col = df[name]
+            if col.empty or (col.min() >= np.iinfo(np.int16).min and col.max() <= np.iinfo(np.int16).max):
+                df[name] = col.astype(np.int16)
+    for name in df.columns:
+        if df[name].dtype == np.float64:
+            df[name] = df[name].astype(np.float32)
     return df
 
 

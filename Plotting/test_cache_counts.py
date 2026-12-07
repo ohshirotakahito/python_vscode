@@ -70,5 +70,21 @@ class BrokenCacheTest(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in data.parent.iterdir()), ['T.json', 'T.parquet'])
 
 
+class CompactFrameTest(unittest.TestCase):
+    def test_smaller_types_keep_values(self):
+        df = pd.DataFrame({src.FILE_COLUMN: ['a', 'a', 'b'], 'MS_IDX': [0, 12, 300], 'L#': [0, 1, 70000],
+                           'Relative Averaged Data': [0.1621, 0.35, float('nan')],
+                           src.Q_VALUE: [8.5147, 23.8961, 40.0], 'Base Time length [ms]': [0.3, 0.1, 1.2]})
+        before = df.copy()
+        out = src.compact_frame(df)
+        self.assertEqual(out['MS_IDX'].dtype, 'int16')
+        self.assertEqual(out['L#'].dtype, 'int32')
+        for name in ('Relative Averaged Data', src.Q_VALUE, 'Base Time length [ms]'):
+            self.assertEqual(out[name].dtype, 'float32')
+            pd.testing.assert_series_equal(out[name].astype(float).round(4), before[name], check_names=False)
+        self.assertEqual(out.to_csv(index=False).count('0.1621'), 1)   # CSVでも余計な桁が出ない
+        self.assertTrue((out[src.Q_VALUE] >= 23.8961).iloc[1])          # しきい値ちょうどは変わらず含む
+
+
 if __name__ == '__main__':
     unittest.main()
