@@ -47,14 +47,14 @@ def estimate_remaining(elapsed, done, total, now):
 
 
 LOAD_WORKERS = 2   # TDMS 読込中の一時データが同時に積み上がる件数を抑える
-LOADED_DATA_LIMIT = 512 * 1024**2
 CACHE_FREE_RESERVE = 5 * 1024**3
 WINDOWS_MEMORY_RESERVE = 4 * 1024**3
 
 
-def available_windows_memory():
+def windows_memory():
+    """(搭載メモリ, 利用可能メモリ) のバイト数。Windows 以外や取得失敗は (None, None)"""
     if os.name != 'nt':
-        return None
+        return None, None
 
     class MemoryStatus(ctypes.Structure):
         _fields_ = [('length', ctypes.c_uint32), ('load', ctypes.c_uint32),
@@ -64,8 +64,20 @@ def available_windows_memory():
     status = MemoryStatus()
     status.length = ctypes.sizeof(status)
     if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-        return status.available_physical
-    return None
+        return status.total_physical, status.available_physical
+    return None, None
+
+
+def available_windows_memory():
+    return windows_memory()[1]
+
+
+# 読み込み済みデータの上限: 搭載メモリの1/4（最低512 MiB）。空きメモリ4 GiB未満の停止とは別の歯止め
+LOADED_DATA_LIMIT = max(512 * 1024**2, (windows_memory()[0] or 0) // 4)
+
+
+def fmt_bytes(value):
+    return f'{value / 1024**3:.1f} GiB' if value >= 1024**3 else f'{value / 1024**2:.0f} MiB'
 
 
 def windows_memory_low():
@@ -151,7 +163,7 @@ class LoadPanel(ttk.Frame):
         # 共有を左端に置くため階層列（#0, 常に左端固定）は使わず、開閉は ▶/▼ で示す
         self.candidates = self.make_tree(upper, CANDIDATE_COLUMNS, CANDIDATE_TITLES, show='headings',
                                          widths=dict(group=130, name=300, tdms=75, cache=75, others=160))
-        self.candidates.configure(height=18)
+        self.candidates.configure(height=15)
         self.candidates.column('name', stretch=True)
         self.candidates.bind('<<TreeviewOpen>>', self.on_open_close)
         self.candidates.bind('<<TreeviewClose>>', self.on_open_close)
@@ -179,7 +191,7 @@ class LoadPanel(ttk.Frame):
         top_panes.add(planned, weight=2)
         self.planned = self.make_tree(planned, ('group', 'name', 'tdms'), CANDIDATE_TITLES[:3],
                                       show='headings', widths=dict(group=130, name=300, tdms=65))
-        self.planned.configure(height=18)
+        self.planned.configure(height=15)
         self.planned.column('name', stretch=True)
         controls = ttk.Frame(planned)
         controls.pack(fill='x', pady=(6, 0))
@@ -210,7 +222,7 @@ class LoadPanel(ttk.Frame):
         self.loaded = self.make_tree(lower, LOADED_COLUMNS, LOADED_TITLES, show='headings',
                                      widths=dict(group=150, experiment=170, sample=110, target=200, files=90,
                                                  rows=90, missing=80, source=150, note=300))
-        self.loaded.configure(height=6)
+        self.loaded.configure(height=9)
         self.loaded.tag_configure('warn', background=ui_theme.row('warning', 0.2))
         buttons = ttk.Frame(lower)
         buttons.pack(fill='x', pady=(6, 0))
@@ -713,7 +725,7 @@ class LoadPanel(ttk.Frame):
                 previous_bytes = int(previous.data.memory_usage(index=True, deep=True).sum()) if previous else 0
                 next_size = retained - previous_bytes + int(result.data.memory_usage(index=True, deep=True).sum())
                 if next_size > LOADED_DATA_LIMIT:
-                    self.load_pause = '読み込み済みデータの上限（512 MiB）で停止しました。下の一覧からデータを外して再開できます。'
+                    self.load_pause = f'読み込み済みデータの上限（{fmt_bytes(LOADED_DATA_LIMIT)}）で停止しました。下の一覧からデータを外して再開できます。'
                     self.enqueue(ident, result.entry, result.occurrence)
                     continue
                 retained = next_size

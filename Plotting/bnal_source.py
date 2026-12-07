@@ -448,6 +448,30 @@ def _load_cache(data_path, meta_path):
     return data, meta.get('files', {}), meta.get('version', 1) == CACHE_VERSION, meta.get('list_kind', '')
 
 
+_CATEGORY_COLUMNS = (FILE_COLUMN, 'Assigned Base', 'Direction', Q_ASCII)
+_INT32_COLUMNS = ('MS_IDX', 'L#')
+
+
+def compact_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """読み込み済みデータをメモリ上で小さく持つ（キャッシュの形式は変えない）。
+
+    種類の少ない文字列の列（ファイル名・塩基・向き・ASCII_Q）は「種類の一覧＋番号」の
+    カテゴリ型に、位置と読み番号は32ビット整数にする。値は変わらず、メモリは約4割になる。
+    """
+    for name in _CATEGORY_COLUMNS:
+        if name in df and not isinstance(df[name].dtype, pd.CategoricalDtype):
+            values = pd.Categorical(df[name].to_numpy(dtype=object, na_value=None))
+            if '' not in values.categories:     # fillna('') をそのまま使えるように
+                values = values.add_categories([''])
+            df[name] = values
+    for name in _INT32_COLUMNS:
+        if name in df and pd.api.types.is_integer_dtype(df[name].dtype) and df[name].dtype.itemsize > 4:
+            col = df[name]
+            if col.empty or (col.min() >= np.iinfo(np.int32).min and col.max() <= np.iinfo(np.int32).max):
+                df[name] = col.astype(np.int32)
+    return df
+
+
 def _save_cache(data_path, meta_path, data, files, occurrence, list_kind=''):
     data_path.parent.mkdir(parents=True, exist_ok=True)
     data.to_parquet(data_path, index=False)
@@ -473,6 +497,7 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
 
     if offline:
         result.files_total = result.files_cached = len(cached_files)
+        result.data = compact_frame(cached.copy() if occurrence.pilot_files is not None else cached)
         return result
     if not current_format:     # 古い形式（q値なし）は全ファイルを読み直す
         cached, cached_files = cached.iloc[0:0], {}
@@ -515,6 +540,7 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
                    else pd.DataFrame(columns=[FILE_COLUMN, *CHANNELS]))
     if todo or set(cached_files) != set(files) or result.list_kind != cached_kind:
         _save_cache(data_path, meta_path, result.data, files, occurrence, result.list_kind)
+    result.data = compact_frame(result.data)
     return result
 
 

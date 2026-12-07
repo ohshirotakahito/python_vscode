@@ -101,6 +101,7 @@ def site_rows(df: pd.DataFrame, position, min_q=0.0):
 def _major(series):
     # 行ごとに文字列化すると数百万行で遅いので、値ごとに数えてから整える
     counts = series.dropna().value_counts(sort=False)
+    counts = counts[counts > 0]     # カテゴリ型は出てこない値も 0 件で返すので除く
     if counts.empty:
         return ''
     counts.index = counts.index.astype(str).str.strip()
@@ -113,7 +114,8 @@ def per_chunk(rows):
     if rows.empty or 'file' not in rows:
         return pd.Series(dtype=float)
     counts = rows['file'].value_counts(sort=False)
-    counts.index = counts.index.map(chunk_of)
+    counts = counts[counts > 0]     # カテゴリ型は出てこないファイルも 0 件で返すので除く
+    counts.index = pd.Index(counts.index.astype(object)).map(chunk_of)
     return counts.groupby(level=0).sum()
 
 
