@@ -142,14 +142,16 @@ class LoadPanel(ttk.Frame):
         panes = ttk.Panedwindow(self, orient='vertical')
         panes.pack(fill='both', expand=True, pady=(8, 0))
 
-        # 上段: DBの BNAL@ 一覧
-        upper = ttk.Labelframe(panes, text='① 読み込む target を選択（サンプル行を選ぶと配下の target 全部。Ctrl / Shift で複数可）',
+        # 上段: ① DBの BNAL@ 一覧 と ② 読み込み予定 を横に並べる
+        top_panes = ttk.Panedwindow(panes, orient='horizontal')
+        panes.add(top_panes, weight=3)
+        upper = ttk.Labelframe(top_panes, text='① 読み込む target を選択（サンプル行で配下の target 全部。Ctrl / Shift で複数可）',
                                padding=6)
-        panes.add(upper, weight=3)
+        top_panes.add(upper, weight=3)
         # 共有を左端に置くため階層列（#0, 常に左端固定）は使わず、開閉は ▶/▼ で示す
         self.candidates = self.make_tree(upper, CANDIDATE_COLUMNS, CANDIDATE_TITLES, show='headings',
-                                         widths=dict(group=170, name=420, tdms=110, cache=110, others=320))
-        self.candidates.configure(height=7)
+                                         widths=dict(group=130, name=300, tdms=75, cache=75, others=160))
+        self.candidates.configure(height=18)
         self.candidates.column('name', stretch=True)
         self.candidates.bind('<<TreeviewOpen>>', self.on_open_close)
         self.candidates.bind('<<TreeviewClose>>', self.on_open_close)
@@ -158,10 +160,11 @@ class LoadPanel(ttk.Frame):
         self.candidates.tag_configure('old_cache', background=ui_theme.row('warning', 0.12))
         self.candidates.bind('<Button-3>', self.share_menu)
         self.candidates.bind('<Double-1>', self.share_menu)
-        ttk.Label(upper, style='Muted.TLabel',
+        hint = ttk.Label(upper, style='Muted.TLabel', wraplength=760, justify='left',
                   text='同じ target が複数の共有にある場合は TDMS 数の多い共有を既定にしています。'
                        '右クリック／ダブルクリックで読込元の共有を変更できます（共有を絞り込むとその共有から読みます）。'
-                       'サンプル行はダブルクリックで開閉。').pack(anchor='w', pady=(4, 0))
+                       'サンプル行はダブルクリックで開閉。')
+        hint.pack(anchor='w', pady=(4, 0))
 
         actions = ttk.Frame(upper)
         actions.pack(fill='x', pady=(6, 0))
@@ -171,11 +174,12 @@ class LoadPanel(ttk.Frame):
                    command=self.select_across_samples).pack(side='left', padx=(6, 0))
         ttk.Button(actions, text='別のサンプルから選択…',
                    command=self.select_other_samples).pack(side='left', padx=(6, 0))
-        planned = ttk.Labelframe(panes, text='② 読み込み予定', padding=6)
-        panes.add(planned, weight=2)
+        self.keep_below(self.candidates, actions, hint)
+        planned = ttk.Labelframe(top_panes, text='② 読み込み予定', padding=6)
+        top_panes.add(planned, weight=2)
         self.planned = self.make_tree(planned, ('group', 'name', 'tdms'), CANDIDATE_TITLES[:3],
-                                      show='headings', widths=dict(group=170, name=420, tdms=110))
-        self.planned.configure(height=4)
+                                      show='headings', widths=dict(group=130, name=300, tdms=65))
+        self.planned.configure(height=18)
         self.planned.column('name', stretch=True)
         controls = ttk.Frame(planned)
         controls.pack(fill='x', pady=(6, 0))
@@ -184,22 +188,25 @@ class LoadPanel(ttk.Frame):
         self.load_button.pack(side='left')
         self.cancel_button = ttk.Button(controls, text='中止', command=self.cancel_flag.set, state='disabled')
         self.cancel_button.pack(side='left', padx=6)
-        ttk.Button(controls, text='選択を予定から外す', command=self.remove_pending).pack(side='left')
-        ttk.Button(controls, text='予定をすべて外す', command=self.clear_pending).pack(side='left', padx=6)
-        self.planned.bind('<Delete>', lambda event: self.remove_pending())
         self.offline_button = ttk.Checkbutton(controls, text='キャッシュだけで読む', variable=self.offline)
         self.offline_button.pack(side='left', padx=6)
         self.pending_count = ttk.Label(controls, text='待機 0 target', style='Muted.TLabel')
         self.pending_count.pack(side='left', padx=6)
+        edit_row = ttk.Frame(planned)
+        edit_row.pack(fill='x', pady=(4, 0))
+        ttk.Button(edit_row, text='選択を予定から外す', command=self.remove_pending).pack(side='left')
+        ttk.Button(edit_row, text='予定をすべて外す', command=self.clear_pending).pack(side='left', padx=6)
+        self.planned.bind('<Delete>', lambda event: self.remove_pending())
         progress_row = ttk.Frame(planned)
         progress_row.pack(fill='x', pady=(4, 0))
         self.progress = ttk.Progressbar(progress_row, mode='determinate', length=200)
         self.progress.pack(side='right')
         ttk.Label(progress_row, textvariable=self.status, style='Muted.TLabel').pack(side='left')
+        self.keep_below(self.planned, progress_row, edit_row, controls)
 
         # 下段: 読み込み済み
         lower = ttk.Labelframe(panes, text='③ 読み込み済みデータ', padding=6)
-        panes.add(lower, weight=2)
+        panes.add(lower, weight=1)
         self.loaded = self.make_tree(lower, LOADED_COLUMNS, LOADED_TITLES, show='headings',
                                      widths=dict(group=150, experiment=170, sample=110, target=200, files=90,
                                                  rows=90, missing=80, source=150, note=300))
@@ -212,6 +219,13 @@ class LoadPanel(ttk.Frame):
         ttk.Button(buttons, text='別のサンプルから選択…',
                    command=lambda: self.select_other_samples(loaded=True)).pack(side='left')
         ttk.Label(buttons, style='Muted.TLabel', text=f'キャッシュ: {src.CACHE_DIR}').pack(side='right')
+        self.keep_below(self.loaded, buttons)
+
+    @staticmethod
+    def keep_below(tree, *rows):
+        """Pack rows (bottom-most first) before the tree so a short window shrinks the list, not the buttons."""
+        for row in rows:
+            row.pack_configure(side='bottom', before=tree.master)
 
     def make_tree(self, parent, columns, titles, show, widths):
         frame = ttk.Frame(parent)
