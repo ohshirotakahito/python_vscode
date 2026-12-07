@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """配列アセンブリ（BNALプロット）: 実験ファイルDBの BNAL@ 一覧から target を選び、TDMS（LAP Table）を読み込んで可視化する。
 
-一覧は DB または選んだテスト用共有の結果一覧を参照する。読み込みはスレッド1本で順番に行う
-（サーバー負荷を軽く保つため）。読んだ内容は cache/ に保存し、次回は差分だけ読む。
+一覧は DB または選んだテスト用共有の結果一覧を参照する。読んだ内容は cache/ に保存し、
+次回は差分だけ読む。
 """
 from __future__ import annotations
 
+import ctypes
 import math
 import os
 import queue
+import shutil
 import threading
 import tkinter as tk
 from collections import deque
@@ -44,14 +46,43 @@ def estimate_remaining(elapsed, done, total, now):
     return f' 残り {left}・{now + timedelta(seconds=remaining):%H:%M}ごろ終了'
 
 
-LOAD_WORKERS = 4   # 同時に読む target 数（サーバーへの一覧取得の待ち時間を重ねる。増やしすぎるとサーバーに負担）
+LOAD_WORKERS = 2   # TDMS 読込中の一時データが同時に積み上がる件数を抑える
+LOADED_DATA_LIMIT = 512 * 1024**2
+CACHE_FREE_RESERVE = 5 * 1024**3
+WINDOWS_MEMORY_RESERVE = 4 * 1024**3
+
+
+def available_windows_memory():
+    if os.name != 'nt':
+        return None
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [('length', ctypes.c_uint32), ('load', ctypes.c_uint32),
+                    ('total_physical', ctypes.c_uint64), ('available_physical', ctypes.c_uint64),
+                    ('remaining_fields', ctypes.c_uint64 * 5)]
+
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.available_physical
+    return None
+
+
+def windows_memory_low():
+    available = available_windows_memory()
+    return available is not None and available < WINDOWS_MEMORY_RESERVE
+
+
+class WindowsMemoryPressure(Exception):
+    pass
+
 
 ACCENT = ui_theme.PLOTTING
 CANDIDATE_COLUMNS = ('group', 'name', 'tdms', 'cache', 'others')
 CANDIDATE_TITLES = ('共有（読込元）', 'プロジェクト / サンプル / target', 'TDMS数', 'キャッシュ', 'ほかの共有')
 ALL_SHARES = 'すべて'
 LOADED_COLUMNS = ('group', 'experiment', 'sample', 'target', 'files', 'rows', 'missing', 'source', 'note')
-LOADED_TITLES = ('共有', '実験名', 'サンプル名', 'target', 'ファイル数', '行数', '値なし行', '読込元', '備考')
+LOADED_TITLES = ('共有', 'プロジェクト', 'サンプル', 'target', 'ファイル数', '行数', '値なし行', '読込元', '備考')
 
 
 def fmt_count(value):
@@ -68,6 +99,10 @@ class LoadPanel(ttk.Frame):
         self.queue: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
         self.cancel_flag = threading.Event()
+        self.memory_pause = threading.Event()
+        self.pending_jobs = {}
+        self.batch_jobs = {}
+        self.load_pause = ''
 
         self.filter_text = tk.StringVar()
         self.share_filter = tk.StringVar(value=ALL_SHARES)
@@ -114,6 +149,7 @@ class LoadPanel(ttk.Frame):
         # 共有を左端に置くため階層列（#0, 常に左端固定）は使わず、開閉は ▶/▼ で示す
         self.candidates = self.make_tree(upper, CANDIDATE_COLUMNS, CANDIDATE_TITLES, show='headings',
                                          widths=dict(group=170, name=420, tdms=110, cache=110, others=320))
+        self.candidates.configure(height=7)
         self.candidates.column('name', stretch=True)
         self.candidates.bind('<<TreeviewOpen>>', self.on_open_close)
         self.candidates.bind('<<TreeviewClose>>', self.on_open_close)
@@ -129,27 +165,45 @@ class LoadPanel(ttk.Frame):
 
         actions = ttk.Frame(upper)
         actions.pack(fill='x', pady=(6, 0))
-        self.load_button = ttk.Button(actions, text='選択を読み込む', style='Execute.TButton', command=self.start_load)
-        self.load_button.pack(side='left')
-        self.cancel_button = ttk.Button(actions, text='中止', command=self.cancel_flag.set, state='disabled')
-        self.cancel_button.pack(side='left', padx=6)
+        ttk.Button(actions, text='選択を予定に追加', command=self.add_pending).pack(side='left')
         ttk.Button(actions, text='同じ配列グループを選択', command=self.select_sequence_group).pack(side='left', padx=(10, 0))
         ttk.Button(actions, text='同じ実験の全サンプルから選択',
                    command=self.select_across_samples).pack(side='left', padx=(6, 0))
         ttk.Button(actions, text='別のサンプルから選択…',
                    command=self.select_other_samples).pack(side='left', padx=(6, 0))
-        ttk.Checkbutton(actions, text='キャッシュだけで読む（サーバーにアクセスしない）',
-                        variable=self.offline).pack(side='left', padx=10)
-        self.progress = ttk.Progressbar(actions, mode='determinate', length=260)
+        planned = ttk.Labelframe(panes, text='② 読み込み予定', padding=6)
+        panes.add(planned, weight=2)
+        self.planned = self.make_tree(planned, ('group', 'name', 'tdms'), CANDIDATE_TITLES[:3],
+                                      show='headings', widths=dict(group=170, name=420, tdms=110))
+        self.planned.configure(height=4)
+        self.planned.column('name', stretch=True)
+        controls = ttk.Frame(planned)
+        controls.pack(fill='x', pady=(6, 0))
+        self.load_button = ttk.Button(controls, text='予定を読み込む', style='Execute.TButton',
+                                      command=self.start_load, state='disabled')
+        self.load_button.pack(side='left')
+        self.cancel_button = ttk.Button(controls, text='中止', command=self.cancel_flag.set, state='disabled')
+        self.cancel_button.pack(side='left', padx=6)
+        ttk.Button(controls, text='選択を予定から外す', command=self.remove_pending).pack(side='left')
+        ttk.Button(controls, text='予定をすべて外す', command=self.clear_pending).pack(side='left', padx=6)
+        self.planned.bind('<Delete>', lambda event: self.remove_pending())
+        self.offline_button = ttk.Checkbutton(controls, text='キャッシュだけで読む', variable=self.offline)
+        self.offline_button.pack(side='left', padx=6)
+        self.pending_count = ttk.Label(controls, text='待機 0 target', style='Muted.TLabel')
+        self.pending_count.pack(side='left', padx=6)
+        progress_row = ttk.Frame(planned)
+        progress_row.pack(fill='x', pady=(4, 0))
+        self.progress = ttk.Progressbar(progress_row, mode='determinate', length=200)
         self.progress.pack(side='right')
-        ttk.Label(actions, textvariable=self.status, style='Muted.TLabel').pack(side='right', padx=10)
+        ttk.Label(progress_row, textvariable=self.status, style='Muted.TLabel').pack(side='left')
 
         # 下段: 読み込み済み
-        lower = ttk.Labelframe(panes, text='② 読み込み済みデータ', padding=6)
+        lower = ttk.Labelframe(panes, text='③ 読み込み済みデータ', padding=6)
         panes.add(lower, weight=2)
         self.loaded = self.make_tree(lower, LOADED_COLUMNS, LOADED_TITLES, show='headings',
                                      widths=dict(group=150, experiment=170, sample=110, target=200, files=90,
                                                  rows=90, missing=80, source=150, note=300))
+        self.loaded.configure(height=6)
         self.loaded.tag_configure('warn', background=ui_theme.row('warning', 0.2))
         buttons = ttk.Frame(lower)
         buttons.pack(fill='x', pady=(6, 0))
@@ -212,10 +266,14 @@ class LoadPanel(ttk.Frame):
 
     def set_source(self, entries, pilot_root=''):
         changed_source = self.pilot_root != pilot_root
-        if changed_source and self.app.datasets:
+        if changed_source and self.worker is not None:
+            messagebox.showinfo('読込元の切り替え', '読み込みを中止してから読込元を切り替えてください。', parent=self)
+            return
+        if changed_source and (self.app.datasets or self.pending_jobs):
             if not messagebox.askyesno('読込元の切り替え',
-                                       '読み込み済みデータを一覧から外して、読込元を切り替えますか？', parent=self):
+                                       '読み込み予定と読み込み済みデータを一覧から外して、読込元を切り替えますか？', parent=self):
                 return
+            self.clear_pending()
             self.remove_all()
         self.pilot_root = pilot_root
         if pilot_root:
@@ -483,51 +541,110 @@ class LoadPanel(ttk.Frame):
         self.status.set(f'{samples} サンプルから {len(picked)} target を選択しました')
 
     # ---------- 読み込み ----------
-    def start_load(self):
-        if self.worker is not None:
-            return
+    def add_pending(self):
         keys = self.selected_keys()
         if not keys:
-            messagebox.showinfo('読み込み', '上の一覧から target（または実験・サンプル行）を選んでください。', parent=self)
+            messagebox.showinfo('読み込み予定', '上の一覧からサンプルまたは target を選んでください。', parent=self)
             return
-        jobs = [(self.entries[k], self.entries[k].occurrence(self.choice[k])) for k in keys]
-        offline = self.offline.get()
-        if offline:
-            missing = [e.target for e, o in jobs if src.cache_state(e, o) is None]
-            if missing:
-                messagebox.showwarning('キャッシュなし', 'キャッシュが無いため読み込めない target があります（スキップします）:\n'
-                                       + '\n'.join(missing[:20]) + ('\n…' if len(missing) > 20 else ''), parent=self)
-                jobs = [(e, o) for e, o in jobs if src.cache_state(e, o) is not None]
-                if not jobs:
-                    return
-        total_tdms = sum(o.tdms or 0 for _, o in jobs)
-        if not offline and len(jobs) > 20:
-            if not messagebox.askyesno('読み込み', f'{len(jobs)} target（TDMS 約{total_tdms:,}件）を読み込みます。'
-                                       '\nキャッシュ済みのファイルはサーバーから読み直しません。続けますか？', parent=self):
-                return
+        for key in keys:
+            entry = self.entries[key]
+            occurrence = entry.occurrence(self.choice[key])
+            ident = self.app.ident_for(entry, occurrence)
+            if ident not in self.batch_jobs:
+                self.enqueue(ident, entry, occurrence)
+        self.update_pending_count()
+
+    def enqueue(self, ident, entry, occurrence):
+        if ident not in self.pending_jobs:
+            self.pending_jobs[ident] = (entry, occurrence)
+            self.planned.insert('', 'end', iid=ident,
+                                values=(occurrence.group, ' / '.join(entry.key), fmt_count(occurrence.tdms)))
+
+    def remove_pending(self, ids=None):
+        for ident in self.planned.selection() if ids is None else ids:
+            self.pending_jobs.pop(ident)
+            self.planned.delete(ident)
+        self.update_pending_count()
+
+    def clear_pending(self):
+        self.remove_pending(self.planned.get_children())
+
+    def update_pending_count(self):
+        self.pending_count.configure(text=f'待機 {len(self.pending_jobs):,} target')
+        self.load_button.configure(state='normal' if self.pending_jobs and self.worker is None else 'disabled')
+
+    def start_load(self):
+        if self.worker is not None or not self.pending_jobs:
+            return
         self.cancel_flag.clear()
-        self.load_button.configure(state='disabled')
+        self.memory_pause.clear()
+        self.load_pause = ''
+        self._load_offline = self.offline.get()
+        self.offline_button.state(['disabled'])
         self.cancel_button.configure(state='normal')
-        self.progress.configure(maximum=len(jobs), value=0)
+        self.progress.configure(maximum=len(self.pending_jobs), value=0)
         self._load_started = time.monotonic()
         self._load_done = 0
-        self._load_total = len(jobs)
-        self.status.set(f'0%（0 / {len(jobs):,} target）読み込みを開始しています…')
-        self.worker = threading.Thread(target=self.run_jobs, args=(jobs, offline), daemon=True)
+        self._errors = []
+        self.start_batch()
+
+    def loaded_bytes(self):
+        return sum(int(result.data.memory_usage(index=True, deep=True).sum())
+                   for result in self.app.datasets.values())
+
+    def start_batch(self):
+        if self.memory_pause.is_set() or (self.pending_jobs and not self.cancel_flag.is_set() and windows_memory_low()):
+            self.load_pause = 'Windowsの利用可能メモリが4 GiB未満のため停止しました。空きメモリを確保して再開できます。'
+        if self.pending_jobs and not self.cancel_flag.is_set() and not self.load_pause:
+            if self.loaded_bytes() >= LOADED_DATA_LIMIT:
+                self.load_pause = '読み込み済みデータが上限に達しました。下の一覧からデータを外して再開できます。'
+            elif not self._load_offline:
+                cache_volume = src.CACHE_DIR if src.CACHE_DIR.exists() else src.CACHE_DIR.parent
+                try:
+                    if shutil.disk_usage(cache_volume).free < CACHE_FREE_RESERVE:
+                        self.load_pause = 'キャッシュ先の空き容量が5 GiB未満です。空き容量を確保して再開してください。'
+                except OSError as exc:
+                    self.load_pause = f'キャッシュ先の空き容量を確認できません。{exc}'
+        if self.cancel_flag.is_set() or self.load_pause or not self.pending_jobs:
+            self.finish(self._errors)
+            return
+        ids = self.planned.get_children()[:LOAD_WORKERS]
+        self.batch_jobs = {ident: self.pending_jobs[ident] for ident in ids}
+        self._batch_start = self._load_done
+        self.worker = threading.Thread(target=self.run_jobs,
+                                       args=(list(self.batch_jobs.values()), self._load_offline, self.memory_pause),
+                                       daemon=True)
+        self.remove_pending(ids)
+        self.status.set(self.progress_text())
         self.worker.start()
         self.after(100, self.poll)
 
-    def run_jobs(self, jobs, offline):
+    def run_jobs(self, jobs, offline, memory_pause=None):
         """ワーカースレッド: target を LOAD_WORKERS 件ずつ同時に読む（Tk には queue 経由でだけ触れる）。
 
         1件ごとにサーバーへファイル一覧を問い合わせる待ち時間を重ねて短くする。
         結果は選んだ順に渡す（先に終わったものは前の target が終わるまで待たせる）。
         """
-        def load(index, entry, occ):
+        def should_stop():
+            if memory_pause is not None:
+                if windows_memory_low():
+                    memory_pause.set()
+                if memory_pause.is_set():
+                    raise WindowsMemoryPressure
+            return self.cancel_flag.is_set()
+
+        def load(entry, occ):
             def progress(done, total, name):
+                should_stop()
                 self.queue.put(('progress', None,
-                                f'[{index + 1}/{len(jobs)}] {entry.sample} / {entry.target}  {done}/{total} ファイル'))
-            return src.load_target(entry, occ, offline=offline, progress=progress, cancel=self.cancel_flag.is_set)
+                                f'{entry.sample} / {entry.target}  {done}/{total} ファイル'))
+            if should_stop():
+                return None
+            if offline and src.cache_state(entry, occ) is None:
+                raise FileNotFoundError('キャッシュがありません。')
+            result = src.load_target(entry, occ, offline=offline, progress=progress, cancel=should_stop)
+            should_stop()
+            return result
 
         with ThreadPoolExecutor(max_workers=LOAD_WORKERS) as pool:
             pending = deque()
@@ -538,19 +655,22 @@ class LoadPanel(ttk.Frame):
                     if item is None:
                         break
                     index, (entry, occ) = item
-                    pending.append((index, entry, occ, pool.submit(load, index, entry, occ)))
+                    pending.append((index, entry, occ, pool.submit(load, entry, occ)))
                 if not pending:
                     break
                 index, entry, occ, future = pending.popleft()
                 try:
-                    self.queue.put(('result', future.result(), None))
+                    result = future.result()
+                    if result is not None:
+                        self.queue.put(('result', result, None))
+                except WindowsMemoryPressure:
+                    pass
                 except Exception as exc:
                     self.queue.put(('error', f'{occ.group} / {entry.sample} / {entry.target}', str(exc)))
                 self.queue.put(('progress', index + 1, ''))
         self.queue.put(('done', None, None))
 
     def poll(self):
-        errors = getattr(self, '_errors', [])
         results = []    # 届いた結果はまとめて渡す（1件ごとに全タブの一覧を作り直さない）
         done = False
         try:
@@ -558,33 +678,53 @@ class LoadPanel(ttk.Frame):
                 kind, a, b = self.queue.get_nowait()
                 if kind == 'progress':
                     if a is not None:
-                        self.progress.configure(value=a)
-                        self._load_done = a
+                        self._load_done = self._batch_start + a
                     if b:
                         self._load_detail = b
-                    self.status.set(self.progress_text())
                 elif kind == 'result':
                     results.append(a)
                 elif kind == 'error':
-                    errors.append(f'{a}: {b}')
+                    self._errors.append(f'{a}: {b}')
                 elif kind == 'done':
                     done = True
                     break
         except queue.Empty:
             pass
-        if results:
-            self.app.add_datasets(results)
+        if results and not self.memory_pause.is_set():
+            retained = self.loaded_bytes()
+            accepted = []
             for result in results:
+                ident = self.app.ident(result)
+                previous = self.app.datasets.get(ident)
+                previous_bytes = int(previous.data.memory_usage(index=True, deep=True).sum()) if previous else 0
+                next_size = retained - previous_bytes + int(result.data.memory_usage(index=True, deep=True).sum())
+                if next_size > LOADED_DATA_LIMIT:
+                    self.load_pause = '読み込み済みデータの上限（512 MiB）で停止しました。下の一覧からデータを外して再開できます。'
+                    self.enqueue(ident, result.entry, result.occurrence)
+                    continue
+                retained = next_size
+                accepted.append(result)
+            if accepted:
+                self.app.add_datasets(accepted)
+            self.update_pending_count()
+            for result in accepted:
                 self.update_candidate(result.entry.key)
         if done:
-            self.finish(errors)
+            dispatched = 0 if self.memory_pause.is_set() else self._load_done - self._batch_start
+            for ident, (entry, occurrence) in list(self.batch_jobs.items())[dispatched:]:
+                self.enqueue(ident, entry, occurrence)
+            self.batch_jobs.clear()
+            self._load_detail = ''
+            self.start_batch()
             return
-        self._errors = errors
+        self.status.set(self.progress_text())
         self.after(100, self.poll)
 
     def progress_text(self):
         """「45%（900 / 2,000 target）残り 約3分・14:32ごろ終了 ｜ 読み込み中の target」"""
-        done, total = self._load_done, self._load_total
+        done = self._load_done
+        total = self._batch_start + len(self.batch_jobs) + len(self.pending_jobs)
+        self.progress.configure(maximum=max(total, 1), value=done)
         text = f'{done / total:.0%}（{done:,} / {total:,} target）' if total else ''
         text += estimate_remaining(time.monotonic() - self._load_started, done, total, datetime.now())
         detail = getattr(self, '_load_detail', '')
@@ -593,13 +733,14 @@ class LoadPanel(ttk.Frame):
     def finish(self, errors):
         self._errors = []
         self.worker = None
-        self.load_button.configure(state='normal')
+        self.update_pending_count()
+        self.offline_button.state(['!disabled'])
         self.cancel_button.configure(state='disabled')
         minutes, seconds = divmod(round(time.monotonic() - self._load_started), 60)
         took = f'{minutes}分{seconds}秒' if minutes else f'{seconds}秒'
         self._load_detail = ''
-        self.status.set(f'中止しました（{took}）' if self.cancel_flag.is_set()
-                        else f'読み込み完了（{len(self.app.datasets):,} target 読込済み・所要 {took}）')
+        self.status.set(self.load_pause or (f'中止しました（{took}）' if self.cancel_flag.is_set()
+                        else f'読み込み完了（{len(self.app.datasets):,} target 読込済み・所要 {took}）'))
         if errors:
             messagebox.showerror('読み込みエラー', '\n'.join(errors[:20]), parent=self)
 
@@ -1687,8 +1828,12 @@ class App:
         root.protocol('WM_DELETE_WINDOW', self.close)
 
     @staticmethod
+    def ident_for(entry, occurrence):
+        return '\x1e'.join((occurrence.group, *entry.key))
+
+    @staticmethod
     def ident(result: src.LoadResult):
-        return '\x1e'.join((result.occurrence.group, *result.entry.key))
+        return App.ident_for(result.entry, result.occurrence)
 
     def add_dataset(self, result: src.LoadResult):
         self.add_datasets([result])

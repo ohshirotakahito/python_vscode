@@ -51,6 +51,25 @@ class RunJobsTests(TestCase):
         self.assertEqual(bar, list(range(1, len(delays) + 1)))
         self.assertEqual(items[-1][0], 'done')
 
+    def test_memory_pressure_interrupts_read_without_reporting_an_error(self):
+        pressure = threading.Event()
+        pause = threading.Event()
+        panel = SimpleNamespace(queue=queue.Queue(), cancel_flag=threading.Event())
+        entry = SimpleNamespace(sample='S', target='t')
+        occurrence = SimpleNamespace(group='G')
+
+        def fake_load(entry, occurrence, *, offline, progress, cancel):
+            pressure.set()
+            cancel()
+            self.fail('The current read should stop before processing the next file')
+
+        with mock.patch.object(app, 'windows_memory_low', pressure.is_set), \
+             mock.patch.object(app.src, 'load_target', fake_load):
+            app.LoadPanel.run_jobs(panel, [(entry, occurrence)], False, pause)
+
+        self.assertTrue(pause.is_set())
+        self.assertEqual([item[0] for item in panel.queue.queue], ['progress', 'done'])
+
 
 class EstimateTests(TestCase):
     def test_remaining_time_and_finish_clock(self):
