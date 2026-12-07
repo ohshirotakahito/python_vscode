@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import math
 import os
 import queue
@@ -17,6 +18,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import pandas as pd
@@ -34,6 +36,36 @@ from shared import ui_theme  # noqa: E402  (bnal_source がリポジトリ直下
 
 OUTPUT_DIR = src.PLOTTING_DIR / 'heat_data'
 COUNT_BUTTON_TEXT = 'キャッシュの行数をCSV保存…'
+# 読み込み予定（読み込み途中を含む）。次に起動した時に「再開」か「削除して新しく始める」を選ぶ
+QUEUE_FILE = src.CACHE_DIR / '.load_queue.json'
+
+
+def save_load_queue(items, pilot_root='', offline=False, path=None):
+    """items: [(共有, (プロジェクト, サンプル, target)), ...]。空ならファイルを消す"""
+    path = Path(path or QUEUE_FILE)
+    if not items:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = dict(pilot_root=pilot_root, offline=bool(offline),
+                saved=f'{datetime.now():%Y-%m-%d %H:%M}',
+                items=[dict(group=group, key=list(key)) for group, key in items])
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def read_load_queue(path=None):
+    """保存された読み込み予定（無い・読めない時は None）"""
+    try:
+        data = json.loads(Path(path or QUEUE_FILE).read_text(encoding='utf-8'))
+        items = [(str(item['group']), tuple(map(str, item['key']))) for item in data['items']]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not items:
+        return None
+    return dict(pilot_root=str(data.get('pilot_root') or ''), offline=bool(data.get('offline')),
+                saved=str(data.get('saved') or ''), items=items)
 def estimate_remaining(elapsed, done, total, now):
     """これまでの1 target あたりの時間から、残り時間と終了時刻の目安を文字にする"""
     if done <= 0 or done >= total or elapsed < 2:
@@ -116,6 +148,7 @@ class LoadPanel(ttk.Frame):
         self.pending_jobs = {}
         self.batch_jobs = {}
         self.load_pause = ''
+        self._queue_ready = False     # 前回の予定をどうするか決めるまでは予定ファイルを書き換えない
 
         self.filter_text = tk.StringVar()
         self.share_filter = tk.StringVar(value=ALL_SHARES)
@@ -123,6 +156,7 @@ class LoadPanel(ttk.Frame):
         self.status = tk.StringVar(value='')
         self.build()
         self.reload_db()
+        self.after(300, self.offer_saved_queue)
 
     # ---------- 画面 ----------
     def build(self):
@@ -647,6 +681,102 @@ class LoadPanel(ttk.Frame):
     def update_pending_count(self):
         self.pending_count.configure(text=f'待機 {len(self.pending_jobs):,} target')
         self.load_button.configure(state='normal' if self.pending_jobs and self.worker is None else 'disabled')
+        self.save_queue()
+
+    # ---------- 前回の読み込み予定 ----------
+    def queue_items(self):
+        """読み込み途中（いま読んでいる組）と待機中の予定を、読む順に"""
+        jobs = list(self.batch_jobs.values()) + [self.pending_jobs[i] for i in self.planned.get_children()]
+        return list(dict.fromkeys((occ.group, entry.key) for entry, occ in jobs))
+
+    def save_queue(self):
+        if not self._queue_ready:
+            return
+        offline = getattr(self, '_load_offline', None) if self.worker is not None else None
+        try:
+            save_load_queue(self.queue_items(), self.pilot_root,
+                            self.offline.get() if offline is None else offline)
+        except OSError:
+            pass    # 予定の保存に失敗しても読み込みは続ける
+
+    def offer_saved_queue(self):
+        """前回の読み込み予定が残っていれば、再開するか削除して新しく始めるかを選んでもらう"""
+        saved = read_load_queue()
+        if saved is None:
+            self._queue_ready = True
+            return
+        items = saved['items']
+        source = f'テスト用共有 {saved["pilot_root"]}' if saved['pilot_root'] else '実験ファイルDB'
+        samples = len({key[:2] for _, key in items})
+        title = '前回の読み込み予定'
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.transient(self.winfo_toplevel())
+        dialog.resizable(False, False)
+        frame = ttk.Frame(dialog, padding=14)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text=f'前回（{saved["saved"]}）の読み込み予定が残っています。', style='Heading.TLabel'
+                  ).pack(anchor='w')
+        detail = (f'{samples:,} サンプル・{len(items):,} target（読み込み途中だったものを含む）\n'
+                  f'読込元　{source}' + ('　／　キャッシュだけで読む' if saved['offline'] else ''))
+        ttk.Label(frame, text=detail, justify='left').pack(anchor='w', pady=(6, 4))
+        preview = tk.Listbox(frame, width=72, height=min(8, len(items)), activestyle='none')
+        for group, key in items[:200]:
+            preview.insert('end', f'{group} / {" / ".join(key)}')
+        if len(items) > 200:
+            preview.insert('end', f'… ほか {len(items) - 200:,} target')
+        preview.pack(fill='x', pady=(0, 10))
+        choice = {'value': 'keep'}
+
+        def choose(value):
+            choice['value'] = value
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill='x')
+        ttk.Button(buttons, text='再開する', style='Execute.TButton',
+                   command=lambda: choose('resume')).pack(side='left')
+        ttk.Button(buttons, text='削除して新しく始める',
+                   command=lambda: choose('discard')).pack(side='left', padx=6)
+        ttk.Label(frame, text='× で閉じると、予定に戻すだけで読み込みは始めません。', style='Muted.TLabel'
+                  ).pack(anchor='w', pady=(8, 0))
+        dialog.wait_visibility()
+        dialog.grab_set()
+        dialog.focus_set()
+        self.wait_window(dialog)
+        if self.winfo_exists():     # 選ぶ前にアプリを閉じた時は、予定ファイルをそのまま残す
+            self.restore_queue(saved, choice['value'])
+
+    def restore_queue(self, saved, choice):
+        """choice: resume（予定に戻して読み込み開始）／ keep（予定に戻すだけ）／ discard（削除）"""
+        self._queue_ready = True
+        if choice == 'discard':
+            self.save_queue()          # いまの予定（空）で上書き＝削除
+            self.status.set('前回の読み込み予定を削除しました')
+            return
+        if saved['pilot_root'] != self.pilot_root:
+            if saved['pilot_root']:
+                self.load_pilot(saved['pilot_root'])
+            else:
+                self.reload_db()
+        missing = []
+        for group, key in saved['items']:
+            entry = self.entries.get(key)
+            occurrence = entry.occurrence(group) if entry is not None else None
+            if occurrence is None:
+                missing.append(f'{group} / {" / ".join(key)}')
+                continue
+            self.enqueue(self.app.ident_for(entry, occurrence), entry, occurrence)
+        self.offline.set(saved['offline'])
+        self.update_pending_count()
+        note = f'（一覧に見つからない {len(missing):,} target は外しました）' if missing else ''
+        if choice == 'resume' and self.pending_jobs:
+            self.start_load()
+            if missing:
+                messagebox.showwarning('前回の読み込み予定', f'一覧に見つからない target を外して再開しました。\n'
+                                       + '\n'.join(missing[:20]), parent=self)
+        else:
+            self.status.set(f'前回の読み込み予定を {len(self.pending_jobs):,} target 戻しました{note}')
 
     def start_load(self):
         if self.worker is not None or not self.pending_jobs:
