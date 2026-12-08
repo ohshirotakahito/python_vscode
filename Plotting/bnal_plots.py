@@ -214,7 +214,8 @@ def assigned_base_table(preps):
     for prep in preps:
         if 'Assigned Base' not in prep.raw:
             continue
-        frame = prep.raw[[POSITION, 'Assigned Base']].copy()
+        # 先に (位置, 塩基) の組の重複を消してから整える（数百万行でも組は数百）。結果は同じ
+        frame = prep.raw[[POSITION, 'Assigned Base']].drop_duplicates().copy()
         frame[POSITION] = pd.to_numeric(frame[POSITION], errors='coerce')
         frame['Assigned Base'] = frame['Assigned Base'].fillna('').astype(str).str.strip()
         frame = frame[np.isfinite(frame[POSITION]) & (frame[POSITION] % 1 == 0)
@@ -247,6 +248,32 @@ def _dataset_legend(ax, preps):
     ax.legend(handles=handles, loc='best', fontsize=8)
 
 
+def _kde_by_value(X, coords):
+    """matplotlib の violinplot と同じ曲線（Scott の幅のガウス核）を、同じ値の点を件数の重みにまとめて計算する。
+
+    値は小数4桁なので同じ値が多く（数万点で数千種類）、全点を1つずつ足すより数倍速い。式は同じなので結果も同じ。
+    """
+    X = np.asarray(X, dtype=float)
+    if np.all(X[0] == X):      # 1種類だけの時は matplotlib と同じ扱い
+        return (X[0] == coords).astype(float)
+    n = len(X)
+    var = np.var(X, ddof=1) * n ** -0.4          # 分散 × (Scott の係数 n^(-1/5))^2
+    values, counts = np.unique(X, return_counts=True)
+    coords = np.asarray(coords, dtype=float)
+    out = np.empty(len(coords))
+    for start in range(0, len(coords), 16):      # 一度に作る表を小さく保つ
+        chunk = coords[start:start + 16, None]
+        out[start:start + 16] = (counts * np.exp(-(chunk - values) ** 2 / (2 * var))).sum(axis=1)
+    return out / (np.sqrt(2 * np.pi * var) * n)
+
+
+def _violin(ax, data, positions, widths):
+    """ax.violinplot と同じ図（中央値の線あり・端の線なし）を、速い曲線の計算で描く"""
+    from matplotlib import cbook
+    stats = cbook.violin_stats(data, _kde_by_value, points=100)
+    return ax.violin(stats, positions=positions, widths=widths, showmedians=True, showextrema=False)
+
+
 def plot_violin(preps, figure=None, scheme='viridis'):
     fig = _new_figure(figure)
     ax = fig.add_subplot(111)
@@ -259,8 +286,7 @@ def plot_violin(preps, figure=None, scheme='viridis'):
         if not usable:
             continue
         xs = [positions.index(pos) + offsets[i] for pos in usable]
-        parts = ax.violinplot([groups[pos] for pos in usable], positions=xs, widths=width * 0.95,
-                              showmedians=True, showextrema=False)
+        parts = _violin(ax, [groups[pos] for pos in usable], xs, width * 0.95)
         for pos, body in zip(usable, parts['bodies']):
             body.set_facecolor(colors[pos] if single else _dataset_color(i))
             body.set_edgecolor('gray')

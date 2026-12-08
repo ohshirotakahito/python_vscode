@@ -286,5 +286,39 @@ class AssemblySpeedTests(unittest.TestCase):
         self.assertEqual(len(made), 1)
 
 
+class AssignedBaseTableTests(unittest.TestCase):
+    def test_same_as_cleaning_every_row(self):
+        import bnal_plots as plots
+        raw = pd.DataFrame({'MS_IDX': [1, 1, 2, 2, 3, 3.5, np.nan, 4, 4, 5],
+                            'Assigned Base': ['A', ' A', 'C', None, 'nan', 'G', 'T', 'G', 'T', ''],
+                            'Relative Averaged Data': [0.1] * 10})
+        raw['Assigned Base'] = raw['Assigned Base'].astype('category')
+        prep = SimpleNamespace(raw=raw)
+        frame = raw[['MS_IDX', 'Assigned Base']].copy()
+        frame['MS_IDX'] = pd.to_numeric(frame['MS_IDX'], errors='coerce')
+        frame['Assigned Base'] = frame['Assigned Base'].astype(object).fillna('').astype(str).str.strip()
+        frame = frame[np.isfinite(frame['MS_IDX']) & (frame['MS_IDX'] % 1 == 0)
+                      & ~frame['Assigned Base'].str.lower().isin(['', 'nan', 'none', '<na>'])]
+        frame['MS_IDX'] = frame['MS_IDX'].astype(int)
+        expected = frame.drop_duplicates().sort_values(['MS_IDX', 'Assigned Base']).reset_index(drop=True)
+        result = plots.assigned_base_table([prep])
+        self.assertEqual(result.values.tolist(), expected.values.tolist())
+        self.assertEqual(result.values.tolist(), [[1, 'A'], [2, 'C'], [4, 'G'], [4, 'T']])
+
+
+class ViolinCurveTests(unittest.TestCase):
+    def test_same_curve_as_matplotlib(self):
+        from matplotlib import mlab
+        import bnal_plots as plots
+        rng = np.random.default_rng(2)
+        for n in (2, 5, 300, 5000):
+            X = np.round(rng.normal(0.5, 0.2, n), 4).astype(np.float32)
+            coords = np.linspace(X.min(), X.max(), 100)
+            expected = mlab.GaussianKDE(X, None).evaluate(coords)
+            np.testing.assert_allclose(plots._kde_by_value(X, coords), expected, rtol=1e-9, atol=1e-12)
+        same = np.full(10, 0.3, dtype=np.float32)
+        np.testing.assert_array_equal(plots._kde_by_value(same, np.array([0.3, 0.4], dtype=np.float32)), [1.0, 0.0])
+
+
 if __name__ == '__main__':
     unittest.main()
