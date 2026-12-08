@@ -1007,7 +1007,7 @@ class App(tk.Tk):
         upper, lower = ttk.Frame(split), ttk.Frame(split)
         split.add(upper, minsize=150, stretch='always')
         split.add(lower, minsize=150, stretch='always')
-        machine_columns = [('level', '判定', 60), ('machine', '装置', 60), ('free', 'PCの空き', 150),
+        machine_columns = [('level', '判定', 60), ('machine', '装置', 60), ('free', 'PCの空き（残り日数）', 230),
                            ('disk_at', '容量の記録', 95), ('recent', 'Recent_Data', 120), ('untransferred', '未転送', 120),
                            ('movable', '移せる（転送済み）', 130), ('listed', '一覧の時刻', 95), ('reasons', '理由', 420)]
         self.status_tree = self.status_table(upper, machine_columns, 8)
@@ -1041,9 +1041,10 @@ class App(tk.Tk):
             'PCの空きは測定PCの AXN が毎時記録した最後の値、Recent_Data は毎時の一覧（AXN upload-inventory）です。'
             '「移せる」は転送履歴にある実験で、Archived_Data（data\\AN*）へ移すと測定PCの容量が戻ります。移す作業は AXN で行います'
             '（PC・backup・data\\AN* を照合してから移す）。'
-            f'判定は仮の基準：空き{sq_status.FREE_WATCH:.0f}%か{sq_status.FREE_GB_WATCH:.0f}GB未満・'
-            f'{sq_status.UNTRANSFERRED_DAYS}日を過ぎた未転送で「注意」、空き{sq_status.FREE_LOW:.0f}%か'
-            f'{sq_status.FREE_GB_LOW:.0f}GB未満で「要対応」。')
+            f'判定：このままの速さ（直近{sq_status.RATE_DAYS}日でいちばん空きが減った日の量。'
+            f'少なくとも1日{sq_status.MIN_DAILY_GB:.0f}GBと見込む）で、あと{sq_status.DAYS_WATCH:.0f}日未満で満杯か'
+            f'空き{sq_status.FREE_WATCH:.0f}%未満、または{sq_status.UNTRANSFERRED_DAYS}日を過ぎた未転送があれば「注意」。'
+            f'あと{sq_status.DAYS_LOW:.0f}日未満か空き{sq_status.FREE_LOW:.0f}%未満で「要対応」。')
         selected = self.status_tree.selection()
         keep = self.status_tree.item(selected[0], 'values')[1] if selected else ''
         self.status_tree.delete(*self.status_tree.get_children())
@@ -1051,7 +1052,8 @@ class App(tk.Tk):
             d = s.disk
             self.status_tree.insert('', 'end', iid=s.machine, values=(
                 sq_status.LEVELS[s.level], s.machine,
-                f"{d['free_percent']:.0f}%（{d['free_gb']:.0f} / {d['total_gb']:.0f}GB）" if d else '記録なし',
+                f"{d['free_percent']:.0f}%（{d['free_gb']:.0f} / {d['total_gb']:.0f}GB・約{d['days_left']:.0f}日分）"
+                if d else '記録なし',
                 f"{d['time']:%m/%d %H:%M}" if d and d['time'] else '—',
                 f'{s.recent_count}件・{sq_status.gb(s.recent_bytes)}' if s.root_ok else '—',
                 f'{len(s.untransferred)}件' + (f'（最古{s.oldest_untransferred_days}日）'

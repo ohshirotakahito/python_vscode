@@ -41,9 +41,10 @@ class SqStatusTest(unittest.TestCase):
         self.assertEqual(status.movable_bytes, 20 * GB)
         self.assertEqual(len(status.untransferred), 2)
         self.assertEqual(status.oldest_untransferred_days, 68)
-        # 30 % free but only 136 GB left (under 150 GB) and an untransferred experiment over 30 days: caution
+        # 30 % free, but 136 GB at the assumed 30 GB a day fills in about 4.5 days: caution
         self.assertEqual(sq_status.LEVELS[status.level], '注意')
-        self.assertTrue(any('150GB未満' in r for r in status.reasons))
+        self.assertAlmostEqual(status.disk['days_left'], 135.8 / 30)
+        self.assertTrue(any('1日30GBで約5日で満杯' in r for r in status.reasons))
         self.assertTrue(any('1か月を過ぎた未転送 1件' in r for r in status.reasons))
         self.assertTrue(any('移せる 1件' in r for r in status.reasons))
         self.assertEqual(status.disk['hostname'], 'dnaseq-NI')   # the last line of the disk log
@@ -69,6 +70,28 @@ class SqStatusTest(unittest.TestCase):
         self.assertIsNone(statuses[1].disk)
         self.assertIsNone(statuses[1].inventory)
         self.assertIn('容量の記録なし', statuses[1].reasons)
+
+    def test_daily_use_takes_the_fastest_recent_day_and_ignores_moves(self):
+        rows = [(datetime(2026, 11, 24, 23), 68.0), (datetime(2026, 11, 25, 12), 60.0),
+                (datetime(2026, 11, 25, 23), 45.0), (datetime(2026, 11, 26, 23), 0.0),
+                (datetime(2026, 11, 30, 23), 150.0),          # moved to data\AN*: not counted
+                (datetime(2026, 12, 7, 23), 136.0)]           # 14 GB over 7 days
+        self.assertAlmostEqual(sq_status.daily_use(rows), 45.0)
+        self.assertAlmostEqual(sq_status.daily_use(rows[3:]), 2.0)
+        # only the last RATE_DAYS days count
+        self.assertAlmostEqual(sq_status.daily_use(rows, until=datetime(2026, 12, 29, 23)), 2.0)
+
+    def test_fast_filling_drive_is_urgent(self):
+        with tempfile.TemporaryDirectory() as d:
+            upload, disk = write(d, 'AXN8', [], '2026-12-08 10:00,AXN8,pc,C:,454.7,90,19.8,1,1,1')
+            (disk / 'AXN8.csv').write_text(
+                'time,machine,hostname,drive,total_GB,free_GB,free_percent,mcbj_GB,mcbj_files,experiments\n'
+                '2026-12-06 10:00,AXN8,pc,C:,454.7,180,39.6,1,1,1\n'
+                '2026-12-07 10:00,AXN8,pc,C:,454.7,135,29.7,1,1,1\n'
+                '2026-12-08 10:00,AXN8,pc,C:,454.7,90,19.8,1,1,1\n', encoding='utf-8')
+            status = sq_status.machine_status('AXN8', {'Tmp_backup': '\\\\SQserver\\backup_03'}, set(), NOW, upload, disk)
+        self.assertEqual(status.disk['daily_gb'], 45.0)
+        self.assertEqual(sq_status.LEVELS[status.level], '要対応')   # 90 GB at 45 GB a day: 2 days
 
     def test_experiment_time_and_chip(self):
         self.assertEqual(sq_status.experiment_time('20261125_1111 UNAN#8Pex6n1_o163'), datetime(2026, 11, 25, 11, 11))

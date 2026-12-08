@@ -23,10 +23,13 @@ DISK_DIR = machinedb.ROOT / 'PLAN' / 'axn_presence' / 'disk'
 INVENTORY_FILES = {'Recent_Data': '{} SQ inventory.csv', 'Archived_Data': '{} SQ archive inventory.csv'}
 CONFIG_KEYS = {'Recent_Data': 'Tmp_backup', 'Archived_Data': 'SQ_backup'}
 
-# 仮の基準（容量の記録がたまったら決め直す）。空きは AXN の表示と同じ 20 % で黄、10 % で赤
+# 基準（2026-12-08、容量の記録 2〜3 週間分から）。割合ではドライブの大きさの違いを見誤るので、
+# 「このままの速さで測るとあと何日で埋まるか」で見る。AXN8（455GB）は 11/26〜29 に空き 0GB になり、
+# その直前は 1 日に最大 45GB 減っていた。空きは AXN の表示と同じ 20 %・10 % でも見る。
+DAYS_WATCH, DAYS_LOW = 7.0, 3.0     # 残り日数がこれ未満で「注意」「要対応」
+MIN_DAILY_GB = 30.0                 # 記録から速さが分からない・遅いときに見込む 1 日の使用量（1 実験 15GB 前後 × 2）
+RATE_DAYS = 30                      # 速さは直近この日数の、1 日あたりの空きの減り方の最大
 FREE_WATCH, FREE_LOW = 20.0, 10.0
-# 1 実験は 15GB 前後。小さいドライブは割合が残っていても数実験で埋まるので、空きの量でも見る
-FREE_GB_WATCH, FREE_GB_LOW = 150.0, 50.0
 UNTRANSFERRED_DAYS = 30      # 未転送は測定から 1 か月をめどに Recent_Data に残す（2026-11-21 の決定）
 STALE_HOURS = 3              # 毎時の記録がこれより古ければ「記録が古い」
 LEVELS = ('余裕', '注意', '要対応')
@@ -92,22 +95,50 @@ def read_inventory(machine, selection, directory=None):
     return Inventory(selection, head[3].strip(), _time(head[1]), head[2].strip(), experiments)
 
 
+def daily_use(rows, until=None):
+    """1 日あたりの空きの減り方の最大（GB/日）。直近 RATE_DAYS 日の、日ごとの最後の記録どうしで比べる。
+
+    増えた日（移した・消した）は数えない。記録が飛んだ日は、減った量を経過日数で割る。"""
+    last_of_day = {}
+    for time, free in rows:
+        if time:
+            last_of_day[time.date()] = (time, free)
+    days = sorted(last_of_day.values())
+    if until is not None:
+        days = [d for d in days if (until - d[0]).days <= RATE_DAYS]
+    peak = 0.0
+    for (t0, f0), (t1, f1) in zip(days, days[1:]):
+        elapsed = max((t1 - t0).total_seconds() / 86400, 1.0)
+        peak = max(peak, (f0 - f1) / elapsed)
+    return peak
+
+
 def read_disk(machine, directory=None):
-    """その装置の測定PCの最後の容量の記録。なければ None。"""
+    """その装置の測定PCの最後の容量の記録と、1 日の使用量の見込み・残り日数。なければ None。"""
     path = (directory or DISK_DIR) / f'{machine}.csv'
     try:
-        lines = [line for line in path.read_text(encoding='utf-8-sig').splitlines() if line.strip()]
+        rows = list(csv.DictReader(path.read_text(encoding='utf-8-sig').splitlines()))
     except (OSError, UnicodeError):
         return None
-    if len(lines) < 2:
+    parsed = []
+    for row in rows:
+        try:
+            parsed.append((row, _time(row['time']), float(row['free_GB'])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not parsed:
         return None
-    row = dict(zip(next(csv.reader([lines[0]])), next(csv.reader([lines[-1]]))))
+    row, time, free = parsed[-1]
     try:
-        return dict(time=_time(row['time']), hostname=row.get('hostname', ''), drive=row.get('drive', ''),
-                    total_gb=float(row['total_GB']), free_gb=float(row['free_GB']),
-                    free_percent=float(row['free_percent']))
-    except (KeyError, ValueError):
+        disk = dict(time=time, hostname=row.get('hostname', ''), drive=row.get('drive', ''),
+                    total_gb=float(row['total_GB']), free_gb=free, free_percent=float(row['free_percent']))
+    except (KeyError, TypeError, ValueError):
         return None
+    measured = daily_use([(t, f) for _, t, f in parsed], until=time)
+    disk['daily_gb'] = max(measured, MIN_DAILY_GB)
+    disk['measured_daily_gb'] = measured
+    disk['days_left'] = disk['free_gb'] / disk['daily_gb']
+    return disk
 
 
 def experiment_time(name):
@@ -142,14 +173,14 @@ def judge(status, now):
     level, reasons = 0, []
     disk = status.disk
     if disk:
-        if disk['free_percent'] < FREE_LOW or disk['free_gb'] < FREE_GB_LOW:
+        left = disk['days_left']
+        pace = f"1日{disk['daily_gb']:.0f}GBで約{left:.0f}日"
+        if left < DAYS_LOW or disk['free_percent'] < FREE_LOW:
             level = 2
-            reasons.append(f'PCの空き{FREE_LOW:.0f}%未満' if disk['free_percent'] < FREE_LOW
-                           else f'PCの空き{FREE_GB_LOW:.0f}GB未満')
-        elif disk['free_percent'] < FREE_WATCH or disk['free_gb'] < FREE_GB_WATCH:
+            reasons.append(f'PCの空きが少ない（{pace}で満杯）' if left < DAYS_LOW else f'PCの空き{FREE_LOW:.0f}%未満')
+        elif left < DAYS_WATCH or disk['free_percent'] < FREE_WATCH:
             level = 1
-            reasons.append(f'PCの空き{FREE_WATCH:.0f}%未満' if disk['free_percent'] < FREE_WATCH
-                           else f'PCの空き{FREE_GB_WATCH:.0f}GB未満（約{disk["free_gb"] / 15:.0f}実験分）')
+            reasons.append(f'PCの空きが減っている（{pace}で満杯）' if left < DAYS_WATCH else f'PCの空き{FREE_WATCH:.0f}%未満')
         if disk['time'] and (now - disk['time']).total_seconds() > STALE_HOURS * 3600:
             reasons.append(f'容量の記録が古い（{disk["time"]:%m/%d %H:%M}）')
     else:
@@ -189,7 +220,8 @@ def is_idle(status):
 def chip_text(status):
     """状況の札（2 行）。"""
     disk = status.disk
-    free = f"空き{disk['free_percent']:.0f}%（{disk['free_gb']:.0f}GB）" if disk else '空き —'
+    free = (f"空き{disk['free_percent']:.0f}%（{disk['free_gb']:.0f}GB・約{disk['days_left']:.0f}日分）"
+            if disk else '空き —')
     recent = f'Recent {status.recent_count}件・{gb(status.recent_bytes)}' if status.root_ok else 'Recent —'
     oldest = f'（最古{status.oldest_untransferred_days}日）' if status.oldest_untransferred_days is not None else ''
     movable = f'移せる {len(status.movable)}件' + (f'・{gb(status.movable_bytes)}' if status.movable else '')
