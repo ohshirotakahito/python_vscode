@@ -66,7 +66,14 @@ if cm_paths:
     for col, img_path in zip(cols, cm_paths):
         col.image(str(img_path), caption=img_path.name, use_column_width=True)
 
-other_images = sorted(p for p in run_dir.glob("*.png") if p not in cm_paths)
+roc_paths = sorted(run_dir.glob("roc_curve*.png"), key=lambda p: (p.stem != "roc_curve_methods", p.name))
+if roc_paths:
+    st.markdown("#### ROC（サンプル単位）")
+    roc_cols = st.columns(min(2, len(roc_paths)))
+    for i, img_path in enumerate(roc_paths):
+        roc_cols[i % len(roc_cols)].image(str(img_path), caption=img_path.name, use_column_width=True)
+
+other_images = sorted(p for p in run_dir.glob("*.png") if p not in cm_paths and p not in roc_paths)
 if other_images:
     with st.expander(f"その他の解析画像（{len(other_images)}件）"):
         gallery_cols = st.columns(3)

@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score
 
-from common import attention_mil as mil, group_holdout, paths, training_core
+from common import attention_mil as mil, group_holdout, paths, roc_small, training_core
 from common import data_pipeline as dp  # noqa: F401  画面（training_queue）が dp.FC_PARAMETERS を差し替える
 from common.data_pipeline import build_combined_dataset
 from common.eta import estimate_finish
@@ -133,7 +133,7 @@ def run_rounds(dnf, meta_columns, tsfresh_columns, params, cfg, select_tsfresh=N
             [r for o in ordered for r in o[3]], [r for o in ordered for r in o[4]]), parallel
 
 
-def build_report(cfg, params, rounds, samples, parallel):
+def build_report(cfg, params, rounds, samples, parallel, roc_lines=()):
     lines = ['分類単位: グループ別']
     lines += [f'{name}: {", ".join(members)}' for name, members in cfg['sample_groups'].items()]
     lines += ['評価方法: 各群1サンプルずつ抜く総当たり',
@@ -166,6 +166,10 @@ def build_report(cfg, params, rounds, samples, parallel):
     for _, r in summary.iterrows():
         lines.append(f"  {r['sample']}（{r['group']}）: {r['bag_accuracy_mil']:.1%} / "
                      f"{r['bag_accuracy_mean_prob']:.1%} / {r['bag_accuracy_majority']:.1%}（{int(r['rounds'])}回）")
+    if roc_lines:
+        lines += ['', '■ サンプル単位のROC（スコア＝テスト bag の陽性確率の平均。多数決は陽性票の割合）',
+                  '  （roc_curve_methods.png / roc_curve_<方法>.png / roc_summary_<方法>.csv / roc_method_comparison.csv）']
+        lines += list(roc_lines)
     lines += ['', '■ 注意',
               '  bag は元サンプルのイベントから無作為に抜いたもので、同じ元サンプルの bag どうしは独立ではありません。',
               '  元サンプル数が少ないと結果のばらつきが大きいので、追加の独立サンプルで確認してください。',
@@ -178,6 +182,32 @@ def sample_summary(samples):
     columns = [c for c in samples.columns if c.startswith('bag_accuracy_') or c.startswith('sample_correct_')]
     return (samples.groupby(['sample', 'group'], sort=True)[columns].mean()
             .join(samples.groupby(['sample', 'group'], sort=True).size().rename('rounds')).reset_index())
+
+
+def write_roc(directory, bags, class_names, group_order, seed=0):
+    """3方法それぞれのサンプル単位ROCと、Attention MIL との AUC の差（対応のあるブートストラップ）を書く。"""
+    lines, results = [], {}
+    for method, name in mil.METHODS.items():
+        method_lines, results[method] = roc_small.write_outputs(
+            directory, mil.roc_scores(bags, class_names, method), group_order, label=name,
+            suffix=f'_{method}', seed=seed)
+        lines += method_lines
+    comparisons = []
+    for positive in roc_small.positive_groups(group_order):
+        table = roc_small.compare({m: results[m][positive] for m in mil.METHODS}, 'mil')
+        comparisons.append(table.assign(positive=positive))
+        for _, r in table.iterrows():
+            lines.append(f"  {mil.METHODS[r['method']]} − Attention MIL（陽性 {positive}）: "
+                         f"LPO-AUC差 {r['auc_difference']:+.3f} 95%CI [{r['ci_low']:+.3f}〜{r['ci_high']:+.3f}]"
+                         f"（対応ありブートストラップ p = {r['bootstrap_p_two_sided']:.3g}）")
+    pd.concat(comparisons, ignore_index=True).to_csv(directory / 'roc_method_comparison.csv', index=False,
+                                                     encoding='utf-8-sig')
+    for positive in roc_small.positive_groups(group_order)[:1] if len(group_order) == 2 else []:
+        roc_small.plot_roc([(name, results[m][positive]) for m, name in mil.METHODS.items()],
+                           directory / 'roc_curve_methods.png', title='ROC（サンプル単位）：3方法の比較')
+    lines += roc_small.explanation_lines()
+    lines.append('  ※ 並べ替え検定は Attention MIL では行いません（学習が重いため）。')
+    return lines, results
 
 
 @versioned_training(FEATURE_SET)
@@ -219,14 +249,17 @@ def run_analysis(smns, progress_callback=None, on_run_created=None):
     bags.to_csv(directory / 'mil_test_bags.csv', index=False, encoding='utf-8-sig')
     pd.DataFrame(attention_rows).to_csv(directory / 'mil_attention_top.csv', index=False, encoding='utf-8-sig')
     pd.DataFrame(history_rows).to_csv(directory / 'mil_training_loss.csv', index=False, encoding='utf-8-sig')
+    roc_lines, roc_results = write_roc(directory, bags, class_names, list(cfg['sample_groups']),
+                                       seed=int(cfg['random_state']))
     from sklearn.preprocessing import LabelEncoder
     le = LabelEncoder().fit(class_names)
     _, _, pooled = conmtx(bags['truth'].to_numpy(), bags['pred_mil'].to_numpy(), le, save_dir=directory)
     (directory / 'classification_report.txt').write_text(
-        build_report(cfg, params, rounds, samples, parallel) + pooled, encoding='utf-8')
+        build_report(cfg, params, rounds, samples, parallel, roc_lines) + pooled, encoding='utf-8')
     summary = {'split_mode': group_holdout.SPLIT_MODE, 'n_rounds': len(rounds), 'parallel_rounds': parallel,
                **{f'mean_bag_macro_f1_{m}': float(rounds[f'bag_macro_f1_{m}'].mean()) for m in mil.METHODS},
-               **{f'sample_accuracy_{m}': float(samples[f'sample_correct_{m}'].mean()) for m in mil.METHODS}}
+               **{f'sample_accuracy_{m}': float(samples[f'sample_correct_{m}'].mean()) for m in mil.METHODS},
+               'roc_lpo_auc': {m: {p: r['lpo_auc'] for p, r in results.items()} for m, results in roc_results.items()}}
     paths.write_run_manifest(directory, timestamp, smns, config={
         'fc_parameters_mode': FC_PARAMETERS_MODE,
         'use_tsfresh_feature_selection': USE_TSFRESH_FEATURE_SELECTION,

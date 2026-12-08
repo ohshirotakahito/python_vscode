@@ -150,6 +150,25 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('Attention MIL', report)
         self.assertIn('確率の平均', report)
 
+        # サンプル単位ROC：各回・各テスト用サンプルのスコアが各群で確率（合計1）になる
+        class_names = sorted(cfg['sample_groups'])
+        scores = mil.roc_scores(bags, class_names, 'mil')
+        self.assertEqual(len(scores), 8)
+        np.testing.assert_allclose(scores['score_A'] + scores['score_B'], 1, atol=1e-5)
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            lines, results = train_attention_mil.write_roc(Path(folder), bags, class_names, ['A', 'B'])
+            self.assertEqual(set(results), set(mil.METHODS))
+            self.assertEqual(results['mil']['A']['n_pairs'], 4)
+            for name in ('roc_curve_methods.png', 'roc_curve_mil.png', 'roc_summary_majority.csv',
+                         'roc_method_comparison.csv'):
+                self.assertTrue((Path(folder) / name).exists(), name)
+            self.assertTrue(any('− Attention MIL' in line for line in lines))
+            report = train_attention_mil.build_report(cfg, params, pd.DataFrame(rounds), pd.DataFrame(samples),
+                                                      parallel, lines)
+            self.assertIn('サンプル単位のROC', report)
+
 
 if __name__ == '__main__':
     unittest.main()

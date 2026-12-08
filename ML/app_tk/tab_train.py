@@ -199,6 +199,16 @@ class TrainTab(ttk.Frame):
         ttk.Label(group_frame, text=f"このPCのCPUは {os.cpu_count() or '?'} コア。同時に学習するほど速くなりますが、"
                   "メモリを多く使います。メモリ不足で止まる場合は減らしてください（1＝1回ずつ）。",
                   wraplength=380, foreground=MUTED).pack(fill="x")
+        permutation_row = ttk.Frame(group_frame)
+        permutation_row.pack(fill="x", pady=(2, 0))
+        ttk.Label(permutation_row, text="ROCの並べ替え検定の回数（0＝しない）").pack(side="left")
+        self.roc_permutations = tk.StringVar(value="0")
+        ttk.Spinbox(permutation_row, from_=0, to=1000, increment=10, textvariable=self.roc_permutations,
+                    width=6).pack(side="left", padx=4)
+        ttk.Label(group_frame, text="総当たりでは、サンプル単位のROC（leave-pair-out AUC・95%信頼区間・"
+                  "感度/特異度）も自動で出します。並べ替え検定は群ラベルを入れ替えて総当たり全体をやり直すため、"
+                  "学習時間が（回数＋1）倍になります（Attention MILでは行いません）。",
+                  wraplength=380, foreground=MUTED).pack(fill="x")
         ttk.Label(group_frame, text="グループ別では登録した全所属サンプルで1回学習します。\n"
                   "実行する内容は「複数の組み合わせ」欄に表示します。", wraplength=380).pack(fill="x")
 
@@ -1018,6 +1028,13 @@ class TrainTab(ttk.Frame):
             raise ValueError(f"同時に学習する回数は整数で入力してください: {parallel_var.get()}") from None
         if not 1 <= parallel <= 64:
             raise ValueError("同時に学習する回数は1〜64にしてください。")
+        permutation_var = getattr(self, 'roc_permutations', None)
+        try:
+            permutations = int(permutation_var.get()) if permutation_var is not None else 0
+        except ValueError:
+            raise ValueError(f"並べ替え検定の回数は整数で入力してください: {permutation_var.get()}") from None
+        if not 0 <= permutations <= 10000:
+            raise ValueError("並べ替え検定の回数は0〜10000にしてください。")
         dtw = None
         if self._dtw_in_use():
             from common.dtw import validate_params
@@ -1059,6 +1076,7 @@ class TrainTab(ttk.Frame):
                 "sample_groups": {k: list(v) for k, v in self.sample_groups.items()},
                 "split_mode": self.split_mode.get(),
                 "parallel_rounds": parallel,
+                "roc_permutations": permutations,
                 "selected_features": self._selected_training_features()}
 
     def _feature_selection_key(self):
