@@ -98,9 +98,6 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.rule_list.pack(fill='x')
         ttk.Button(filters, text='選択した条件を削除', command=self._remove_rule).pack(fill='x')
         ttk.Button(filters, text='絞り込みを解除', command=self._reset).pack(fill='x', pady=3)
-        self.group_button = ttk.Button(left, text='選んだファイルで新しいグループを作成',
-                                       command=lambda: open_group_dialog(self))
-        self.group_button.pack(fill='x', pady=(0, 3))
         self.train_button = ttk.Button(left, text='この条件で学習・評価へ', command=self._open_training)
         self.train_button.pack(fill='x', pady=(0, 6))
         self.progress = ProgressPanel(left, log_height=3)
@@ -117,6 +114,10 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.metrics.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
         ttk.Button(plot_bar, text='この指標で絞り込む', command=self._use_metric).pack(side='left')
         ttk.Button(plot_bar, text='統計表を表示', command=self._show_tables).pack(side='right')
+        # Kept in this always-visible bar: the left column is cut off on short screens.
+        self.group_button = ttk.Button(plot_bar, text='選んだファイルで新しいグループを作成',
+                                       command=lambda: open_group_dialog(self))
+        self.group_button.pack(side='right', padx=6)
         hist_bar = ttk.Frame(right)
         hist_bar.pack(fill='x', pady=4)
         self.plot_mode = tk.StringVar(value='全イベントのヒストグラム')
