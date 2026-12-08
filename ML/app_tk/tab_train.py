@@ -18,6 +18,7 @@ from common.fc_parameters import FC_PARAMETER_MODES
 from common.training_core import BALANCE_METHODS, DEFAULT_SETTINGS
 from common.dtw import DEFAULT_PARAMS as DTW_DEFAULTS, NORMALIZE_METHODS
 from common.quant import DEFAULT_PARAMS as QUANT_DEFAULTS
+from common.attention_mil import DEFAULT_PARAMS as MIL_DEFAULTS, FLOAT_PARAMS as MIL_FLOAT_PARAMS
 from tab_browser import RunResultView
 from theme import MUTED, SUCCESS, WARNING
 from widgets import CheckList, ProgressPanel, ScrollableFrame
@@ -67,6 +68,9 @@ PIPELINES = {
     },
     "rmc波形 + QUANT（区間の分位点 + ExtraTrees・抽出結果をそのまま使用）": {
         "feature_set": "rmc", "module": "train_quant", "tsfresh": False, "quant": True,
+    },
+    "rmc + Attention MIL（tsfresh併用・グループ別の総当たり評価専用）": {
+        "feature_set": "rmc", "module": "train_attention_mil", "tsfresh": True, "mil": True,
     },
 }
 
@@ -244,6 +248,31 @@ class TrainTab(ttk.Frame):
                   "分類します。変換はイベントごとに決まるため、学習データの情報は混ざりません。偏りへの対処は"
                   "他と共通、特徴量の選択は使いません。点数を増やすと特徴量の数とメモリがほぼ比例して増えます。"
                   "学習器は保存しません（混合予測には未対応）。",
+                  wraplength=380, foreground=MUTED).pack(fill="x", pady=(2, 0))
+
+        # Attention MIL 専用の設定（MILのパイプラインを選んだときだけ表示）
+        self.mil_frame = ttk.LabelFrame(column0, text="Attention MIL設定", padding=6)
+        self.mil_vars = {key: tk.StringVar(value=str(MIL_DEFAULTS[key])) for key in MIL_DEFAULTS}
+        for key, label, low, high, step in (
+                ('bag_size', '1つの bag のイベント数', 2, 100000, 16),
+                ('bags_per_class', '学習：各エポックで各群から作る bag の数', 1, 100000, 16),
+                ('epochs', '学習のエポック数', 1, 10000, 5),
+                ('hidden', '隠れ層の次元', 2, 4096, 16),
+                ('attention_dim', 'attention の次元', 2, 4096, 8),
+                ('dropout', 'dropout（0〜0.9）', 0, 0.9, 0.05),
+                ('learning_rate', '学習率', 0.00001, 1, 0.0005),
+                ('weight_decay', 'weight decay', 0, 1, 0.0001),
+                ('test_bags', 'テスト：元サンプルごとの bag の数', 1, 100000, 50)):
+            row = ttk.Frame(self.mil_frame)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=label).pack(side="left")
+            ttk.Spinbox(row, from_=low, to=high, increment=step, textvariable=self.mil_vars[key],
+                        width=8).pack(side="right")
+        ttk.Label(self.mil_frame, text="同じ元サンプルのイベントの集まり（bag）に群のラベルを付けて学習し、識別に効く"
+                  "イベントに重み（attention）を置いてまとめます。グループ別分類の「各群1サンプルずつ抜く総当たり」"
+                  "でのみ使えます。同じ大きさのイベント単位MLPも学習し、同じテスト bag で「確率の平均」「多数決」と"
+                  "比べます。クラスの偏りは各群同じ数の bag で対処するため「クラスの偏りへの対処」・探索は使いません。"
+                  "tsfresh特徴量の選択は各回の学習用だけで行います。学習器は保存しません（混合予測には未対応）。",
                   wraplength=380, foreground=MUTED).pack(fill="x", pady=(2, 0))
 
         feature_frame = ttk.LabelFrame(column2, text="学習に使う特徴量", padding=6)
@@ -928,6 +957,10 @@ class TrainTab(ttk.Frame):
             self.quant_frame.pack(fill="x", pady=(0, 6))
         else:
             self.quant_frame.pack_forget()
+        if pipeline.get("mil"):
+            self.mil_frame.pack(fill="x", pady=(0, 6))
+        else:
+            self.mil_frame.pack_forget()
 
     def _dtw_in_use(self):
         pipeline = PIPELINES[self.pipeline.get()]
@@ -977,8 +1010,20 @@ class TrainTab(ttk.Frame):
             quant['normalize'] = next(key for key, label in NORMALIZE_METHODS.items()
                                       if label == self.quant_normalize.get())
             quant = validate_quant(quant)
+        mil = None
+        if PIPELINES[self.pipeline.get()].get("mil"):
+            from common.attention_mil import validate_params as validate_mil
+            try:
+                mil = {key: float(var.get()) if key in MIL_FLOAT_PARAMS else int(float(var.get()))
+                       for key, var in self.mil_vars.items()}
+            except ValueError:
+                raise ValueError("Attention MIL設定は数値で入力してください。") from None
+            mil = validate_mil(mil)
+            if self.classification_mode.get() != "group" or self.split_mode.get() != "holdout_rounds":
+                raise ValueError("Attention MIL は、グループ別分類で評価方法「各群1サンプルずつ抜く総当たり」を"
+                                 "選んで使ってください。")
         return {"balance": balance, "tune": bool(self.tune.get()), "n_trials": n_trials,
-                "dtw": dtw, "quant": quant,
+                "dtw": dtw, "quant": quant, "mil": mil,
                 "dtw_features": bool(PIPELINES[self.pipeline.get()]["tsfresh"] and self.dtw_features.get()),
                 "classification_mode": self.classification_mode.get(),
                 "sample_groups": {k: list(v) for k, v in self.sample_groups.items()},

@@ -49,6 +49,7 @@ DEFAULT_SETTINGS = {
     'random_state': 0,
     'dtw': None,                 # k近傍DTW の設定（None なら common.dtw.DEFAULT_PARAMS）
     'quant': None,               # QUANT の設定（None なら common.quant.DEFAULT_PARAMS）
+    'mil': None,                 # Attention MIL の設定（None なら common.attention_mil.DEFAULT_PARAMS）
     'dtw_features': False,       # tsfresh系で「既存+tsfresh+DTW距離」も学習して比べるか
     'max_rounds': 500,           # 木の本数の上限（early stoppingで決める）
     'early_stopping_rounds': 20,
@@ -84,6 +85,9 @@ def configure(**changes):
     if merged.get('quant') is not None:
         from common.quant import validate_params as validate_quant
         merged['quant'] = validate_quant(merged['quant'])
+    if merged.get('mil') is not None:
+        from common.attention_mil import validate_params as validate_mil
+        merged['mil'] = validate_mil(merged['mil'])
     if merged['classification_mode'] == 'group':
         merged['sample_groups'] = normalize_groups(merged['sample_groups'].items())
     if merged['split_mode'] == 'holdout_rounds' and merged['classification_mode'] != 'group':
