@@ -508,7 +508,7 @@ def rate_table(sites: list[SiteCounts], method='raw', zero=None, full=None, ci='
             out = tuple(rescale(x, r0, r1) for x in (rate, lo, hi))
         rows.append(dict(experiment=s.experiment, sample=s.sample, sequence=s.sequence, site=s.site_label,
                          position=s.position, kind=s.kind, target=s.target, n_mod=s.n_mod, n_unmod=s.n_unmod,
-                         n_other=s.n_other, total=s.total, chunks=int((s.chunks['total'] > 0).sum()),
+                         n_other=s.n_other, total=s.total, chunks=_chunk_count(s),
                          raw_rate=rate, raw_low=lo, raw_high=hi, r0=r0, r1=r1,
                          rate=out[0], low=out[1], high=out[2], note='、'.join(notes)))
     return pd.DataFrame(rows, columns=TABLE_COLUMNS)
@@ -519,8 +519,11 @@ GROUP_METHODS = {'サンプル修飾率の平均（各サンプルを同じ重�
                  '行数を合算（修飾行の合計 / 全行の合計）': 'pooled'}
 
 
-def validate_groups(groups):
-    """Membership uses (experiment, sample), so identical sample names stay distinct."""
+def validate_groups(groups, allow_overlap=False):
+    """Membership uses (experiment, sample), so identical sample names stay distinct.
+
+    allow_overlap: 登録だけなら同じサンプルを複数グループに入れてよい（評価で一緒に選ぶときは不可）。
+    """
     result, seen = {}, set()
     for i, (name, members) in enumerate(groups):
         name = str(name).strip() or f'Group {chr(65 + i) if i < 26 else i + 1}'
@@ -531,13 +534,32 @@ def validate_groups(groups):
         members = [tuple(key) for key in members]
         if name in result or not members or any(len(key) != 2 for key in members):
             raise ValueError('グループ名の重複・空の所属・不正なサンプル指定を確認してください。')
-        if len(set(members)) != len(members) or seen.intersection(members):
+        if len(set(members)) != len(members) or (not allow_overlap and seen.intersection(members)):
             raise ValueError('同じサンプルを複数のグループに登録できません。')
         result[name] = members
         seen.update(members)
     if not result:
         raise ValueError('グループを1つ以上登録してください。')
     return result
+
+
+def _chunk_count(site):
+    """行のあるチャンク（ファイル）の数"""
+    return int((site.chunks['total'].to_numpy() > 0).sum())
+
+
+def _pooled_chunks(valid):
+    """グループの各サンプルのチャンクを、出どころのサンプル名を添えて1つの表にする"""
+    parts = [s.chunks for s in valid if len(s.chunks)]
+    if not parts:
+        return pd.DataFrame(columns=['mod', 'total'])
+    name = parts[0].index.name or 'index'
+    return pd.DataFrame({
+        name: np.concatenate([c.index.to_numpy() for c in parts]),
+        'mod': np.concatenate([c['mod'].to_numpy() for c in parts]),
+        'total': np.concatenate([c['total'].to_numpy() for c in parts]),
+        'source': np.repeat([sample_label(s.sample_key) for s in valid if len(s.chunks)], [len(c) for c in parts]),
+    })
 
 
 def group_rate_table(sites, groups, method='raw', zero=None, full=None, aggregation='mean',
@@ -553,25 +575,27 @@ def group_rate_table(sites, groups, method='raw', zero=None, full=None, aggregat
         raise ValueError('ブートストラップの回数は1以上にしてください。')
     individual = rate_table(sites, method, zero=zero, full=full, ci='wilson')
     index = {(s.sample_key, s.site_key): s for s in sites}
+    # 修飾位置ごとに引けるようにしておく（位置ごとに全サイト・全行を探すと数千位置で数十秒かかる）
+    templates, controls, chunk_counts = {}, {}, {}
+    for s, r0, r1, n_chunks in zip(sites, individual.r0, individual.r1, individual.chunks):
+        templates.setdefault(s.site_key, s)
+        controls.setdefault(s.site_key, []).append((s.sample_key, r0, r1))
+        chunk_counts[id(s)] = int(n_chunks)
+    keys = sorted(templates)
     rows, details = [], []
     for name, members in groups.items():
-        keys = sorted({s.site_key for s in sites})
         for key in keys:
             found = [index[(member, key)] for member in members if (member, key) in index]
             valid = [s for s in found if s.has_unmod and s.total > 0]
-            template = next(s for s in sites if s.site_key == key)
-            selected = individual[(individual.sequence == key[0]) & (individual.kind == key[1]) &
-                                  (individual.position == key[2])]
+            template = templates[key]
             valid_keys = {v.sample_key for v in valid}
-            selected = selected[[ (e, s) in valid_keys
-                                 for e, s in zip(selected.experiment, selected['sample']) ]]
+            selected = [(r0, r1) for sample_key, r0, r1 in controls[key] if sample_key in valid_keys]
             notes = list(dict.fromkeys(note for s in valid for note in s.notes))
             if len(valid) != len(members):
                 notes.append(f'有効サンプル {len(valid)}/{len(members)}（未読込・未修飾なし・行なしを除外）')
             if len(valid) < 2:
                 notes.append('有効サンプル2未満：サンプル単位の95%区間を算出不可')
-            r0 = float(selected.r0.iloc[0]) if len(selected) else math.nan
-            r1 = float(selected.r1.iloc[0]) if len(selected) else math.nan
+            r0, r1 = map(float, selected[0]) if selected else (math.nan, math.nan)
             mod_counts = np.array([s.n_mod for s in valid], dtype=float)
             totals = np.array([s.total for s in valid], dtype=float)
             raw = (float(np.mean(mod_counts / totals)) if aggregation == 'mean' else
@@ -591,16 +615,15 @@ def group_rate_table(sites, groups, method='raw', zero=None, full=None, aggregat
             pooled = SiteCounts('グループ', name, *key, template.target,
                                 ref_base=template.ref_base, mod_base=template.mod_base,
                                 n_mod=sum(s.n_mod for s in valid), n_unmod=sum(s.n_unmod for s in valid),
-                                n_other=sum(s.n_other for s in valid), has_unmod=bool(valid))
-            parts = [s.chunks.assign(source=sample_label(s.sample_key)).reset_index() for s in valid]
-            pooled.chunks = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=['mod', 'total'])
+                                n_other=sum(s.n_other for s in valid), has_unmod=bool(valid),
+                                chunks=_pooled_chunks(valid))
             for target in {target for s in valid for target in s.values}:
                 pooled.values[target] = np.concatenate([s.values[target] for s in valid if target in s.values])
             details.append(pooled)
             row = dict(experiment='グループ', sample=name, sequence=key[0], kind=key[1], position=key[2],
                        target=template.target, site=template.site_label, n_mod=pooled.n_mod,
                        n_unmod=pooled.n_unmod, n_other=pooled.n_other, total=pooled.total,
-                       chunks=sum(int((s.chunks.total > 0).sum()) for s in valid),
+                       chunks=sum(chunk_counts[id(s)] for s in valid),
                        raw_rate=raw, raw_low=lo, raw_high=hi, r0=r0, r1=r1,
                        rate=rescale(raw, r0, r1), low=rescale(lo, r0, r1), high=rescale(hi, r0, r1),
                        note='、'.join(notes), group_name=name,

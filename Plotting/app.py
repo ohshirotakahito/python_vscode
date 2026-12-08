@@ -1600,6 +1600,28 @@ class AssemblyPanel(ttk.Frame):
             os.startfile(OUTPUT_DIR)
 
 
+def active_groups(groups, names):
+    """登録グループのうち評価に選んだもの（登録順）。選んだ同士で同じサンプルがあれば ValueError"""
+    chosen = [(name, groups[name]) for name in groups if name in names]
+    if not chosen:
+        raise ValueError('評価するグループを一覧から選んでください。')
+    try:
+        return mod.validate_groups(chosen)
+    except ValueError:
+        raise ValueError('選んだグループに同じサンプルが入っています。組み合わせを選び直してください。') from None
+
+
+def default_active_groups(groups, previous):
+    """設定を適用したとき：前に選んでいたグループは残し、新しいグループは所属が重ならない限り選ぶ"""
+    kept = [name for name in groups if name in previous]
+    seen = {key for name in kept for key in groups[name]}
+    for name, members in groups.items():
+        if name not in previous and not seen.intersection(members):
+            kept.append(name)
+            seen.update(members)
+    return [name for name in groups if name in kept]
+
+
 class ModificationPanel(ttk.Frame):
     """修飾配列（基本配列_M_22 など）と未修飾配列の、修飾位置での行数から修飾率を出す。
     0% / 100% の決め方（補正）と信頼区間の出し方を切り替えて比べられる"""
@@ -1623,12 +1645,16 @@ class ModificationPanel(ttk.Frame):
         self.full = tk.StringVar()
         self.min_q = tk.DoubleVar(value=0.0)
         self.group_mode = tk.BooleanVar(value=False)
-        self.sample_groups = {}
+        self.sample_groups = {}         # 登録した全グループ（所属の重なりも可）
+        self.active_group_names = []    # そのうち評価に使うグループ（主画面の一覧で選ぶ）
         self.group_aggregation = tk.StringVar(value=next(iter(mod.GROUP_METHODS)))
         self.display_sites = []
         self._job = None
         self._dirty = True      # 読み込み済みデータか Q の下限が変わったら数え直す
         self._counting = False  # 裏で数えている間（行はキャッシュから読むので、初回は時間がかかる）
+        self._tabulating = False   # 裏で率の表を作っている間（グループ別は数千位置で数秒かかる）
+        self._retabulate = False   # 作っている間に条件が変わった。終わったら作り直す
+        self._tabulation = 0       # 古い条件で作り終えた表を捨てるための番号
         self._site_cache = mod.SiteCache()    # 読み込みが増えても、数え済みのデータは数え直さない
         self._pending = False   # タブが隠れている間に頼まれた描画（表示したときに行う）
         self.bind('<Map>', lambda e: self._pending and e.widget is self and self.schedule_draw())
@@ -1674,6 +1700,12 @@ class ModificationPanel(ttk.Frame):
         ttk.Checkbutton(grouping, text='グループ別に修飾率を評価', variable=self.group_mode,
                         command=self.schedule_draw).pack(anchor='w')
         ttk.Button(grouping, text='グループ名・所属を設定 / 保存・読込', command=self.choose_groups).pack(fill='x')
+        ttk.Label(grouping, text='評価するグループ（Ctrl / Shift で組み合わせを選択）').pack(anchor='w', pady=(4, 0))
+        self.group_listbox = tk.Listbox(grouping, selectmode='extended', exportselection=False, height=4,
+                                        activestyle='none', relief='flat', borderwidth=0, highlightthickness=1,
+                                        highlightbackground=ui_theme.BORDER)
+        self.group_listbox.pack(fill='x')
+        self.group_listbox.bind('<<ListboxSelect>>', lambda e: self.group_selection_changed())
         self.group_summary = ttk.Label(grouping, text='グループ未設定', wraplength=300)
         self.group_summary.pack(fill='x', pady=3)
         aggregate = ttk.Combobox(grouping, textvariable=self.group_aggregation, values=list(mod.GROUP_METHODS), state='readonly', width=30)
@@ -1784,11 +1816,48 @@ class ModificationPanel(ttk.Frame):
         self.remember_sample_selection()
         def apply(groups):
             self.sample_groups = groups
+            self.active_group_names = default_active_groups(groups, self.active_group_names)
             self.group_mode.set(True)
-            self.group_summary.configure(text='\n'.join(f'{name}: {"; ".join(mod.sample_label(k) for k in members)}'
-                                                      for name, members in groups.items()))
+            self.fill_group_list()
             self.schedule_draw()
         edit_groups(self, self.sample_keys, self.sample_groups, self.selected_sample_keys, apply)
+
+    def fill_group_list(self):
+        """登録グループは名前とサンプル数だけ並べる（所属の一覧は設定画面で見る）"""
+        self.group_listbox.delete(0, 'end')
+        for i, (name, members) in enumerate(self.sample_groups.items()):
+            self.group_listbox.insert('end', f'{name}（{len(members)}サンプル）')
+            if name in self.active_group_names:
+                self.group_listbox.selection_set(i)
+        self.group_listbox.configure(height=min(max(len(self.sample_groups), 2), 6))
+        self.update_group_summary()
+
+    def group_selection_changed(self):
+        names = list(self.sample_groups)
+        self.active_group_names = [names[i] for i in self.group_listbox.curselection()]
+        self.update_group_summary()
+        self.schedule_draw()
+
+    def update_group_summary(self):
+        if not self.sample_groups:
+            text = 'グループ未設定'
+        else:
+            try:
+                chosen = active_groups(self.sample_groups, self.active_group_names)
+                text = f'評価：{len(chosen)}グループ・{sum(map(len, chosen.values()))}サンプル'
+            except ValueError as exc:
+                text = str(exc)
+        self.group_summary.configure(text=text)
+
+    def group_message(self):
+        """グループ別に評価できないときの案内（評価できるなら空）"""
+        if not self.sample_groups:
+            return 'グループ未設定です。\n「グループ名・所属を設定」でサンプルを登録してください。'
+        try:
+            active_groups(self.sample_groups, self.active_group_names)
+        except ValueError as exc:
+            return str(exc)
+        return ''
 
     def datasets(self):
         return [mod.dataset_from(r) for r in self.app.datasets.values() if r.rows]
@@ -1940,45 +2009,98 @@ class ModificationPanel(ttk.Frame):
         """保存の前に最新の結果にする。数えている途中なら、終わってから保存してもらう"""
         if self._job:
             self.after_cancel(self._job)
-        self.draw()
+        self.draw(wait=True)
         if self._counting:
             messagebox.showinfo(title, '修飾率を数えています。数え終わってから、もう一度保存してください。', parent=self)
             return False
         return True
 
-    def draw(self):
+    def draw(self, wait=False):
+        """率の表を作って描く。表は裏で作る（画面を止めない）。wait=True なら作り終えるまで待つ（保存の前）"""
         self._job = None
         self._pending = False
         if self._dirty or self._counting:
             self.start_count()
             return
+        if self._tabulating and not wait:
+            self._retabulate = True     # いま作っている表が終わってから、今の条件で作り直す
+            return
         method = mod.METHODS[self.method.get()]
         self.remember_sample_selection()
-        chosen = self.selected_sample_keys
-        self.ci_combo.configure(state='disabled' if self.group_mode.get() else 'readonly')
-        self.tree.heading('sample', text='グループ' if self.group_mode.get() else 'サンプル')
-        self.display_sites = self.sites
-        if self.group_mode.get():
-            if not self.sample_groups:
-                self.table = None
-                self.tree.delete(*self.tree.get_children())
-                self.render()
-                return
-            table, self.display_sites = mod.group_rate_table(self.sites, self.sample_groups, method,
-                zero=self.control_key(self.zero), full=self.control_key(self.full),
-                aggregation=mod.GROUP_METHODS[self.group_aggregation.get()])
+        chosen = set(self.selected_sample_keys)
+        group = self.group_mode.get()
+        self.ci_combo.configure(state='disabled' if group else 'readonly')
+        self.tree.heading('sample', text='グループ' if group else 'サンプル')
+        if group:
+            try:
+                chosen_groups = active_groups(self.sample_groups, self.active_group_names)
+            except ValueError:
+                chosen_groups = {}
+        if group and not chosen_groups:
+            self.display_sites = self.sites
+            self.table = None
+            self.tree.delete(*self.tree.get_children())
+            self.render()
+            return
+        sites = self.sites
+        zero, full = self.control_key(self.zero), self.control_key(self.full)
+        targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
+        if group:
+            groups, aggregation = chosen_groups, mod.GROUP_METHODS[self.group_aggregation.get()]
+
+            def compute():
+                return mod.group_rate_table(sites, groups, method, zero=zero, full=full, aggregation=aggregation)
         else:
             # 選択中のサンプルと対照だけ計算する（全サンプル分のブートストラップは重い）
-            zero, full = self.control_key(self.zero), self.control_key(self.full)
-            needed = set(chosen) | {zero, full}
-            table = mod.rate_table([s for s in self.sites if s.sample_key in needed], method,
-                                   zero=zero, full=full, ci=mod.CI_METHODS[self.ci.get()])
-        targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
-        keep = [(self.group_mode.get() or (e, s) in chosen) and sequence in targets
-                for e, s, sequence in zip(table['experiment'], table['sample'], table['sequence'])]
-        self.table = table[keep].reset_index(drop=True)
-        self.fill_tree()
-        self.render()
+            ci, needed = mod.CI_METHODS[self.ci.get()], chosen | {zero, full}
+
+            def compute():
+                return mod.rate_table([s for s in sites if s.sample_key in needed], method,
+                                      zero=zero, full=full, ci=ci), sites
+
+        def finish(table, display_sites):
+            keep = [(group or (e, s) in chosen) and sequence in targets
+                    for e, s, sequence in zip(table['experiment'], table['sample'], table['sequence'])]
+            self.display_sites = display_sites
+            self.table = table[keep].reset_index(drop=True)
+            self.fill_tree()
+            self.render()
+
+        self._tabulation = getattr(self, '_tabulation', 0) + 1
+        if wait:
+            finish(*compute())
+            return
+        token, out = self._tabulation, queue.Queue()
+        self._tabulating = True
+        if group:
+            self.show_figure_message('グループ別に集計しています…')
+
+        def work():
+            try:
+                out.put(('done', compute()))
+            except Exception as exc:  # 画面に出す
+                out.put(('error', exc))
+
+        def poll():
+            if not self.winfo_exists():
+                return
+            if out.empty():
+                self.after(100, poll)
+                return
+            kind, value = out.get_nowait()
+            self._tabulating = False
+            if self._retabulate:
+                self._retabulate = False
+                self.draw()
+            elif token != self._tabulation:
+                return                  # 保存の前に、待って作り直した表がある
+            elif kind == 'error':
+                self.show_figure_message(describe_error(value).replace('描画', '計算'))
+            else:
+                finish(*value)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.after(100, poll)
 
     def fill_tree(self):
         previous = self.tree.selection()
@@ -2008,8 +2130,8 @@ class ModificationPanel(ttk.Frame):
     def render(self):
         if self.table is None or self.table.empty:
             self.figure.clear()
-            message = ('グループ未設定です。\n「グループ名・所属を設定」でサンプルを登録してください。'
-                       if self.group_mode.get() and not self.sample_groups else
+            message = (self.group_message()
+                       if self.group_mode.get() and self.group_message() else
                        '選択条件に一致する結果がありません。\nサンプル・ターゲットの選択と読み込み済み配列を確認してください。')
             self.figure.text(0.5, 0.5, message,
                              ha='center', va='center', fontsize=11, color='#555555')
@@ -2021,7 +2143,12 @@ class ModificationPanel(ttk.Frame):
         if not self.ready_to_save('サンプル別の修飾率をCSV保存'):
             return
         self.remember_sample_selection()
-        membership = {key: name for name, members in self.sample_groups.items() for key in members}
+        try:
+            chosen_groups = active_groups(self.sample_groups, self.active_group_names) if self.group_mode.get() else {}
+        except ValueError as exc:
+            messagebox.showinfo('保存', str(exc), parent=self)
+            return
+        membership = {key: name for name, members in chosen_groups.items() for key in members}
         samples = sorted(membership if self.group_mode.get() else self.selected_sample_keys)
         targets = {self.target_sequences[i] for i in self.target_listbox.curselection()}
         sample_set = set(samples)
@@ -2053,9 +2180,14 @@ class ModificationPanel(ttk.Frame):
 
     def save_group_comparison_csv(self):
         title = '群間比較表をCSV保存'
-        if len(self.sample_groups) != 2:
-            messagebox.showinfo(title, '「グループ名・所属を設定」で、比べる2つのグループを登録してください。'
-                                f'（現在 {len(self.sample_groups)} グループ）', parent=self)
+        try:
+            chosen_groups = active_groups(self.sample_groups, self.active_group_names)
+        except ValueError as exc:
+            messagebox.showinfo(title, str(exc), parent=self)
+            return
+        if len(chosen_groups) != 2:
+            messagebox.showinfo(title, '「評価するグループ」の一覧で、比べる2つのグループを選んでください。'
+                                f'（現在 {len(chosen_groups)} グループ選択）', parent=self)
             return
         if not self.ready_to_save(title):
             return
@@ -2064,7 +2196,7 @@ class ModificationPanel(ttk.Frame):
         self.configure(cursor='watch')
         self.update_idletasks()
         try:
-            out = mod.group_comparison_table([s for s in self.sites if s.sequence in targets], self.sample_groups,
+            out = mod.group_comparison_table([s for s in self.sites if s.sequence in targets], chosen_groups,
                                              method, zero=self.control_key(self.zero), full=self.control_key(self.full))
         except ValueError as exc:
             messagebox.showerror(title, str(exc), parent=self)

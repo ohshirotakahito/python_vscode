@@ -30,13 +30,14 @@ def edit_groups(parent, sample_keys, groups, selected, on_apply):
             samples.selection_set(i)
     listing = tk.Listbox(dialog, height=7, exportselection=False)
     listing.pack(fill='x', padx=10, pady=5)
-    status = ttk.Label(dialog, text='グループを選択すると編集できます。追加・更新後に「適用」を押してください。', wraplength=680)
+    status = ttk.Label(dialog, text='グループを選択すると編集できます。追加・更新後に「適用」を押してください。'
+                       '同じサンプルを複数のグループに登録でき、評価するグループは主画面の一覧で選び替えます。', wraplength=680)
     status.pack(fill='x', padx=10)
 
     def refresh():
         listing.delete(0, 'end')
         for label, members in draft:
-            listing.insert('end', f'{label}: {"; ".join(sample_label(k) for k in members)}')
+            listing.insert('end', f'{label}（{len(members)}）: {"; ".join(sample_label(k) for k in members)}')
 
     def put(update=False):
         selection = listing.curselection()
@@ -55,7 +56,7 @@ def edit_groups(parent, sample_keys, groups, selected, on_apply):
         else:
             candidate.append((label, members))
         try:
-            validate_groups(candidate)
+            validate_groups(candidate, allow_overlap=True)
         except ValueError as error:
             messagebox.showerror('設定エラー', str(error), parent=dialog)
             return
@@ -81,7 +82,7 @@ def edit_groups(parent, sample_keys, groups, selected, on_apply):
         refresh()
 
     def checked():
-        result = validate_groups(draft)
+        result = validate_groups(draft, allow_overlap=True)
         missing = {key for members in result.values() for key in members} - set(sample_keys)
         if missing:
             raise ValueError('未読込の所属サンプルがあります: ' + '; '.join(map(sample_label, sorted(missing))))
@@ -114,7 +115,7 @@ def edit_groups(parent, sample_keys, groups, selected, on_apply):
             if not isinstance(data, dict) or any(not isinstance(v, list) or any(
                     not isinstance(k, list) or len(k) != 2 or any(not isinstance(x, str) for x in k) for k in v) for v in data.values()):
                 raise ValueError('修飾率のグループ設定JSONを指定してください。')
-            draft[:] = list(validate_groups(data.items()).items())
+            draft[:] = list(validate_groups(data.items(), allow_overlap=True).items())
             refresh()
         except (ValueError, OSError) as error:
             messagebox.showerror('読込エラー', str(error), parent=dialog)
