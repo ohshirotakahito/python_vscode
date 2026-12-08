@@ -127,77 +127,44 @@ class App(tk.Tk):
         self.restore_initial = True
         ui_theme.header(self, '実験データ整理', '測定フォルダ（実験ID）の転送セット作成・照合・コピーと履歴管理',
                         '\uE8AB', ui_theme.EXMANAGER, on_close=self.close).pack(fill='x')
-        self.main_split = tk.PanedWindow(self, orient='vertical', sashwidth=6, sashrelief='flat',
-                                         background=ui_theme.BORDER, borderwidth=0, opaqueresize=True)
-        self.main_split.pack(fill='both', expand=True)
-        upper = ttk.Frame(self.main_split)
-        registered = ttk.Frame(self.main_split)
-        lower = ttk.Frame(self.main_split)
-        self.main_split.add(upper, minsize=350, stretch='always')
-        self.main_split.add(registered, minsize=130, stretch='always')
-        self.main_split.add(lower, minsize=300, stretch='always')
-        pc_panel = ttk.Frame(upper, padding=(10, 5))
+        # 上：PC・1. コピー元・2. 保存先の選択欄（横長の帯）。管理用のボタンはメニューにまとめる
+        top = ttk.Frame(self, padding=(10, 2, 10, 0))
+        top.pack(fill='x')
+        pc_panel = ttk.Frame(top, padding=(0, 3))
         pc_panel.pack(fill='x')
         self.pc_label = ttk.Label(pc_panel)
         self.pc_label.pack(side='left')
         ttk.Button(pc_panel, text='このPCの設定', command=self.configure_pc).pack(side='right')
-        source_tab = ttk.LabelFrame(upper, text='1. コピー元の設定・確認', padding=(0, 4, 0, 2))
-        source_tab.pack(fill='x', padx=10)
-        destination_tab = ttk.LabelFrame(upper, text='2. 保存先の選択', padding=(0, 4, 0, 2))
-        select = ttk.Frame(source_tab, padding=(0, 0, 0, 4))
+        self.menu_button(pc_panel, '表・CSVの閲覧・編集 ▾', [
+            ('保存履歴を開く', self.open_history_window),
+            None,
+            ('装置表・メンバー表を再読み込み', lambda: self.load()),
+            ('装置CSVを閲覧・編集', lambda: self.edit_csv('machine')),
+            ('メンバー表を閲覧・編集', lambda: self.edit_csv('operator')),
+            None,
+            ('保存先の共有CSVを閲覧・編集', lambda: self.edit_roots()),
+            ('保存履歴（LabVIEW版CSV）を閲覧・編集', lambda: self.edit_csv('legacy')),
+            ('保存履歴（Python版CSV）を閲覧・編集', lambda: self.edit_csv('local')),
+        ]).pack(side='right', padx=6)
+        source_tab = ttk.LabelFrame(top, text='1. コピー元の設定・確認', padding=(0, 2, 0, 2))
+        source_tab.pack(fill='x')
+        select = ttk.Frame(source_tab)
         select.pack(fill='x')
         for n, (key, label) in enumerate([('machine','装置'), ('selection','コピー元'), ('uploader','転送者')]):
-            ttk.Label(select, text=label).grid(row=(n//4)*2, column=n%4, sticky='w')
+            ttk.Label(select, text=label).grid(row=0, column=n*2, sticky='w', padx=(8 if n else 4, 4))
             self.vars[key] = tk.StringVar()
-            box = ttk.Combobox(select, textvariable=self.vars[key], state='readonly', width=27)
-            box.grid(row=(n//4)*2+1, column=n%4, padx=4, pady=4)
+            box = ttk.Combobox(select, textvariable=self.vars[key], state='readonly', width=22 if key != 'selection' else 15)
+            box.grid(row=0, column=n*2+1, padx=(0, 4), pady=3)
             self.boxes[key] = box
         self.boxes['selection']['values'] = ('Recent_Data', 'Archived_Data')
         self.vars['selection'].set('Recent_Data')
         for key in ('machine', 'selection'):
             self.boxes[key].bind('<<ComboboxSelected>>', lambda event: self.show_cached_sources())
-        ttk.Button(select, text='① コピー元一覧を更新', style='Primary.TButton', command=self.ask_sources).grid(row=1, column=3, sticky='w', padx=(12, 4))
-        ttk.Button(select, text='装置表・メンバー表を再読み込み', style='Conditional.TButton', command=self.load).grid(row=1, column=4, sticky='w', padx=4)
-        ttk.Button(select, text='保存履歴を開く', command=self.open_history_window).grid(row=1, column=5, sticky='w', padx=4)
-        ttk.Button(select, text='装置CSVを閲覧・編集', command=lambda: self.edit_csv('machine')).grid(row=1, column=6, sticky='w', padx=4)
-        ttk.Button(select, text='メンバー表を閲覧・編集', command=lambda: self.edit_csv('operator')).grid(row=1, column=7, sticky='w', padx=4)
-        batch = ttk.Frame(source_tab)
-        batch.pack(fill='x', padx=4, pady=(0, 4))
-        ttk.Button(batch, text='全装置のRecent_Dataを更新', command=self.sources_all).pack(side='left', padx=4)
-        ttk.Button(batch, text='全装置のRecent_Data＋Archived_Dataを更新',
-                   command=lambda: self.sources_all(include_archived=True)).pack(side='left', padx=4)
-        self.source_label = ttk.Label(upper, text='黄色の行：履歴あり ／ 無地の行：履歴なし ／ 紫の行：セット登録済み（履歴だけではスキップしません）')
-        self.source_label.pack(anchor='w', padx=10, pady=(6, 0))
-        tree_frame = ttk.Frame(upper)
-        tree_frame.pack(fill='x', padx=10)
-        tree_frame.rowconfigure(0, weight=1)
-        tree_frame.columnconfigure(0, weight=1)
-        self.tree = ttk.Treeview(tree_frame, columns=('name','10khz','100khz','history','destinations','latest','plan'), show='headings', height=4, selectmode='extended')
-        # 計画: 計測PC（AXN）の Ex Info・G PSET で決めた送り先（machinedb\PLAN\MeasurementLinks.jsonl）
-        self.tree.heading('plan', text='計画（Ex Info の送り先）')
-        self.tree.column('plan', width=360)
-        self.tree.heading('10khz', text='10kHz件数')
-        self.tree.heading('100khz', text='100kHz件数')
-        self.tree.column('10khz', width=90, stretch=False, anchor='e')
-        self.tree.column('100khz', width=90, stretch=False, anchor='e')
-        self.tree.heading('name', text='実験ID（Ctrl / Shiftで複数選択）')
-        self.tree.heading('history', text='履歴件数')
-        self.tree.heading('destinations', text='保存先数')
-        self.tree.heading('latest', text='最終保存日時')
-        self.tree.column('name', width=390)
-        self.tree.column('history', width=90, stretch=False)
-        self.tree.column('destinations', width=90, stretch=False)
-        self.tree.column('latest', width=180, stretch=False)
-        self.tree.tag_configure('yes', background=ui_theme.row('warning', 0.2), foreground=ui_theme.TEXT)
-        self.tree.tag_configure('no', background=ui_theme.FIELD, foreground=ui_theme.TEXT)
-        # 3. の転送セットに登録済みのコピー元（同じものを重ねて登録しないための目印）
-        self.tree.tag_configure('in_set', background=ui_theme.row('violet', 0.32), foreground=ui_theme.TEXT)
-        self.tree.grid(row=0, column=0, sticky='nsew')
-        self.add_scrollbars(tree_frame, self.tree)
-        self.source_histories = {}
-        self.tree.bind('<<TreeviewSelect>>', self.show_history)
-        self.tree.bind('<ButtonRelease-1>', self.show_history)
-        self.tree.bind('<KeyRelease>', self.show_history)
+        ttk.Button(select, text='① コピー元一覧を更新', style='Primary.TButton', command=self.ask_sources).grid(row=0, column=6, sticky='w', padx=(12, 4))
+        self.menu_button(select, '全装置を一括更新 ▾', [
+            ('全装置のRecent_Dataを更新', self.sources_all),
+            ('全装置のRecent_Data＋Archived_Dataを更新', lambda: self.sources_all(include_archived=True)),
+        ]).grid(row=0, column=7, sticky='w', padx=4)
         self.history_window = tk.Toplevel(self)
         self.history_window.withdraw()
         self.history_window.title('保存履歴')
@@ -215,93 +182,142 @@ class App(tk.Tk):
             self.history_tree.column(key, width=width)
         self.history_tree.grid(row=0, column=0, sticky='nsew')
         self.add_scrollbars(history_frame, self.history_tree)
-        destination_tab.pack(fill='x', padx=10, pady=(8, 0))
-        panel = ttk.Frame(destination_tab)
-        panel.pack(fill='x')
-        fields = [('db', '装置表・メンバー表のフォルダ', str(core.DB)), ('legacy', 'LabVIEW版履歴CSV', str(core.DB / 'Uploader.csv')), ('local', 'Python版履歴CSV', str(core.BASE / 'logs' / 'Uploader_python.csv')), ('root', '保存先の共有', r'\\Rackstation\analysis')]
         self.vars['db'] = tk.StringVar(value=str(core.DB))
-        fields = [field for field in fields if field[0] != 'db']
-        for n, (key, label, default) in enumerate(fields):
-            self.vars[key] = tk.StringVar(value=default)
-            if key in ('legacy', 'local'):
-                continue
-            ttk.Label(panel, text=label).grid(row=0, column=0, sticky='w')
-            if key == 'root':
-                root_panel = ttk.Frame(panel)
-                root_panel.grid(row=0, column=1, sticky='w')
-                self.boxes['root'] = ttk.Combobox(root_panel, textvariable=self.vars[key], state='readonly', width=45)
-                self.boxes['root'].grid(row=0, column=0, sticky='ew')
-                self.boxes['root'].bind('<<ComboboxSelected>>', lambda event: self.load_destinations())
-                ttk.Button(root_panel, text='保存先の共有CSVを閲覧・編集', command=self.edit_roots).grid(row=0, column=1, padx=(8, 0))
-            else:
-                ttk.Entry(panel, textvariable=self.vars[key], width=95).grid(row=n, column=1, sticky='ew')
-        panel.columnconfigure(1, weight=1)
-        loaders = ttk.Frame(root_panel)
-        loaders.grid(row=0, column=2, sticky='w')
-        ttk.Button(loaders, text='保存先一覧を読み込み', style='Conditional.TButton', command=self.load_destinations).pack(side='left', padx=8)
-        for label, key in [('LabVIEW版CSV', 'legacy'), ('Python版CSV', 'local')]:
-            ttk.Button(loaders, text=label + 'を閲覧・編集', command=lambda k=key: self.edit_csv(k)).pack(side='left', padx=3)
-        select = ttk.Frame(destination_tab, padding=(0, 2, 0, 0))
-        select.pack(fill='x')
-        for n, (key, label) in enumerate([('experiment','保存先プロジェクト'), ('sample','保存先サンプル'), ('kind','計測区分')]):
-            ttk.Label(select, text=label).grid(row=(n//4)*2, column=n%4, sticky='w')
+        self.vars['legacy'] = tk.StringVar(value=str(core.DB / 'Uploader.csv'))
+        self.vars['local'] = tk.StringVar(value=str(core.BASE / 'logs' / 'Uploader_python.csv'))
+        self.vars['root'] = tk.StringVar(value=r'\\Rackstation\analysis')
+        destination_tab = ttk.LabelFrame(top, text='2. 保存先の選択', padding=(0, 2, 0, 2))
+        destination_tab.pack(fill='x', pady=(4, 0))
+        row1 = ttk.Frame(destination_tab)
+        row1.pack(fill='x')
+        ttk.Label(row1, text='保存先の共有').pack(side='left', padx=(4, 4))
+        self.boxes['root'] = ttk.Combobox(row1, textvariable=self.vars['root'], state='readonly', width=24)
+        self.boxes['root'].pack(side='left', pady=3)
+        self.boxes['root'].bind('<<ComboboxSelected>>', lambda event: self.load_destinations())
+        ttk.Button(row1, text='保存先一覧を読み込み', style='Conditional.TButton', command=self.load_destinations).pack(side='left', padx=(6, 4))
+        for key, label in [('experiment','保存先プロジェクト'), ('sample','保存先サンプル')]:
+            ttk.Label(row1, text=label).pack(side='left', padx=(10, 4))
             self.vars[key] = tk.StringVar()
-            box = ttk.Combobox(select, textvariable=self.vars[key], state='readonly', width=27)
-            box.grid(row=(n//4)*2+1, column=n%4, padx=4, pady=4)
-            self.boxes[key] = box
+            self.boxes[key] = ttk.Combobox(row1, textvariable=self.vars[key], state='readonly', width=26)
+            self.boxes[key].pack(side='left')
+        row2 = ttk.Frame(destination_tab)
+        row2.pack(fill='x')
+        ttk.Label(row2, text='計測区分').pack(side='left', padx=(4, 4))
+        self.vars['kind'] = tk.StringVar()
+        self.boxes['kind'] = ttk.Combobox(row2, textvariable=self.vars['kind'], state='readonly', width=8)
+        self.boxes['kind'].pack(side='left', pady=3)
         self.boxes['kind']['values'] = ('Sample', 'Blank')
         self.vars['kind'].set('Sample')
         self.boxes['experiment'].bind('<<ComboboxSelected>>', self.samples)
         self.boxes['sample'].bind('<<ComboboxSelected>>', lambda event: self.show_plan())
         # サンプル台帳: 保存先サンプルのサンプルの種類・BNAL に回すか（変えるとすぐ台帳に保存する）
-        plan_row = ttk.Frame(destination_tab, padding=(0, 2, 0, 4))
-        plan_row.pack(fill='x')
-        ttk.Label(plan_row, text='サンプル台帳').pack(side='left', padx=(4, 8))
+        ttk.Label(row2, text='台帳').pack(side='left', padx=(14, 0))
         self.plan_vars = {}
         for key, label, choices in (('kind', 'サンプルの種類', PLAN_KINDS), ('bnal', 'BNAL', PLAN_BNAL)):
-            ttk.Label(plan_row, text=label).pack(side='left', padx=(8, 4))
+            ttk.Label(row2, text=label).pack(side='left', padx=(8, 4))
             self.plan_vars[key] = tk.StringVar()
-            box = ttk.Combobox(plan_row, textvariable=self.plan_vars[key], values=choices, state='disabled', width=10)
+            box = ttk.Combobox(row2, textvariable=self.plan_vars[key], values=choices, state='disabled', width=10)
             box.pack(side='left')
             box.bind('<<ComboboxSelected>>', lambda event: self.save_plan())
             self.boxes['plan_' + key] = box
-        self.plan_status = ttk.Label(plan_row, style='Muted.TLabel', text='保存先サンプルを選ぶと表示します')
-        self.plan_status.pack(side='left', padx=12)
-        ttk.Button(select, text='② 選択内容を転送セットに追加', style='Primary.TButton', command=self.add_set).grid(row=1, column=3, sticky='w', padx=(12, 4))
-        ttk.Button(select, text='保存先プロジェクト・サンプルを追加', style='Conditional.TButton', command=self.add_destination).grid(row=1, column=4, sticky='w', padx=4)
-        ttk.Button(select, text='計画どおりにセットへ追加', style='Primary.TButton', command=self.add_planned_sets).grid(row=1, column=5, sticky='w', padx=4)
+        ttk.Button(row2, text='② 選択内容を転送セットに追加', style='Primary.TButton', command=self.add_set).pack(side='left', padx=(16, 4))
+        ttk.Button(row2, text='計画どおりにセットへ追加', style='Primary.TButton', command=self.add_planned_sets).pack(side='left', padx=4)
+        ttk.Button(row2, text='保存先を新規追加', style='Conditional.TButton', command=self.add_destination).pack(side='left', padx=4)
+        self.plan_status = ttk.Label(destination_tab, style='Muted.TLabel', text='保存先サンプルを選ぶと台帳を表示します')
+        self.plan_status.pack(anchor='w', padx=4)
+        destination_tab.bind('<Configure>', lambda event: self.plan_status.configure(wraplength=max(200, event.width - 16)))
+
+        # 中：1. のコピー元一覧（左）と 3. の転送セット（右）を横に並べ、縦はできるだけ表に使う。
+        # 下：進捗とファイル予定／ログ。境目はどちらもドラッグで動かせる
+        self.main_split = tk.PanedWindow(self, orient='vertical', sashwidth=6, sashrelief='flat',
+                                         background=ui_theme.BORDER, borderwidth=0, opaqueresize=True)
+        self.main_split.pack(fill='both', expand=True, pady=(6, 0))
+        self.work_split = tk.PanedWindow(self.main_split, orient='horizontal', sashwidth=6, sashrelief='flat',
+                                         background=ui_theme.BORDER, borderwidth=0, opaqueresize=True)
+        lower = ttk.Frame(self.main_split)
+        self.main_split.add(self.work_split, minsize=260, stretch='always')
+        self.main_split.add(lower, minsize=180, stretch='always')
+        source_side = ttk.Frame(self.work_split, padding=(10, 0, 4, 0))
+        registered = ttk.Frame(self.work_split, padding=(4, 0, 10, 0))
+        self.work_split.add(source_side, minsize=360, stretch='always')
+        self.work_split.add(registered, minsize=360, stretch='always')
+        self.source_label = ttk.Label(source_side, text='黄色の行：履歴あり ／ 無地の行：履歴なし ／ 紫の行：セット登録済み（履歴だけではスキップしません）')
+        self.source_label.pack(anchor='w', fill='x')
+        source_side.bind('<Configure>', lambda event: self.source_label.configure(wraplength=max(200, event.width - 8)))
+        tree_frame = ttk.Frame(source_side)
+        tree_frame.pack(fill='both', expand=True)
+        tree_frame.rowconfigure(0, weight=1)
+        tree_frame.columnconfigure(0, weight=1)
+        self.tree = ttk.Treeview(tree_frame, columns=('name','10khz','100khz','history','destinations','latest','plan'), show='headings', height=12, selectmode='extended')
+        # 計画: 計測PC（AXN）の Ex Info・G PSET で決めた送り先（machinedb\PLAN\MeasurementLinks.jsonl）
+        self.tree.heading('plan', text='計画（Ex Info の送り先）')
+        self.tree.column('plan', width=300)
+        self.tree.heading('10khz', text='10kHz件数')
+        self.tree.heading('100khz', text='100kHz件数')
+        self.tree.column('10khz', width=80, stretch=False, anchor='e')
+        self.tree.column('100khz', width=85, stretch=False, anchor='e')
+        self.tree.heading('name', text='実験ID（Ctrl / Shiftで複数選択）')
+        self.tree.heading('history', text='履歴件数')
+        self.tree.heading('destinations', text='保存先数')
+        self.tree.heading('latest', text='最終保存日時')
+        self.tree.column('name', width=320)
+        self.tree.column('history', width=70, stretch=False)
+        self.tree.column('destinations', width=70, stretch=False)
+        self.tree.column('latest', width=150, stretch=False)
+        self.tree.tag_configure('yes', background=ui_theme.row('warning', 0.2), foreground=ui_theme.TEXT)
+        self.tree.tag_configure('no', background=ui_theme.FIELD, foreground=ui_theme.TEXT)
+        # 3. の転送セットに登録済みのコピー元（同じものを重ねて登録しないための目印）
+        self.tree.tag_configure('in_set', background=ui_theme.row('violet', 0.32), foreground=ui_theme.TEXT)
+        self.tree.grid(row=0, column=0, sticky='nsew')
+        self.add_scrollbars(tree_frame, self.tree)
+        self.source_histories = {}
+        self.tree.bind('<<TreeviewSelect>>', self.show_history)
+        self.tree.bind('<ButtonRelease-1>', self.show_history)
+        self.tree.bind('<KeyRelease>', self.show_history)
         self.registration_summary = ttk.Label(registered, text='3. 登録した組み合わせ：0セット — コピー元を複数選択 → 保存先サンプルを選択 → ②で追加。サンプルごとに繰り返せます。')
-        self.registration_summary.pack(anchor='w', padx=10, pady=(4, 0))
+        self.registration_summary.pack(anchor='w', fill='x')
+        # 操作欄は下から詰めて置き、狭いときは表のほうが縮むようにする
+        self.copy_hint = ttk.Label(registered, text='', wraplength=600)
+        self.copy_hint.pack(side='bottom', anchor='w', fill='x', pady=(2, 2))
+        run_row = ttk.Frame(registered)
+        run_row.pack(side='bottom', fill='x', pady=(4, 0))
+        ttk.Button(run_row, text='③ コピー予定作成', style='Primary.TButton', command=self.preview).pack(side='left')
+        ttk.Button(run_row, text='④ 予定表を別窓で確認', style='Primary.TButton', command=self.open_plan_window).pack(side='left', padx=4)
+        self.copy_button = ttk.Button(run_row, text='⑤ 全セットを一括コピー', style='Execute.TButton', command=self.copy)
+        self.copy_button.pack(side='left', padx=4)
+        actions = ttk.Frame(registered)
+        actions.pack(side='bottom', fill='x', pady=(4, 0))
+        ttk.Button(actions, text='選択セット削除', style='Conditional.TButton', command=self.remove_set).pack(side='left')
+        ttk.Button(actions, text='登録内容を編集…', style='Conditional.TButton', command=self.open_sets_window).pack(side='left', padx=4)
+        ttk.Button(actions, text='簡易チェック', style='Conditional.TButton', command=lambda: self.check_set_duplicates(quick=True)).pack(side='left', padx=4)
+        self.allow_name_mismatch = tk.BooleanVar(value=False)
+        ttk.Checkbutton(actions, text='名前の不一致を確認したうえでコピーする',
+                        variable=self.allow_name_mismatch,
+                        command=self.update_copy_button).pack(side='left', padx=(12, 0))
+        registered.bind('<Configure>', lambda event: (
+            self.copy_hint.configure(wraplength=max(200, event.width - 16)),
+            self.registration_summary.configure(wraplength=max(200, event.width - 16))))
         batch_frame = ttk.Frame(registered)
-        batch_frame.pack(fill='both', expand=True, padx=10)
+        batch_frame.pack(fill='both', expand=True)
         batch_frame.rowconfigure(0, weight=1)
         batch_frame.columnconfigure(0, weight=1)
-        self.batch_tree = ttk.Treeview(batch_frame, columns=('set','folders','source','target','ex_plan','plan','name_check','source10','target10','source100','target100','duplicates','nonduplicates','person'), show='headings', height=4, selectmode='extended')
+        self.batch_tree = ttk.Treeview(batch_frame, columns=('set','folders','source','target','ex_plan','plan','name_check','source10','target10','source100','target100','duplicates','nonduplicates','person'), show='headings', height=12, selectmode='extended')
         # 名前の照合が「不一致」「判定不可」のセットは行を橙にする（一致しなくても正しい場合があるので目安）
         self.batch_tree.tag_configure('name_mismatch', background=ui_theme.row('warning', 0.22), foreground=ui_theme.TEXT)
-        for key, title, width in [('set','セット',55),('folders','計測フォルダ数',100),('source','コピー元計測フォルダ（複数可）',330),('target','保存先サンプル（1か所）・計測区分',360),('ex_plan','計画との照合',130),('plan','台帳（種類・BNAL）',150),('name_check','名前の照合',170),('source10','元10kHz',90),('target10','先10kHz',90),('source100','元100kHz',90),('target100','先100kHz',90),('duplicates','内容重複確認',160),('nonduplicates','重複なし（TDMS）',180),('person','転送者',160)]:
+        for key, title, width in [('set','セット',45),('folders','計測フォルダ数',95),('source','コピー元計測フォルダ（複数可）',280),('target','保存先サンプル（1か所）・計測区分',300),('ex_plan','計画との照合',120),('plan','台帳（種類・BNAL）',140),('name_check','名前の照合',150),('source10','元10kHz',75),('target10','先10kHz',75),('source100','元100kHz',80),('target100','先100kHz',80),('duplicates','内容重複確認',140),('nonduplicates','重複なし（TDMS）',150),('person','転送者',140)]:
             self.batch_tree.heading(key, text=title)
             self.batch_tree.column(key, width=width)
         self.batch_tree.grid(row=0, column=0, sticky='nsew')
         self.add_scrollbars(batch_frame, self.batch_tree)
-        actions = ttk.Frame(lower, padding=(10, 4))
-        actions.pack(fill='x')
-        ttk.Button(actions, text='選択セット削除', style='Conditional.TButton', command=self.remove_set).pack(side='left')
-        ttk.Button(actions, text='登録内容を編集…', style='Conditional.TButton', command=self.open_sets_window).pack(side='left', padx=4)
-        ttk.Button(actions, text='簡易チェック', style='Conditional.TButton', command=lambda: self.check_set_duplicates(quick=True)).pack(side='left', padx=8)
-        ttk.Button(actions, text='③ コピー予定作成', style='Primary.TButton', command=self.preview).pack(side='left', padx=4)
-        ttk.Button(actions, text='④ 予定表を別窓で確認', style='Primary.TButton', command=self.open_plan_window).pack(side='left', padx=4)
-        self.copy_button = ttk.Button(actions, text='⑤ 全セットを一括コピー', style='Execute.TButton', command=self.copy)
-        self.copy_button.pack(side='left')
-        self.allow_name_mismatch = tk.BooleanVar(value=False)
-        ttk.Checkbutton(lower, text='名前の不一致を確認したうえでコピーする',
-                        variable=self.allow_name_mismatch,
-                        command=self.update_copy_button).pack(anchor='w', padx=10, pady=(6, 0))
-        self.copy_hint = ttk.Label(lower, text='', wraplength=1000)
-        self.copy_hint.pack(anchor='w', padx=10, pady=(2, 4))
+        # 起動直後は 1. と 3. を半分ずつにする
+        # 下の予定表・ログは小さめにして、上の 2 つの表に高さを回す
+        def initial_sashes():
+            self.work_split.sash_place(0, self.work_split.winfo_width() // 2, 0)
+            self.main_split.sash_place(0, 0, max(260, self.main_split.winfo_height() - 230))
+        self.after(300, initial_sashes)
 
         self.update_pc_display()
-        progress_frame = ttk.Frame(lower, padding=(10, 0))
+        progress_frame = ttk.Frame(lower, padding=(10, 4, 10, 0))
         progress_frame.pack(fill='x')
         self.progress_text = tk.StringVar(value='待機中')
         ttk.Label(progress_frame, textvariable=self.progress_text).pack(anchor='w')
@@ -317,7 +333,7 @@ class App(tk.Tk):
         self.details_tabs.add(plan_frame, text='全セット・全ファイルの予定／結果')
         plan_frame.rowconfigure(0, weight=1)
         plan_frame.columnconfigure(0, weight=1)
-        self.plan_tree = ttk.Treeview(plan_frame, columns=('set','action','rate','source','destination'), show='headings', height=6)
+        self.plan_tree = ttk.Treeview(plan_frame, columns=('set','action','rate','source','destination'), show='headings', height=4)
         for key, title, width in [('set','セット',55), ('action','コピー予定',180), ('rate','区分',90), ('source','保存元ファイル',450), ('destination','保存先ファイル',450)]:
             self.plan_tree.heading(key, text=title)
             self.plan_tree.column(key, width=width)
@@ -344,6 +360,19 @@ class App(tk.Tk):
         self.after(100, self.poll)
         self.protocol('WM_DELETE_WINDOW', self.close)
         self.after(200, self.load)
+
+    def menu_button(self, parent, text, items):
+        """押すと下にメニューが開くボタン。items は (表示, 関数) か区切りの None。"""
+        menu = tk.Menu(self, tearoff=False)
+        for item in items:
+            if item is None:
+                menu.add_separator()
+            else:
+                menu.add_command(label=item[0], command=item[1])
+        button = ttk.Button(parent, text=text)
+        button.configure(command=lambda: menu.tk_popup(button.winfo_rootx(),
+                                                       button.winfo_rooty() + button.winfo_height()))
+        return button
 
     def configure_colors(self):
         """Apply the shared dark theme used by the project launcher."""
