@@ -196,7 +196,7 @@ _TOTAL_ANALYSIS_STAGES = 5
 
 
 @versioned_training('rmb')
-def run_analysis(smns, progress_callback=None):
+def run_analysis(smns, progress_callback=None, on_run_created=None):
     """指定したクラスの組み合わせについて、学習から結果保存まで実行する。
 
     progress_callback は progress_callback(stage_index, total_stages, message) の形で
@@ -235,6 +235,8 @@ def run_analysis(smns, progress_callback=None):
     # 結果保存フォルダ（results/rmb/xgboost/<timestamp>_<smns>/）を作成し、
     # 混同行列・追加解析の結果一式をそこに保存する
     RUN_DIR, RUN_TIMESTAMP = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
+    if on_run_created is not None:
+        on_run_created(RUN_DIR)
 
     _report(2, "混同行列・特徴量重要度・SHAPを保存中...")
     MX, N_MX, report = conmtx(y_test, y_pred, le, save_dir=RUN_DIR,

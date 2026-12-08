@@ -117,10 +117,11 @@ def conmtx(y_test, y_pred, le, save_dir=None, classification_config=None):
 
     MX = pd.DataFrame(mtx, index=mtx_index, columns=mtx_columns)
 
-    n_mtx = (mtx.astype('float') / mtx.sum(axis=1)[:, None]) * 100
-    N_MX = pd.DataFrame(n_mtx, index=mtx_index, columns=mtx_columns)
+    totals = MX.sum(axis=1)
+    N_MX = MX.div(totals.where(totals.ne(0)), axis=0).fillna(0) * 100
 
-    report = classification_report(y_test, y_pred, target_names=class_names)
+    report = classification_report(y_test, y_pred, labels=range(len(class_names)),
+                                   target_names=class_names, zero_division=0)
     if classification_config is not None:
         cfg = classification_config
         header = '分類単位: ' + ('グループ別' if cfg['classification_mode'] == 'group' else 'サンプル別') + '\n'
@@ -133,11 +134,11 @@ def conmtx(y_test, y_pred, le, save_dir=None, classification_config=None):
 
     out_dir = Path(save_dir) if save_dir else Path('.')
 
-    plot_confusion_matrices(MX, N_MX, out_dir)
-
     if save_dir:
         MX.to_csv(out_dir / 'confusion_matrix.csv')
         N_MX.to_csv(out_dir / 'confusion_matrix_normalized.csv')
         (out_dir / 'classification_report.txt').write_text(report, encoding='utf-8')
+
+    plot_confusion_matrices(MX, N_MX, out_dir)
 
     return MX, N_MX, report

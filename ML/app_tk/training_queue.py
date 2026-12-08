@@ -3,6 +3,7 @@ import copy
 import importlib
 import threading
 import time
+import traceback
 
 
 class TrainingCancelled(Exception):
@@ -81,6 +82,12 @@ def execute(queue, progress, cancelled):
             training_core.configure(**settings['training_settings'])
             started = time.monotonic()
             for index, samples in enumerate(combinations):
+                run_dir = None
+
+                def remember_run(directory):
+                    nonlocal run_dir
+                    run_dir = directory
+
                 # 2件目以降は、終わった組み合わせの平均時間から全体の終了見込みを出す
                 overall = (estimate_finish(time.monotonic() - started, index, len(combinations))
                            if index > 0 else '')
@@ -95,14 +102,17 @@ def execute(queue, progress, cancelled):
                 try:
                     inner(0, 1, '開始')
                     directory = module.run_analysis(samples, progress_callback=inner,
+                        on_run_created=remember_run,
                         feature_versions=settings['feature_versions'], file_filter_rules=settings['file_filter_rules'])
                     results.append((samples, directory))
                 except TrainingCancelled:
                     raise
                 except Exception as exc:
+                    if run_dir is not None and (run_dir / 'classification_report.txt').is_file():
+                        results.append((samples, run_dir))
                     errors.append((samples, exc))
                     job_errors += 1
-                    print(f'[ERROR] セット{job["id"]} {samples}: {exc}')
+                    traceback.print_exc()
             queue.finish(job['id'], '一部失敗' if job_errors else '完了', f'{len(combinations)-job_errors}/{len(combinations)}件完了')
         except TrainingCancelled:
             queue.finish(job['id'], '中止', '未着手のセットは待機のまま保持')

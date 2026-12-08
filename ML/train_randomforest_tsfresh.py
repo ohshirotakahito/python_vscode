@@ -29,7 +29,7 @@ def train_rf_classifier(dnf, feature_columns, feature_set_name='model', n_jobs=N
 
 
 @versioned_training(FEATURE_SET)
-def run_analysis(smns, progress_callback=None):
+def run_analysis(smns, progress_callback=None, on_run_created=None):
     started = time.monotonic()
     def report(current, message):
         if progress_callback:
@@ -61,6 +61,8 @@ def run_analysis(smns, progress_callback=None):
     if not meta_columns and not tsfresh_columns:
         raise ValueError('学習に使える特徴量がありません。特徴量の選択・自動選択設定を確認してください。')
     directory, timestamp = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
+    if on_run_created is not None:
+        on_run_created(directory)
     report(2, 'RandomForestを交差検証・学習中…')
     results, _, names = compare_feature_sets(
         dnf, meta_columns, tsfresh_columns,

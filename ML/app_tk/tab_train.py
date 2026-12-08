@@ -1091,8 +1091,16 @@ class TrainTab(ttk.Frame):
             self.result_combo.current(0)
             self._show_selected()
         if errors:
+            summaries = []
+            for samples, error in errors:
+                label = '、'.join(samples[:3])
+                if len(samples) > 3:
+                    label += f' ほか{len(samples) - 3}件'
+                detail = str(error).strip()
+                summaries.append(f'{label}\n{type(error).__name__}' + (f' — {detail}' if detail else ''))
             messagebox.showwarning(
-                "一部失敗", "\n".join(f"{'-'.join(s)}: {e}" for s, e in errors))
+                "解析中にエラーが発生しました",
+                f"表示できる解析結果は {len(results)} 件です。\n\n" + "\n\n".join(summaries))
         if self.on_runs_changed:
             self.on_runs_changed()
 

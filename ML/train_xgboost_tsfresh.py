@@ -266,7 +266,7 @@ from common.feature_store import versioned_training
 
 
 @versioned_training('rmc')
-def run_analysis(smns, progress_callback=None):
+def run_analysis(smns, progress_callback=None, on_run_created=None):
     """指定したクラスの組み合わせについて、学習から結果保存まで実行する。
 
     progress_callback は progress_callback(stage_index, total_stages, message) の形で
@@ -288,6 +288,8 @@ def run_analysis(smns, progress_callback=None):
     # 今回の解析結果一式を保存するフォルダ
     # （results/rmc/xgboost/YYYYMMDD_HHMMSS_train_smn1-smn2-.../ ）を作成
     RUN_DIR, RUN_TIMESTAMP = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
+    if on_run_created is not None:
+        on_run_created(RUN_DIR)
 
     # 本番の全データ抽出前に所要時間を見積もりたい場合は True にする
     RUN_DRY_RUN_ESTIMATE = False
