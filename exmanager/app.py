@@ -1,5 +1,6 @@
 """Run with: python exmanager/app.py"""
 from pathlib import Path
+from datetime import datetime
 import queue
 import sys
 import threading
@@ -11,6 +12,7 @@ import core  # noqa: E402
 import pc_config  # noqa: E402
 import source_cache  # noqa: E402
 import ex_info_pick  # noqa: E402
+import sq_status  # noqa: E402
 from csv_editor import CsvEditor  # noqa: E402
 from destination_preview import DestinationPreview  # noqa: E402
 from shared import ex_info_links, sample_plan, ui_theme  # noqa: E402
@@ -147,6 +149,19 @@ class App(tk.Tk):
             ('保存履歴（LabVIEW版CSV）を閲覧・編集', lambda: self.edit_csv('legacy')),
             ('保存履歴（Python版CSV）を閲覧・編集', lambda: self.edit_csv('local')),
         ]).pack(side='right', padx=6)
+        # 0. 整理の状況：測定PCの空き・Recent_Data のたまり具合・移せる実験（毎時の記録を読むだけ。移すのは AXN）
+        status_tab = ttk.LabelFrame(top, text='0. 整理の状況（毎時の記録・装置を押すとその Recent_Data を表示。移すのは AXN）',
+                                    padding=(0, 2, 0, 2))
+        status_tab.pack(fill='x', pady=(0, 4))
+        status_buttons = ttk.Frame(status_tab)
+        status_buttons.pack(side='right', fill='y', padx=4)
+        ttk.Button(status_buttons, text='詳細・移せる実験…', command=self.open_status_window).pack(fill='x', pady=1)
+        ttk.Button(status_buttons, text='状況を更新', command=self.refresh_status).pack(fill='x', pady=1)
+        self.status_chips = ttk.Frame(status_tab)
+        self.status_chips.pack(side='left', fill='x', expand=True, padx=4)
+        self.status_chips.bind('<Configure>', lambda event: self.layout_status_chips())
+        self.statuses = []
+        self.status_window = None
         source_tab = ttk.LabelFrame(top, text='1. コピー元の設定・確認', padding=(0, 2, 0, 2))
         source_tab.pack(fill='x')
         select = ttk.Frame(source_tab)
@@ -552,6 +567,8 @@ class App(tk.Tk):
                     self.progress_bar.configure(mode='determinate', value=100 * count / max(total, 1))
                     self.progress_text.set(f'{phase}: {count}/{total} 件完了 ({100 * count / max(total, 1):.1f}%)')
                     self.file_text.set(detail)
+                elif event[0] == 'status':
+                    self.show_status(event[1])
                 elif event[0] == 'error':
                     self.busy = False
                     self.progress_bar.stop()
@@ -606,6 +623,7 @@ class App(tk.Tk):
                 if key in data:
                     self.log(f'CSV読込エラー ({key}): {data[key]}')
             self.show_cached_sources()
+            self.refresh_status()
             if self.restore_initial:
                 self.restore_initial = False
                 if self.vars['experiment'].get():
@@ -888,13 +906,194 @@ class App(tk.Tk):
         self.history_label.configure(text='実験IDを選択すると保存履歴を表示します。')
         self.source_label.configure(text=text, foreground=ui_theme.TEXT)
 
+    def hourly_listing(self, v, root):
+        """毎時の一覧（AXN upload-inventory）を、前回の一覧と同じ形にする。件数は①で数えた分だけ前回の一覧から補う。
+
+        毎時の一覧がない・場所が装置表と違う・半日より古いときは None（従来の前回の一覧を使う）。"""
+        inventory = sq_status.read_inventory(v['machine'], v['selection'])
+        if (not inventory or ex_info_links.path_key(inventory.root) != ex_info_links.path_key(root)
+                or not inventory.scanned or (datetime.now() - inventory.scanned).total_seconds() > 12 * 3600):
+            return None
+        cached = source_cache.load(v['machine'], v['selection']) or {}
+        counts = {row[0]: row[1:3] for row in cached.get('folders', [])} if cached.get('root') == str(root) else {}
+        names = sorted(inventory.experiments, reverse=True)
+        return dict(updated=inventory.scanned.strftime(source_cache.FORMAT), root=str(root),
+                    hourly=inventory.writer, counted=sum(n in counts for n in names),
+                    folders=[[n, *counts.get(n, ('—', '—'))] for n in names])
+
+    def refresh_status(self):
+        """0. 整理の状況を読み直す（作業スレッドで。busy にはしないので、ほかの処理と並べてよい）。"""
+        machines = {code: dict(row) for code, row in getattr(self, 'machine_data', {}).items()}
+        if not machines:
+            return
+        v = self.values()
+
+        def work():
+            try:
+                history = core.history(v['legacy'], v['local'])
+                transferred = {(r[2], r[6]) for r in history}
+                destinations = {}
+                for r in history:
+                    destinations.setdefault((r[2], r[6]), set()).add(f'{r[7]} / {r[8]}')
+                result = (sq_status.all_status(machines, transferred), destinations, datetime.now())
+            except Exception as exc:
+                result = exc
+            self.events.put(('status', result))
+        threading.Thread(target=work, daemon=True).start()
+        if not getattr(self, 'status_timer', None):
+            self.status_timer = self.after(15 * 60 * 1000, self.timed_status)
+
+    def timed_status(self):
+        self.status_timer = None
+        self.refresh_status()
+
+    def show_status(self, result):
+        if isinstance(result, Exception):
+            self.log(f'整理の状況を読めません: {result}')
+            return
+        self.statuses, self.status_destinations, self.status_time = result
+        for child in self.status_chips.winfo_children():
+            child.destroy()
+        colors = {0: ui_theme.row('success', 0.18), 1: ui_theme.row('warning', 0.32), 2: ui_theme.row('danger', 0.4)}
+        idle = [s for s in self.statuses if sq_status.is_idle(s)]
+        shown = [s for s in self.statuses if s not in idle]
+        if idle:
+            tk.Label(self.status_chips, text='・'.join(s.machine for s in idle) + '\nRecent なし・容量の記録なし',
+                     justify='left', anchor='w', background=colors[0], foreground=ui_theme.MUTED,
+                     padx=8, pady=3, font=(ui_theme.UI, 9))
+        for status in shown:
+            chip = tk.Label(self.status_chips, text=sq_status.chip_text(status), justify='left', anchor='w',
+                            background=colors[status.level], foreground=ui_theme.TEXT, padx=8, pady=3,
+                            font=(ui_theme.UI, 9), cursor='hand2')
+            chip.bind('<Button-1>', lambda event, m=status.machine: self.choose_recent(m))
+            chip.tooltip_text = ' / '.join(status.reasons)
+            chip.bind('<Enter>', lambda event, c=chip: self.progress_text.set(f'整理の状況：{c.tooltip_text}'))
+        self.layout_status_chips()
+        if self.status_window is not None and self.status_window.winfo_exists():
+            self.fill_status_window()
+
+    def layout_status_chips(self):
+        chips = self.status_chips.winfo_children()
+        chips = chips[1:] + chips[:1] if chips and getattr(chips[0], 'cget', None) and chips[0].cget('cursor') != 'hand2' else chips
+        if not chips:
+            return
+        width = max(1, self.status_chips.winfo_width())
+        chip_width = max(c.winfo_reqwidth() for c in chips) + 4
+        per_row = max(1, width // chip_width)
+        for n, chip in enumerate(chips):
+            chip.grid(row=n // per_row, column=n % per_row, sticky='nsew', padx=2, pady=2)
+
+    def choose_recent(self, machine):
+        """装置の状況を押したら、その装置の Recent_Data を 1. に出す。"""
+        if self.busy or machine not in getattr(self, 'machine_labels', {}):
+            return
+        self.vars['machine'].set(self.machine_labels[machine])
+        self.vars['selection'].set('Recent_Data')
+        self.show_cached_sources()
+
+    def open_status_window(self):
+        if self.status_window is not None and self.status_window.winfo_exists():
+            self.status_window.deiconify()
+            self.status_window.lift()
+            return
+        window = self.status_window = tk.Toplevel(self)
+        window.title('整理の状況（測定PCの空き・Recent_Data・移せる実験）')
+        window.geometry('1250x640')
+        self.status_note = ttk.Label(window, style='Muted.TLabel', wraplength=1200, justify='left')
+        self.status_note.pack(anchor='w', padx=10, pady=(8, 4))
+        split = tk.PanedWindow(window, orient='vertical', sashwidth=6, sashrelief='flat',
+                               background=ui_theme.BORDER, borderwidth=0, opaqueresize=True)
+        split.pack(fill='both', expand=True, padx=10, pady=(0, 10))
+        upper, lower = ttk.Frame(split), ttk.Frame(split)
+        split.add(upper, minsize=150, stretch='always')
+        split.add(lower, minsize=150, stretch='always')
+        machine_columns = [('level', '判定', 60), ('machine', '装置', 60), ('free', 'PCの空き', 150),
+                           ('disk_at', '容量の記録', 95), ('recent', 'Recent_Data', 120), ('untransferred', '未転送', 120),
+                           ('movable', '移せる（転送済み）', 130), ('listed', '一覧の時刻', 95), ('reasons', '理由', 420)]
+        self.status_tree = self.status_table(upper, machine_columns, 8)
+        self.status_tree.bind('<<TreeviewSelect>>', lambda event: self.fill_status_experiments())
+        self.status_label = ttk.Label(lower)
+        self.status_label.pack(anchor='w', pady=(4, 2))
+        experiment_columns = [('state', '状態', 80), ('name', '実験ID', 330), ('size', '容量', 80), ('days', '測定から', 80),
+                              ('destination', '転送先（履歴：プロジェクト / サンプル）', 520)]
+        self.status_experiments = self.status_table(lower, experiment_columns, 12)
+        self.status_experiments.tag_configure('movable', background=ui_theme.row('success', 0.22), foreground=ui_theme.TEXT)
+        self.status_experiments.tag_configure('old', background=ui_theme.row('warning', 0.22), foreground=ui_theme.TEXT)
+        self.fill_status_window()
+
+    def status_table(self, parent, columns, height):
+        frame = ttk.Frame(parent)
+        frame.pack(fill='both', expand=True)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show='headings', height=height, selectmode='browse')
+        for key, title, width in columns:
+            tree.heading(key, text=title)
+            tree.column(key, width=width, stretch=key in ('reasons', 'destination', 'name'))
+        tree.grid(row=0, column=0, sticky='nsew')
+        self.add_scrollbars(frame, tree)
+        return tree
+
+    def fill_status_window(self):
+        when = getattr(self, 'status_time', None)
+        self.status_note.configure(text=(
+            f"読み込み {when:%m/%d %H:%M}。" if when else '') +
+            'PCの空きは測定PCの AXN が毎時記録した最後の値、Recent_Data は毎時の一覧（AXN upload-inventory）です。'
+            '「移せる」は転送履歴にある実験で、Archived_Data（data\\AN*）へ移すと測定PCの容量が戻ります。移す作業は AXN で行います'
+            '（PC・backup・data\\AN* を照合してから移す）。'
+            f'判定は仮の基準：空き{sq_status.FREE_WATCH:.0f}%か{sq_status.FREE_GB_WATCH:.0f}GB未満・'
+            f'{sq_status.UNTRANSFERRED_DAYS}日を過ぎた未転送で「注意」、空き{sq_status.FREE_LOW:.0f}%か'
+            f'{sq_status.FREE_GB_LOW:.0f}GB未満で「要対応」。')
+        selected = self.status_tree.selection()
+        keep = self.status_tree.item(selected[0], 'values')[1] if selected else ''
+        self.status_tree.delete(*self.status_tree.get_children())
+        for n, s in enumerate(self.statuses):
+            d = s.disk
+            self.status_tree.insert('', 'end', iid=s.machine, values=(
+                sq_status.LEVELS[s.level], s.machine,
+                f"{d['free_percent']:.0f}%（{d['free_gb']:.0f} / {d['total_gb']:.0f}GB）" if d else '記録なし',
+                f"{d['time']:%m/%d %H:%M}" if d and d['time'] else '—',
+                f'{s.recent_count}件・{sq_status.gb(s.recent_bytes)}' if s.root_ok else '—',
+                f'{len(s.untransferred)}件' + (f'（最古{s.oldest_untransferred_days}日）'
+                                              if s.oldest_untransferred_days is not None else ''),
+                f'{len(s.movable)}件・{sq_status.gb(s.movable_bytes)}',
+                f'{s.inventory.scanned:%m/%d %H:%M}' if s.inventory and s.inventory.scanned else '—',
+                ' / '.join(s.reasons)))
+        if self.statuses:
+            target = keep if keep and self.status_tree.exists(keep) else self.statuses[0].machine
+            self.status_tree.selection_set(target)
+        self.fill_status_experiments()
+
+    def fill_status_experiments(self):
+        tree = self.status_experiments
+        tree.delete(*tree.get_children())
+        selected = self.status_tree.selection()
+        status = next((s for s in self.statuses if selected and s.machine == selected[0]), None)
+        if not status:
+            self.status_label.configure(text='装置を選ぶと Recent_Data の実験を表示します')
+            return
+        now = getattr(self, 'status_time', None) or datetime.now()
+        rows = [('移せる', n, size) for n, size in status.movable] + [('未転送', n, size) for n, size in status.untransferred]
+        rows.sort(key=lambda r: (r[0] != '移せる', r[1]))
+        for n, (state, name, size) in enumerate(rows):
+            taken = sq_status.experiment_time(name)
+            days = (now - taken).days if taken else None
+            tag = 'movable' if state == '移せる' else 'old' if days is not None and days >= sq_status.UNTRANSFERRED_DAYS else ''
+            tree.insert('', 'end', iid=str(n), values=(
+                state, name, sq_status.gb(size), f'{days}日' if days is not None else '—',
+                '、'.join(sorted(self.status_destinations.get((status.machine, name), ())))), tags=(tag,) if tag else ())
+        self.status_label.configure(
+            text=f'{status.machine} の Recent_Data：移せる {len(status.movable)}件・{sq_status.gb(status.movable_bytes)}'
+                 f'（緑。AXN で Archived_Data へ移す）／未転送 {len(status.untransferred)}件'
+                 f'（黄：{sq_status.UNTRANSFERRED_DAYS}日を過ぎたもの）')
+
     def show_cached_sources(self):
         """On machine/selection change, show the previous listing without rescanning."""
         v = self.values()
         if not v['machine'] or v['machine'] not in getattr(self, 'machine_data', {}):
             return self.clear_sources('装置を選択してください。')
         root = self.source_root(v)
-        cached = source_cache.load(v['machine'], v['selection'])
+        cached = self.hourly_listing(v, root) or source_cache.load(v['machine'], v['selection'])
         if not cached or cached.get('root') != str(root):
             return self.clear_sources(f'{root} — 前回の一覧はありません。「① コピー元一覧を更新」で取得してください。')
         if self.busy:
@@ -1000,6 +1199,11 @@ class App(tk.Tk):
                 self.source_paths[str(n)] = p
             stale = bool(cached) and source_cache.is_stale(cached)
             state = f'前回の一覧（{updated} 取得・{cache_age_text(cached)}）' if cached else f'一覧更新：{updated}'
+            if cached and cached.get('hourly'):
+                stale = False
+                state = (f"毎時の一覧（{updated}・{cached['hourly']}）"
+                         + ('' if cached.get('counted') == len(folders) else
+                            f"　10kHz/100kHz件数は①で数えた{cached.get('counted', 0)}件だけ（— は未計数）"))
             if stale:
                 state = f'⚠ {state} 最新ではありません。「① コピー元一覧を更新」→「再取得して更新」'
             self.source_label.configure(text=f'{root} — {state} — 黄色の行：履歴あり ／ 無地の行：履歴なし ／ 紫の行：セット登録済み',
@@ -1445,6 +1649,7 @@ class App(tk.Tk):
             return core.execute_batch(jobs, lambda s: self.events.put(('log',s)), progress=self.progress)
         def done(results):
             self.current = None
+            self.refresh_status()   # 転送済みが増えると「移せる」も増える
             failed = any(r[3] == '失敗（以降停止）' for r in results)
             self.progress_text.set('一括処理停止（結果ログを確認）' if failed else '一括処理終了')
             self.close_plan_window()
