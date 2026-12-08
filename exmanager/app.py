@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # リポジトリ�
 import core  # noqa: E402
 import pc_config  # noqa: E402
 import source_cache  # noqa: E402
+import ex_info_pick  # noqa: E402
 from csv_editor import CsvEditor  # noqa: E402
 from destination_preview import DestinationPreview  # noqa: E402
 from shared import ex_info_links, sample_plan, ui_theme  # noqa: E402
@@ -200,6 +201,8 @@ class App(tk.Tk):
             self.vars[key] = tk.StringVar()
             self.boxes[key] = ttk.Combobox(row1, textvariable=self.vars[key], state='readonly', width=26)
             self.boxes[key].pack(side='left')
+        ttk.Button(row1, text='研究プロジェクトから選ぶ…', style='Conditional.TButton',
+                   command=self.pick_from_ex_info).pack(side='left', padx=(8, 4))
         row2 = ttk.Frame(destination_tab)
         row2.pack(fill='x')
         ttk.Label(row2, text='計測区分').pack(side='left', padx=(4, 4))
@@ -310,10 +313,10 @@ class App(tk.Tk):
         self.batch_tree.grid(row=0, column=0, sticky='nsew')
         self.add_scrollbars(batch_frame, self.batch_tree)
         # 起動直後は 1. と 3. を半分ずつにする
-        # 下の予定表・ログは小さめにして、上の 2 つの表に高さを回す
+        # 下の予定表・ログは高さ約300px（予定表がおよそ6行）を既定にし、残りを上の 2 つの表に回す
         def initial_sashes():
             self.work_split.sash_place(0, self.work_split.winfo_width() // 2, 0)
-            self.main_split.sash_place(0, 0, max(260, self.main_split.winfo_height() - 230))
+            self.main_split.sash_place(0, 0, max(260, self.main_split.winfo_height() - 300))
         self.after(300, initial_sashes)
 
         self.update_pc_display()
@@ -333,7 +336,7 @@ class App(tk.Tk):
         self.details_tabs.add(plan_frame, text='全セット・全ファイルの予定／結果')
         plan_frame.rowconfigure(0, weight=1)
         plan_frame.columnconfigure(0, weight=1)
-        self.plan_tree = ttk.Treeview(plan_frame, columns=('set','action','rate','source','destination'), show='headings', height=4)
+        self.plan_tree = ttk.Treeview(plan_frame, columns=('set','action','rate','source','destination'), show='headings', height=6)
         for key, title, width in [('set','セット',55), ('action','コピー予定',180), ('rate','区分',90), ('source','保存元ファイル',450), ('destination','保存先ファイル',450)]:
             self.plan_tree.heading(key, text=title)
             self.plan_tree.column(key, width=width)
@@ -635,6 +638,124 @@ class App(tk.Tk):
                 self.vars['experiment'].set(previous_experiment)
                 self.samples(restore_sample=previous_sample)
         self.run(lambda: sorted(p.name for p in Path(v['root']).iterdir() if p.is_dir()), done)
+
+    def pick_from_ex_info(self):
+        """計画のない実験IDの送り先を、Ex Info の研究プロジェクト・サンプルの保存場所から選ぶ（読むだけ）。"""
+        if self.busy:
+            return
+        ids = [self.tree.item(i, 'values')[0] for i in self.tree.selection()]
+        try:
+            choices = ex_info_pick.load_choices()
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('研究プロジェクト', f'Ex Info（{ex_info_links.LEDGER}）を読めません。\n{exc}', parent=self)
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title('研究プロジェクトから送り先を選ぶ')
+        dialog.transient(self)
+        dialog.geometry('1150x560')
+        shown = '、'.join(ids[:3]) + (f' ほか{len(ids) - 3}件' if len(ids) > 3 else '') if ids else '（コピー元一覧で実験IDを選ぶと候補を出します）'
+        ttk.Label(dialog, text=f'選択中の実験ID：{shown}', wraplength=1100).pack(anchor='w', padx=12, pady=(10, 2))
+        ttk.Label(dialog, style='Muted.TLabel',
+                  text='Ex Info に登録された研究プロジェクト・サンプルの保存場所です。実験IDの末尾（例 _GA1）と同じ名前のサンプルを「候補」として先頭に出します。'
+                       '名前だけの当て推量なので、必ず中身を確認して選んでください。灰色の行は保存先の共有CSVにない共有（backup・archive など）です。').pack(anchor='w', padx=12)
+        bar = ttk.Frame(dialog)
+        bar.pack(fill='x', padx=12, pady=6)
+        ttk.Label(bar, text='検索（空白区切りで絞り込み）').pack(side='left')
+        query = tk.StringVar()
+        entry = ttk.Entry(bar, textvariable=query, width=40)
+        entry.pack(side='left', padx=6)
+        count = ttk.Label(bar, style='Muted.TLabel')
+        count.pack(side='left', padx=8)
+        frame = ttk.Frame(dialog)
+        frame.pack(fill='both', expand=True, padx=12)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        columns = [('mark', '', 60), ('project', '研究プロジェクト', 180), ('sample', 'サンプル', 170),
+                   ('destination', '保存先（共有＼プロジェクト＼サンプル）', 420), ('owners', '責任者', 130), ('medium', '溶媒', 100)]
+        tree = ttk.Treeview(frame, columns=[c[0] for c in columns], show='headings', selectmode='browse')
+        for key, title, width in columns:
+            tree.heading(key, text=title)
+            tree.column(key, width=width, stretch=key == 'destination')
+        tree.tag_configure('suggest', background=ui_theme.row('success', 0.28), foreground=ui_theme.TEXT)
+        tree.tag_configure('other_root', foreground=ui_theme.MUTED)
+        tree.grid(row=0, column=0, sticky='nsew')
+        self.add_scrollbars(frame, tree)
+        roots = tuple(self.boxes['root']['values'])
+        hints = {h for h in map(ex_info_pick.name_hint, ids) if h}
+        known = {ex_info_links.path_key(r) for r in roots}
+        rows = {}
+
+        def refresh(*_):
+            tree.delete(*tree.get_children())
+            rows.clear()
+            ranked = ex_info_pick.rank(choices, ids, query.get(), roots)
+            for n, choice in enumerate(ranked[:1000]):
+                suggested = ex_info_pick.is_suggested(choice, hints)
+                other = bool(known) and ex_info_links.path_key(choice.root) not in known
+                mark = '候補' if suggested else ''
+                mark += ('・' if mark else '') + 'メイン' if choice.main else ''
+                tree.insert('', 'end', iid=str(n), values=(mark, choice.project, choice.sample, choice.destination,
+                                                           choice.owners, choice.medium),
+                            tags=('suggest',) if suggested else ('other_root',) if other else ())
+                rows[str(n)] = choice
+            suggested = sum(ex_info_pick.is_suggested(c, hints) for c in ranked)
+            count.configure(text=f'{len(ranked)}件' + (f'（うち候補 {suggested}件）' if hints else '')
+                            + ('　先頭1000件を表示' if len(ranked) > 1000 else ''))
+            if rows:
+                tree.selection_set('0')
+                tree.see('0')
+
+        def use(*_):
+            chosen = tree.selection()
+            if not chosen:
+                return
+            choice = rows[chosen[0]]
+            if known and ex_info_links.path_key(choice.root) not in known and not messagebox.askyesno(
+                    '保存先の共有', f'{choice.root} は保存先の共有CSVにありません（backup・archive など）。\nこの保存先を使いますか？',
+                    parent=dialog):
+                return
+            dialog.destroy()
+            self.use_destination(choice)
+
+        query.trace_add('write', refresh)
+        tree.bind('<Double-1>', use)
+        tree.bind('<Return>', use)
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill='x', padx=12, pady=10)
+        ttk.Button(buttons, text='この送り先を「2. 保存先」に入れる', style='Primary.TButton', command=use).pack(side='left')
+        ttk.Label(buttons, style='Muted.TLabel', text='入れたあと ② でセットに追加します（計画や Ex Info には書き込みません）').pack(side='left', padx=10)
+        ttk.Button(buttons, text='キャンセル', command=dialog.destroy).pack(side='right')
+        refresh()
+        entry.focus_set()
+
+    def use_destination(self, choice):
+        """Ex Info の保存場所を「2. 保存先の選択」の共有・プロジェクト・サンプルに入れる。"""
+        if self.busy:
+            return
+        self.current = None
+        root, experiment, sample = choice.root, choice.experiment_folder, choice.sample_folder
+        self.vars['root'].set(root)
+
+        def work():
+            experiments = sorted(p.name for p in Path(root).iterdir() if p.is_dir())
+            folder = Path(root) / experiment
+            return experiments, sorted(p.name for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []
+
+        def done(result):
+            experiments, samples = result
+            self.set_choices('experiment', experiments)
+            self.set_choices('sample', samples)
+            self.vars['experiment'].set(experiment)
+            if sample in samples:
+                self.vars['sample'].set(sample)
+                self.log(f'研究プロジェクトから保存先を選択: {choice.project} / {choice.sample} → {choice.destination}')
+            else:
+                self.vars['sample'].set('')
+                messagebox.showinfo('保存先サンプル',
+                                    f'{choice.destination} はサーバーにまだありません。\n'
+                                    '「保存先を新規追加」でサンプルフォルダを作ってから ② で追加してください。', parent=self)
+            self.show_plan()
+        self.run(work, done)
 
     def add_destination(self):
         if self.busy:
