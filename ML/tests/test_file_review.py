@@ -147,3 +147,18 @@ def test_histogram_normalized_to_ten_thousand():
     assert selected_counts.tolist() == [10000, 0]
     _, _, empty_counts, _, _ = event_histogram(frame, frame.iloc[:0], 'signal', normalize_to=10000)
     assert empty_counts.sum() == 0
+
+
+def test_file_histograms_split_by_file_number_with_own_denominator():
+    from lib.file_review import file_histograms
+    events = pd.DataFrame({
+        'sample': ['A'] * 5, 'run_id': ['r'] * 5, 'ex_id': ['e'] * 5,
+        'experiment': ['x'] * 5, 'condition_id': ['c'] * 5, 'extracted_at': ['t'] * 5,
+        'sample_name': ['x#10', 'x#2', 'x#2', 'x#2', 'x#10'], 'signal': [1., 1., 3., float('nan'), 3.]})
+    files = file_statistics(events)
+    chosen = files.loc[files['sample_name'].eq('x#2')]
+    result = file_histograms(events, chosen, 'signal', [0, 2, 4], percent=True)
+    assert [r['label'] for r in result] == ['#2', '#10']
+    assert [r['selected'] for r in result] == [True, False]
+    assert [r['n'] for r in result] == [2, 2]
+    assert list(result[0]['counts']) == [50., 50.]

@@ -139,6 +139,41 @@ def event_histogram(events, selected, feature, bins=50, percent=False, value_ran
     return edges, all_counts, selected_counts, len(all_values), len(selected_values)
 
 
+def file_label(sample_name):
+    """Short on-screen file label: '#12' from the sample name, else the whole name."""
+    match = pd.Series([str(sample_name)]).str.extract(r'#(\d+)', expand=False).iloc[0]
+    return f'#{match}' if isinstance(match, str) else str(sample_name)
+
+
+def file_histograms(events, selected_files, feature, edges, percent=False, normalize_to=None):
+    """One histogram per measurement file (KEYS), ordered by sample then file number.
+
+    Each file is its own denominator for percent / normalize_to. ``selected`` tells whether
+    the file survived the file filters (filtering is per file, so a file is all-in or all-out).
+    """
+    if events.empty or feature not in events:
+        return []
+    chosen = set(map(tuple, selected_files[KEYS].astype(str).to_numpy())) if not selected_files.empty else set()
+    target = normalize_to if normalize_to is not None else 100 if percent else None
+    result = []
+    for key, frame in events.groupby(KEYS, sort=False, dropna=False):
+        values = pd.to_numeric(frame[feature], errors='coerce').to_numpy(dtype=float)
+        values = values[np.isfinite(values)]
+        counts = np.histogram(values, bins=edges)[0].astype(float)
+        if target is not None:
+            counts *= target / max(len(values), 1)
+        sample, sample_name, ex_id, _ = key
+        number = pd.to_numeric(pd.Series([str(sample_name)]).str.extract(r'#(\d+)', expand=False),
+                               errors='coerce').iloc[0]
+        result.append(dict(sample=str(sample), sample_name=str(sample_name), ex_id=str(ex_id),
+                           label=file_label(sample_name), number=number,
+                           selected=tuple(map(str, key)) in chosen,
+                           values=values, counts=counts, n=len(values)))
+    result.sort(key=lambda r: (r['sample'], np.isnan(r['number']),
+                               0 if np.isnan(r['number']) else r['number'], r['ex_id'], r['sample_name']))
+    return result
+
+
 def histogram_markers(frame, feature, edges):
     """Full-population moments/quantiles and modal displayed-bin midpoint."""
     values = pd.to_numeric(frame[feature], errors='coerce').to_numpy(dtype=float)

@@ -11,7 +11,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from inspection_versions import InspectionVersions
 from common.feature_store import list_versions, resolve_version
 from lib.catalog import list_available_samples
-from lib.file_review import (comparison, event_histogram, histogram_markers, file_statistics, filter_files,
+from lib.file_review import (comparison, event_histogram, file_histograms, histogram_markers, file_statistics, filter_files,
                              load_events, numeric_features, selected_events)
 from theme import INFO, MUTED, SELECTED, SURFACE, TEXT
 from widgets import CheckList, DataTable, ProgressPanel
@@ -141,7 +141,8 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         ttk.Label(layout_bar, text='ヒストグラム配置').pack(side='left')
         self.hist_layout = tk.StringVar(value='同じ図に重ねる')
         layout = ttk.Combobox(layout_bar, textvariable=self.hist_layout,
-                              values=['サンプル別', '同じ図に重ねる'], state='readonly', width=20)
+                              values=['サンプル別', '同じ図に重ねる', 'ファイル別に重ねる', 'ファイル別に並べる'],
+                              state='readonly', width=20)
         layout.pack(side='left', padx=5)
         layout.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
         self.show_markers = tk.BooleanVar(value=True)
@@ -513,6 +514,11 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             edges, _, _, total, chosen = event_histogram(
                 self.events, self.subset, feature, bins=int(self.hist_bins.get()), value_range=value_range)
             self.figure.clear()
+            if self.hist_layout.get().startswith('ファイル別'):
+                self._draw_file_histograms(feature, edges)
+                self.figure.tight_layout()
+                self.canvas.draw_idle()
+                return
             samples = list(self.events['sample'].unique())
             colors = self._sample_colors()
             overlay = self.hist_layout.get() == '同じ図に重ねる'
@@ -588,6 +594,87 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 self.point_info.configure(text='各サンプル・全体／選択それぞれの全有効イベント数を10,000に正規化。範囲外も分母に含むため、表示範囲内の合計は10,000未満になる場合があります。')
         self.figure.tight_layout()
         self.canvas.draw_idle()
+
+    def _draw_file_histograms(self, feature, edges):
+        """One histogram per measurement file (#n), overlaid per sample or as small multiples."""
+        files = file_histograms(self.events, self.filtered, feature, edges, percent=self.hist_percent.get(),
+                                normalize_to=10000 if self.hist_normalized.get() else None)
+        population = self.hist_population.get()
+        if population == 'Selected のみ':
+            files = [f for f in files if f['selected']]
+        distinguish = population == 'All と Selected'
+        ylabel = ('Events (normalized to 10,000)' if self.hist_normalized.get()
+                  else 'Events (%)' if self.hist_percent.get() else 'Event count')
+        note = ('各ファイルを分母に正規化。' if self.hist_normalized.get() or self.hist_percent.get() else '')
+        style_note = '実線：選択ファイル／破線：対象外。' if distinguish else ''
+        if not files:
+            self.point_info.configure(text='表示するファイルがありません。')
+            return
+        many = len({f['sample'] for f in files}) > 1
+        axes = []
+        if self.hist_layout.get() == 'ファイル別に重ねる':
+            from matplotlib import colormaps
+            from matplotlib.cm import ScalarMappable
+            from matplotlib.colors import Normalize
+            samples = list(dict.fromkeys(f['sample'] for f in files))
+            columns = min(2, len(samples))
+            rows = int(np.ceil(len(samples) / columns))
+            cmap = colormaps['viridis']
+            for index, sample in enumerate(samples):
+                ax = self.figure.add_subplot(rows, columns, index + 1)
+                group = [f for f in files if f['sample'] == sample]
+                norm = Normalize(0, max(len(group) - 1, 1))
+                for position, item in enumerate(group):
+                    dashed = distinguish and not item['selected']
+                    ax.stairs(item['counts'], edges, color=cmap(norm(position)), linewidth=1.2,
+                              linestyle='--' if dashed else '-', alpha=.55 if dashed else .9)
+                ax.set_title(f'Sample {sample}: {len(group)} files')
+                ax.set_xlim(edges[0], edges[-1])
+                ax.set_xlabel(feature)
+                ax.set_ylabel(ylabel)
+                ax.grid(alpha=.25)
+                bar = self.figure.colorbar(ScalarMappable(norm=norm, cmap=cmap), ax=ax, pad=.01)
+                step = max(1, int(np.ceil(len(group) / 12)))
+                ticks = list(range(0, len(group), step))
+                bar.set_ticks(ticks, labels=[group[t]['label'] for t in ticks])
+                bar.set_label('File (order of #)')
+                axes.append(ax)
+            text = 'ファイルごとのヒストグラムをサンプル内で重ねて表示（色＝ファイル番号順）。'
+        else:
+            limit = 60
+            shown = files[:limit]
+            columns = int(np.ceil(np.sqrt(len(shown) * 1.6)))
+            rows = int(np.ceil(len(shown) / columns))
+            colors = self._sample_colors()
+            styles = {'Mean': '-', 'Mode*': ':', 'Q1': '--', 'Median': '-.', 'Q3': '--'}
+            first = None
+            for index, item in enumerate(shown):
+                ax = self.figure.add_subplot(rows, columns, index + 1, sharex=first, sharey=first)
+                first = first or ax
+                dashed = distinguish and not item['selected']
+                color = colors.get(item['sample'], '#2563eb')
+                ax.stairs(item['counts'], edges, color=color, linewidth=1.2,
+                          linestyle='--' if dashed else '-', alpha=.55 if dashed else 1)
+                if self.show_markers.get() and item['n']:
+                    frame = pd.DataFrame({feature: item['values']})
+                    for name, value in histogram_markers(frame, feature, edges).items():
+                        if self.marker_selection[name].get() and np.isfinite(value) and edges[0] <= value <= edges[-1]:
+                            ax.axvline(value, color=color, linestyle=styles[name], linewidth=.8)
+                title = f"{item['sample']}:{item['label']}" if many else item['label']
+                ax.set_title(f"{title} (n={item['n']:,})", fontsize=7, pad=2)
+                ax.tick_params(labelsize=6)
+                ax.grid(alpha=.25)
+                axes.append(ax)
+            first.set_xlim(edges[0], edges[-1])
+            text = (f'ファイルごとに1枚ずつ表示（{len(shown)} / {len(files)} ファイル、縦軸・横軸は共通）。'
+                    + (f'先頭 {limit} ファイルのみ表示しています。ファイルの絞り込みで減らしてください。'
+                       if len(files) > limit else '')
+                    + f' 横軸：{feature}　縦軸：{ylabel}。')
+        if self.drag_range.get():
+            for ax in axes:
+                self.range_selectors.append(SpanSelector(ax, self._drag_hist_range, 'horizontal', useblit=True,
+                                                         props=dict(alpha=.25, facecolor='#2563eb')))
+        self.point_info.configure(text=text + style_note + note + '範囲外の値は表示しません。')
 
     def _apply_hist_range(self):
         try:
