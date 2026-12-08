@@ -514,6 +514,29 @@ def rate_table(sites: list[SiteCounts], method='raw', zero=None, full=None, ci='
     return pd.DataFrame(rows, columns=TABLE_COLUMNS)
 
 
+def file_rate_table(sites, rates, sample_set, membership):
+    """List file counts using the same site and control rates as rate_table."""
+    rows = []
+    for site, summary in zip(sites, rates.itertuples(index=False), strict=True):
+        if site.sample_key not in sample_set:
+            continue
+        for file, n_mod, total in site.chunks.itertuples(name=None):
+            if total <= 0:
+                continue
+            raw_rate = n_mod / total
+            rows.append(dict(
+                group_name=membership.get(site.sample_key, ''), experiment=site.experiment,
+                sample=site.sample, file=file, sequence=site.sequence, site=site.site_label,
+                position=site.position, kind=site.kind, target=site.target,
+                n_mod=n_mod, total=total, raw_rate=raw_rate, r0=summary.r0, r1=summary.r1,
+                rate=rescale(raw_rate, summary.r0, summary.r1), note=summary.note,
+            ))
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return table
+    return table.sort_values(['group_name', 'experiment', 'sample', 'file', 'target'])
+
+
 # ============= 図 =============
 GROUP_METHODS = {'サンプル修飾率の平均（各サンプルを同じ重み）': 'mean',
                  '行数を合算（修飾行の合計 / 全行の合計）': 'pooled'}
