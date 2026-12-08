@@ -12,6 +12,7 @@ import os
 import functools
 import gc
 import time
+import traceback
 import math
 import hashlib
 import pickle
@@ -381,7 +382,38 @@ def run_analysis(smns, progress_callback=None, on_run_created=None):
                                        'signal': SIGNAL_LIMIT},
                       'training': training_core.manifest_config(split, main_result)})
 
-    _report(3, "混同行列・学習曲線を保存中...")
+    def save_manifest():
+        paths.write_run_manifest(
+            RUN_DIR, RUN_TIMESTAMP, smns,
+            config={
+                'fc_parameters_mode': FC_PARAMETERS_MODE,
+                'use_tsfresh_feature_selection': USE_TSFRESH_FEATURE_SELECTION,
+                'tsfresh_feature_selection_fit': '学習用イベントのみ',
+                'n_meta_features': len(meta_feature_cols),
+                'event_limits': {'duration': DURATION_LIMIT, 'baseline': BASELINE_LIMIT, 'signal': SIGNAL_LIMIT},
+                'training': training_core.manifest_config(split, main_result),
+            },
+            execution_time=time.time() - start_time,
+            comparison_df=step1_comparison_df,
+            extra_info={'feature_set_names': step1_feature_set_names},
+        )
+
+    save_manifest()
+    _report(3, "クラス中心のネットワーク図を作成中...")
+    dist_df = class_distance_heatmap(
+        dnf, analysis_feature_cols, save_path=RUN_DIR / "class_distance_heatmap.png"
+    )
+
+    # --- クラス中心ネットワーク ---
+    # pathway_edges には既知の反応・変換経路を (始点クラス名, 終点クラス名) のタプルで指定できる。
+    pathway_edges = []  # 必要に応じて書き換える
+    class_centroid_network(dist_df, pathway_edges=pathway_edges,
+                            save_path=RUN_DIR / "class_centroid_network.png")
+
+    # --- クラス間距離と混同行列(誤分類率)の相関解析 ---
+    distance_confusion_correlation(
+        dist_df, N_MX, smns, save_path=RUN_DIR / "distance_confusion_correlation.png"
+    )
 
     # ---------------------------------------------------------
     # Step2: Permutation Importance（独立テストデータ）
@@ -396,7 +428,15 @@ def run_analysis(smns, progress_callback=None, on_run_created=None):
     # Step3: SHAPによるクラス別比較・誤分類分析
     # ---------------------------------------------------------
     _report(5, "Step3: SHAP分析中...")
-    shap_result = run_shap_class_comparison(main_result, top_n=20, output_dir=RUN_DIR)
+    try:
+        shap_result = run_shap_class_comparison(main_result, top_n=20, output_dir=RUN_DIR)
+    except Exception:
+        shap_result = None
+        message = "学習・評価は完了、SHAP分析は失敗しました。"
+        (RUN_DIR / "shap_error.txt").write_text(
+            message + "\n\n" + traceback.format_exc(), encoding="utf-8"
+        )
+        print(message)
 
     # ---------------------------------------------------------
     # Step4: 物理量への再分類（Permutation Importance / SHAP の両方に適用）
@@ -409,13 +449,14 @@ def run_analysis(smns, progress_callback=None, on_run_created=None):
         output_path=RUN_DIR / 'step4_permutation_importance_by_category.png',
     )
 
-    shap_with_category, shap_category_summary = build_physical_category_table(
-        shap_result['mean_abs_shap_overall'], feature_col='feature',
-        importance_col='mean_abs_shap',
-        extra_category_map=META_PHYSICAL_CATEGORY,
-        title='SHAP重要度（mean|SHAP|）の物理カテゴリ別集計',
-        output_path=RUN_DIR / 'step4_shap_importance_by_category.png',
-    )
+    if shap_result is not None:
+        shap_with_category, shap_category_summary = build_physical_category_table(
+            shap_result['mean_abs_shap_overall'], feature_col='feature',
+            importance_col='mean_abs_shap',
+            extra_category_map=META_PHYSICAL_CATEGORY,
+            title='SHAP重要度（mean|SHAP|）の物理カテゴリ別集計',
+            output_path=RUN_DIR / 'step4_shap_importance_by_category.png',
+        )
 
     # ---------------------------------------------------------
     # Step5: UMAPとの統合可視化
@@ -456,49 +497,23 @@ def run_analysis(smns, progress_callback=None, on_run_created=None):
     )
 
     # --- SHAPのクラス別重要度ヒートマップ（Step3で計算済みのshap_values_listを再利用） ---
-    shap_importance_df = plot_shap_class_importance(
-        shap_result['shap_values_list'], X_test, feature_columns, class_names,
-        save_path=RUN_DIR / "shap_class_importance.png"
-    )
+    if shap_result is not None:
+        shap_importance_df = plot_shap_class_importance(
+            shap_result['shap_values_list'], X_test, feature_columns, class_names,
+            save_path=RUN_DIR / "shap_class_importance.png"
+        )
 
-    # --- SHAP順位とgainベース重要度・KW検定順位の比較 ---
-    shap_compare_df = compare_shap_and_stats(
-        shap_importance_df, compare_df, save_path=RUN_DIR / "shap_vs_importance_vs_stats.csv"
-    )
-
-    # --- メタ特徴空間でのクラス間距離ヒートマップ ---
-    dist_df = class_distance_heatmap(dnf, analysis_feature_cols, save_path=RUN_DIR / "class_distance_heatmap.png")
-
-    # --- クラス中心ネットワーク ---
-    # pathway_edges には既知の反応・変換経路を (始点クラス名, 終点クラス名) のタプルで指定できる。
-    pathway_edges = []  # 必要に応じて書き換える
-    class_centroid_network(dist_df, pathway_edges=pathway_edges,
-                            save_path=RUN_DIR / "class_centroid_network.png")
-
-    # --- クラス間距離と混同行列(誤分類率)の相関解析 ---
-    corr_df, corr_stats = distance_confusion_correlation(
-        dist_df, N_MX, smns, save_path=RUN_DIR / "distance_confusion_correlation.png"
-    )
+        # --- SHAP順位とgainベース重要度・KW検定順位の比較 ---
+        shap_compare_df = compare_shap_and_stats(
+            shap_importance_df, compare_df, save_path=RUN_DIR / "shap_vs_importance_vs_stats.csv"
+        )
 
     _report(9, "結果を保存・ZIP圧縮中...")
     execution_time = time.time() - start_time
     print(f"\n実行時間: {execution_time:.2f}秒")
 
     # --- 実行条件をmanifestとして保存（後から「どの設定の結果か」を追跡するため） ---
-    paths.write_run_manifest(
-        RUN_DIR, RUN_TIMESTAMP, smns,
-        config={
-            'fc_parameters_mode': FC_PARAMETERS_MODE,
-            'use_tsfresh_feature_selection': USE_TSFRESH_FEATURE_SELECTION,
-            'tsfresh_feature_selection_fit': '学習用イベントのみ',
-            'n_meta_features': len(meta_feature_cols),
-            'event_limits': {'duration': DURATION_LIMIT, 'baseline': BASELINE_LIMIT, 'signal': SIGNAL_LIMIT},
-            'training': training_core.manifest_config(split, main_result),
-        },
-        execution_time=execution_time,
-        comparison_df=step1_comparison_df,
-        extra_info={'feature_set_names': step1_feature_set_names},
-    )
+    save_manifest()
 
     # --- 保存フォルダをZIP圧縮してダウンロードしやすくする ---
     zip_path = shutil.make_archive(
