@@ -54,6 +54,7 @@ DEFAULT_SETTINGS = {
     'max_rounds': 500,           # 木の本数の上限（early stoppingで決める）
     'early_stopping_rounds': 20,
     'parallel_rounds': 1,        # 総当たり評価で同時に学習する回数（common/group_holdout.py）
+    'roc_permutations': 0,       # 総当たり評価のROC並べ替え検定の回数（0＝しない。1回ごとに総当たり全体をやり直す）
 }
 
 SETTINGS = dict(DEFAULT_SETTINGS)
@@ -75,6 +76,8 @@ def configure(**changes):
         raise ValueError('テスト用の割合は0より大きく1未満にしてください。')
     if not 1 <= int(merged['parallel_rounds']) <= 64:
         raise ValueError('同時に学習する回数は1〜64にしてください。')
+    if not 0 <= int(merged['roc_permutations']) <= 10000:
+        raise ValueError('並べ替え検定の回数は0〜10000にしてください。')
     if int(merged['n_cv_folds']) < 2:
         raise ValueError('交差検証の分割数は2以上にしてください。')
     if merged['classification_mode'] not in ('sample', 'group') or merged['split_mode'] not in ('event', 'sample', 'holdout_rounds'):
@@ -471,7 +474,8 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
     X_test = scaler.transform(x_test_raw)
     X_bal, y_bal, weight = balance_training(X_train, y_train, cfg['balance'], seed)
     model, _, evals_result = _fit(algorithm, params, X_bal, y_bal, weight, feature_columns, selected_rounds)
-    y_pred = predict_proba(algorithm, model, X_test, feature_columns, selected_rounds).argmax(axis=1)
+    y_proba = np.asarray(predict_proba(algorithm, model, X_test, feature_columns, selected_rounds), dtype=float)
+    y_pred = y_proba.argmax(axis=1)
 
     macro_f1 = f1_score(y_test, y_pred, average='macro', labels=range(num_class))
     per_class = f1_score(y_test, y_pred, average=None, labels=range(num_class))
@@ -491,6 +495,7 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
         'X_test_raw': x_test_raw,
         'y_test': y_test,
         'y_pred': y_pred,
+        'y_proba': y_proba,
         'test_global_ids': list(dnf.index[idx_test]),
         'macro_f1': macro_f1,
         'per_class_f1': dict(zip(class_names, per_class)),

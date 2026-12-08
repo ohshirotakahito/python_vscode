@@ -18,6 +18,11 @@ from theme import MUTED
 from widgets import DataTable, ImageGallery, open_path, save_zip_dialog
 
 
+def roc_images(run_dir):
+    """サンプル単位ROCの図（総当たり評価の roc_curve*.png）。3方法の比較図を先頭にする。"""
+    return sorted(Path(run_dir).glob("roc_curve*.png"), key=lambda p: (p.stem != "roc_curve_methods", p.name))
+
+
 class RunResultView(ttk.Frame):
     """1つの学習結果フォルダ（run_dir）の中身を表示する。"""
 
@@ -57,6 +62,8 @@ class RunResultView(ttk.Frame):
         self.cm_order_summary.pack(side="left", fill="x", expand=True)
         self.cm_gallery = ImageGallery(cm_frame, columns=2)
         self.cm_gallery.pack(fill="both", expand=True)
+        self.roc_gallery = ImageGallery(self.notebook, columns=2)
+        self.notebook.add(self.roc_gallery, text="ROC")
         self.other_gallery = ImageGallery(self.notebook, columns=3)
         self.notebook.add(self.other_gallery, text="重要度・解析画像")
 
@@ -93,7 +100,10 @@ class RunResultView(ttk.Frame):
         self.cm_order_button.configure(state="normal" if self.cm_class_order else "disabled")
         self.cm_order_summary.configure(text="CSVの元の順番" if self.cm_class_order
                                         else "順番の変更には混同行列のCSVが必要です")
-        self.other_gallery.show(sorted(p for p in self.run_dir.glob("*.png") if p not in cm_paths))
+        roc_paths = roc_images(self.run_dir)
+        self.roc_gallery.show(roc_paths)
+        self.other_gallery.show(sorted(p for p in self.run_dir.glob("*.png")
+                                       if p not in cm_paths and p not in roc_paths))
 
         manifest_path = self.run_dir / "run_manifest.json"
         text = ""

@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedKFold
 
-from common import paths, training_core
+from common import paths, roc_small, training_core
 from common.eta import estimate_finish  # noqa: F401  （従来どおり group_holdout.estimate_finish でも使える）
 
 SPLIT_MODE = 'holdout_rounds'
@@ -103,6 +103,7 @@ def summarize_round(number, test_sources, result, dnf, split):
            **{f'f1_{g}': float(f) for g, f in result['per_class_f1'].items()},
            'test_events': int(len(truth)), 'cv_macro_f1': float(result['cv_macro_f1']),
            'selected_candidate': result['selected_candidate'], 'n_features': len(result['feature_columns'])}
+    proba = result.get('y_proba')
     samples = []
     for group, sample in test_sources.items():
         mask = source == sample
@@ -111,11 +112,31 @@ def summarize_round(number, test_sources, result, dnf, split):
         samples.append({'round': number, 'sample': sample, 'group': group, 'events': int(mask.sum()),
                         'accuracy': float((predicted[mask] == truth[mask]).mean()) if mask.any() else np.nan,
                         'majority_prediction': majority, 'majority_correct': majority == group})
+        # ROC用：そのサンプルのテストイベントの各群の確率の平均（サンプル単位のスコア）
+        for k, name in enumerate(le.classes_):
+            samples[-1][roc_small.score_column(name)] = (float(proba[mask, k].mean())
+                                                         if proba is not None and mask.any() else np.nan)
         row[f'accuracy_{sample}'] = samples[-1]['accuracy']
     return row, samples
 
 
-def build_report(cfg, rounds, samples, algorithm, feature_set, settings_note=''):
+def score_table(samples, groups):
+    """ROC用の表（回・サンプル・群・各群のスコア）。"""
+    columns = ['round', 'sample', 'group'] + [roc_small.score_column(g) for g in groups]
+    return samples[[c for c in columns if c in samples.columns]]
+
+
+def permuted_groups(groups, rng):
+    """群の大きさを保ったまま、元サンプルを群に無作為に割り当て直す（並べ替え検定用）。"""
+    members = rng.permutation(sorted(s for m in groups.values() for s in m))
+    result, start = {}, 0
+    for name, original in groups.items():
+        result[name] = sorted(str(s) for s in members[start:start + len(original)])
+        start += len(original)
+    return result
+
+
+def build_report(cfg, rounds, samples, algorithm, feature_set, settings_note='', roc_lines=()):
     """classification_report.txt の先頭に書く総当たりの要約。"""
     f1 = rounds['macro_f1']
     lines = ['分類単位: グループ別']
@@ -139,6 +160,9 @@ def build_report(cfg, rounds, samples, algorithm, feature_set, settings_note='')
     for _, r in per_sample.iterrows():
         lines.append(f'  {r["sample"]}（{r["group"]}）: イベント正解率 {r["mean_accuracy"]:.1%} / '
                      f'多数決で正解 {int(r["majority_correct"])}/{int(r["rounds"])}回')
+    if roc_lines:
+        lines += ['', '■ サンプル単位のROC（roc_curve.png / roc_summary.csv / roc_sample_scores.csv）']
+        lines += list(roc_lines)
     lines += ['', '■ 全回のテストイベントを合わせた分類レポート（混同行列も全回の合計）', '']
     return '\n'.join(lines) + '\n'
 
@@ -150,29 +174,12 @@ def sample_summary(samples):
             .reset_index())
 
 
-def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select_tsfresh=None,
-        progress_callback=None, directory=None, timestamp=None, n_jobs=4, config=None):
-    """総当たり評価を実行して結果フォルダを返す。
+def _execute_rounds(dnf, plan, meta_columns, tsfresh_columns, algorithm, cfg, select_tsfresh, n_jobs,
+                    parallel, threads, on_progress, name='総当たり'):
+    """plan の各回を学習し、{回番号: (回の行, サンプルの行, le, y_test, y_pred)} を返す。
 
-    select_tsfresh(train_rows) -> 選んだtsfresh列。None ならtsfresh列をそのまま使う。
-    directory/timestamp を渡すと、呼び出し側が先に作った結果フォルダを使う。
+    on_progress(完了した回数, 学習中の回の説明) を1秒ごとに呼ぶ（中止の要求もここで受け取る）。
     """
-    from common.eval_viz import conmtx
-    from common.event_limits import BASELINE_LIMIT, DURATION_LIMIT, SIGNAL_LIMIT
-
-    started = time.monotonic()
-    cfg = training_core.current_settings()
-    rounds_plan = holdout_rounds(cfg['sample_groups'])
-    total = len(rounds_plan) + 1
-
-    def report(current, message):
-        if progress_callback is not None:
-            progress_callback(current, total, message)
-
-    parallel = max(1, min(int(cfg.get('parallel_rounds', 1)), len(rounds_plan)))
-    # 同時に走らせるときは、1モデルのスレッド数をCPU数÷同時実行数に抑える（取り合い防止）。
-    # 1回ずつのときは従来どおり（threads=None）。
-    threads = None if parallel == 1 else max(1, (os.cpu_count() or 4) // parallel)
     stop = threading.Event()
     running, lock = {}, threading.Lock()
 
@@ -191,43 +198,98 @@ def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select
             if not columns:
                 raise ValueError(f'{label} をテスト用にした回で、学習に使える特徴量がありません。')
             result = training_core.train_classifier(dnf, columns, algorithm, split, settings=cfg,
-                                                    feature_set_name=f'総当たり{number}', n_jobs=n_jobs,
+                                                    feature_set_name=f'{name}{number}', n_jobs=n_jobs,
                                                     threads=threads)
             row, rows = summarize_round(number, test_sources, result, dnf, split)
-            print(f'[総当たり {number}/{len(rounds_plan)}] テスト用 {label}: Macro F1={row["macro_f1"]:.4f}')
+            print(f'[{name} {number}/{len(plan)}] テスト用 {label}: Macro F1={row["macro_f1"]:.4f}')
             return row, rows, result['le'], result['y_test'], result['y_pred']
         finally:
             with lock:
                 running.pop(number, None)
 
-    def status(done):
+    def now():
         with lock:
-            now = ', '.join(running[n] for n in sorted(running))
-        mode = f'{parallel}並列' if parallel > 1 else '1回ずつ'
-        eta = estimate_finish(time.monotonic() - rounds_started, done, len(rounds_plan))
-        return (f'総当たり {done}/{len(rounds_plan)} 完了（{done / len(rounds_plan):.0%}・{mode}）{eta}'
-                + (f'　学習中: {now}' if now else ''))
+            return ', '.join(running[n] for n in sorted(running))
 
     outputs = {}
-    rounds_started = time.monotonic()
     executor = ThreadPoolExecutor(max_workers=parallel, thread_name_prefix='holdout')
     try:
         pending = {executor.submit(one_round, number, test_sources)
-                   for number, test_sources in enumerate(rounds_plan, start=1)}
-        report(0, status(0))
+                   for number, test_sources in enumerate(plan, start=1)}
+        on_progress(0, now())
         while pending:
             # 1秒ごとに進捗を更新する（中止の要求もここで受け取る）
             finished, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
             for future in finished:
                 output = future.result()  # 学習中のエラーはここで伝わる
                 outputs[output[0]['round']] = output
-            report(len(outputs), status(len(outputs)))
+            on_progress(len(outputs), now())
     except BaseException:
         # 中止・エラー時は未着手の回を取り消し、学習中の回が終わるのを待つ
         stop.set()
         executor.shutdown(wait=True, cancel_futures=True)
         raise
     executor.shutdown()
+    return outputs
+
+
+def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select_tsfresh=None,
+        progress_callback=None, directory=None, timestamp=None, n_jobs=4, config=None):
+    """総当たり評価を実行して結果フォルダを返す。
+
+    select_tsfresh(train_rows) -> 選んだtsfresh列。None ならtsfresh列をそのまま使う。
+    directory/timestamp を渡すと、呼び出し側が先に作った結果フォルダを使う。
+    学習設定 roc_permutations が1以上なら、群ラベルを入れ替えて総当たり全体をその回数やり直し、
+    ROC（leave-pair-out AUC）の並べ替え検定を行う。
+    """
+    from common.eval_viz import conmtx
+    from common.event_limits import BASELINE_LIMIT, DURATION_LIMIT, SIGNAL_LIMIT
+
+    started = time.monotonic()
+    cfg = training_core.current_settings()
+    groups = cfg['sample_groups']
+    rounds_plan = holdout_rounds(groups)
+    n_permutations = int(cfg.get('roc_permutations', 0) or 0)
+    grand = len(rounds_plan) * (1 + n_permutations)
+    total = grand + 1
+
+    def report(current, message):
+        if progress_callback is not None:
+            progress_callback(current, total, message)
+
+    parallel = max(1, min(int(cfg.get('parallel_rounds', 1)), len(rounds_plan)))
+    # 同時に走らせるときは、1モデルのスレッド数をCPU数÷同時実行数に抑える（取り合い防止）。
+    # 1回ずつのときは従来どおり（threads=None）。
+    threads = None if parallel == 1 else max(1, (os.cpu_count() or 4) // parallel)
+    mode = f'{parallel}並列' if parallel > 1 else '1回ずつ'
+    rounds_started = time.monotonic()
+
+    def progress(offset, phase):
+        def on_progress(done, now):
+            eta = estimate_finish(time.monotonic() - rounds_started, offset + done, grand)
+            report(offset + done, f'{phase} {done}/{len(rounds_plan)} 完了（{done / len(rounds_plan):.0%}・{mode}）{eta}'
+                   + (f'　学習中: {now}' if now else ''))
+        return on_progress
+
+    outputs = _execute_rounds(dnf, rounds_plan, meta_columns, tsfresh_columns, algorithm, cfg, select_tsfresh,
+                              n_jobs, parallel, threads, progress(0, '総当たり'))
+
+    # 並べ替え検定：群の大きさを保って元サンプルの群を入れ替え、同じ手順で総当たり全体をやり直す
+    null = {p: [] for p in roc_small.positive_groups(groups)}
+    rng = np.random.default_rng(int(cfg['random_state']))
+    for k in range(1, n_permutations + 1):
+        shuffled = permuted_groups(groups, rng)
+        mapping = {s: g for g, members in shuffled.items() for s in members}
+        permuted = dnf.assign(sample=dnf['original_sample'].astype(str).map(mapping))
+        perm_outputs = _execute_rounds(
+            permuted, holdout_rounds(shuffled), meta_columns, tsfresh_columns, algorithm, cfg, select_tsfresh,
+            n_jobs, parallel, threads, progress(len(rounds_plan) * k, f'並べ替え検定 {k}/{n_permutations}：総当たり'),
+            name=f'並べ替え{k}-総当たり')
+        perm_scores = score_table(pd.DataFrame([r for n in sorted(perm_outputs) for r in perm_outputs[n][1]]),
+                                  list(groups))
+        for positive in null:
+            null[positive].append(roc_small.lpo_auc(perm_scores, positive))
+        del permuted, perm_outputs
 
     round_rows, sample_rows, truth, predicted = [], [], [], []
     le = None
@@ -238,7 +300,7 @@ def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select
         truth.append(y_test)
         predicted.append(y_pred)
 
-    report(len(rounds_plan), '総当たりの結果を保存中…')
+    report(grand, '総当たりの結果を保存中…')
     if directory is None:
         directory, timestamp = paths.new_run(feature_set, algorithm, smns=smns, run_type='train')
     rounds = pd.DataFrame(round_rows)
@@ -246,10 +308,18 @@ def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select
     rounds.to_csv(directory / 'holdout_rounds.csv', index=False, encoding='utf-8-sig')
     samples.to_csv(directory / 'holdout_round_samples.csv', index=False, encoding='utf-8-sig')
     sample_summary(samples).to_csv(directory / 'holdout_sample_summary.csv', index=False, encoding='utf-8-sig')
+    roc_lines, roc_results = roc_small.write_outputs(
+        directory, score_table(samples, list(groups)), list(groups),
+        permutation_null=null if n_permutations else None, seed=int(cfg['random_state']))
+    if n_permutations:
+        pd.DataFrame({'permutation': range(1, n_permutations + 1),
+                      **{f'lpo_auc_{p}': v for p, v in null.items()}}) \
+            .to_csv(directory / 'roc_permutation_null.csv', index=False, encoding='utf-8-sig')
     note = ('クラスの偏りへの対処: ' + training_core.BALANCE_METHODS[cfg['balance']]
             + (f' / ハイパーパラメータ探索: 候補{cfg["n_trials"]}件' if cfg['tune'] else '')
             + f' / 同時に学習した回数: {parallel}')
-    header = build_report(cfg, rounds, samples, algorithm, feature_set, note)
+    header = build_report(cfg, rounds, samples, algorithm, feature_set, note,
+                          roc_lines=roc_lines + roc_small.explanation_lines())
     _, _, pooled = conmtx(np.concatenate(truth), np.concatenate(predicted), le, save_dir=directory)
     (directory / 'classification_report.txt').write_text(header + pooled, encoding='utf-8')
 
@@ -259,6 +329,11 @@ def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select
         'mean_macro_f1': float(rounds['macro_f1'].mean()),
         'std_macro_f1': float(rounds['macro_f1'].std(ddof=0)),
         'majority_vote_accuracy': float(samples['majority_correct'].mean()),
+        'roc': {p: {'lpo_auc': r['lpo_auc'], 'lpo_ci': [r['lpo_ci_low'], r['lpo_ci_high']],
+                    'pooled_auc': r['pooled_auc'], 'pooled_ci': [r['pooled_ci_low'], r['pooled_ci_high']],
+                    'mann_whitney_p': r['mw_p'], 'permutations': n_permutations,
+                    'permutation_p': r['permutation_p'] if n_permutations else None}
+                for p, r in roc_results.items()},
     }
     paths.write_run_manifest(directory, timestamp, smns, config={
         **(config or {}),

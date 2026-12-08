@@ -276,7 +276,11 @@ def fit_round(X, labels, sources, train, test, class_names, params, seed=0, thre
                     'pred_mil': int(p_mil.argmax()), 'pred_mean_prob': int(p_mean.argmax()),
                     'pred_majority': int(votes.argmax()),
                     'prob_true_mil': float(p_mil[truth]), 'prob_true_mean_prob': float(p_mean[truth]),
-                    'vote_true_majority': float(votes[truth] / len(bag))})
+                    'vote_true_majority': float(votes[truth] / len(bag)),
+                    # ROC用：各群の確率（多数決は票の割合）
+                    **{f'prob_mil_{k}': float(p_mil[k]) for k in range(len(class_names))},
+                    **{f'prob_mean_prob_{k}': float(p_mean[k]) for k in range(len(class_names))},
+                    **{f'prob_majority_{k}': float(votes[k] / len(bag)) for k in range(len(class_names))}})
             # 元サンプルの全イベントを1つの bag として attention を出す（どのイベントが効いたか）
             _, weights = mil(data[torch.from_numpy(rows.astype(np.int64))].unsqueeze(0))
             attention[source] = (rows, weights.squeeze(0).numpy())
@@ -313,6 +317,14 @@ def sample_decisions(bags):
                                                    and (len(votes) == 1 or votes.iloc[0] > votes.iloc[1]))
         rows.append(row)
     return rows
+
+
+def roc_scores(bags, class_names, method):
+    """ROC用の表：テスト用元サンプルごとに、bag の各群の確率を平均したもの（回・サンプル・群・score_<群名>）。"""
+    from common.roc_small import score_column
+    columns = {f'prob_{method}_{k}': score_column(name) for k, name in enumerate(class_names)}
+    return (bags.groupby(['round', 'sample', 'group'], sort=True)[list(columns)].mean()
+            .rename(columns=columns).reset_index())
 
 
 def attention_table(attention, frame, number, top=TOP_EVENTS):
