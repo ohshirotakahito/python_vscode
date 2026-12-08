@@ -203,6 +203,21 @@ def _normalize_shap_values(shap_values, n_classes):
     raise ValueError(f"想定外のSHAP値の次元数です: {arr.ndim}")
 
 
+def _xgboost_shap_explanation(booster, data, feature_columns):
+    """XGBoost???TreeSHAP?????????????????"""
+    matrix = xgb.DMatrix(data, feature_names=booster.feature_names)
+    contributions = booster.predict(matrix, pred_contribs=True, strict_shape=True)
+    values = contributions[:, :, :-1].transpose(0, 2, 1)
+    base_values = contributions[:, :, -1]
+    if values.shape[-1] == 1:
+        values = values[:, :, 0]
+        base_values = base_values[:, 0]
+    return shap.Explanation(
+        values=values, base_values=base_values, data=np.asarray(data),
+        feature_names=feature_columns,
+    )
+
+
 def _normalize_shap_explanation(explanation, n_classes, feature_columns):
     """shap.Explanationオブジェクト（explainer(X)の戻り値）を、
     values/base_valuesが常に (n_samples, n_features, n_classes) /
@@ -255,9 +270,12 @@ def run_shap_analysis(booster, X_test, feature_columns, le, y_test, y_pred,
 
     print("SHAP値を計算中...(テストデータ全体)")
     t0 = time.time()
-    explainer = shap.TreeExplainer(booster)
-    shap_values_raw = explainer.shap_values(X_test)
-    shap_values = _normalize_shap_values(shap_values_raw, n_classes)
+    if isinstance(booster, xgb.Booster):
+        explanation = _xgboost_shap_explanation(booster, X_test, feature_columns)
+    else:
+        explanation = shap.TreeExplainer(booster)(X_test)
+    explanation = _normalize_shap_explanation(explanation, n_classes, feature_columns)
+    shap_values = explanation.values
     print(f"SHAP値の計算完了: {shap_values.shape} ({time.time() - t0:.1f}秒)")
 
     # ------------------------------------------------------------------
@@ -328,9 +346,6 @@ def run_shap_analysis(booster, X_test, feature_columns, le, y_test, y_pred,
     # ------------------------------------------------------------------
     # ③ 誤分類サンプルの個別説明（waterfall）
     # ------------------------------------------------------------------
-    explanation = explainer(X_test)
-    explanation = _normalize_shap_explanation(explanation, n_classes, feature_columns)
-
     misclassified_idx = np.where(y_test != y_pred)[0]
     n_show = min(n_waterfall, len(misclassified_idx))
     print(f"誤分類サンプル数: {len(misclassified_idx)} 件 / うち{n_show}件をwaterfallで可視化します")
@@ -1556,8 +1571,13 @@ def run_shap_class_comparison(result, top_n=20, output_dir=None, max_samples=200
 
     print(f"\n===== Step3: SHAP分析 ({result['name']}, n_samples={len(y_test)}) =====")
     t0 = time.time()
-    explainer = shap.TreeExplainer(model_for_shap)
-    shap_values_list = _get_shap_values_per_class(explainer, X_test_df, num_class)
+    if isinstance(model_for_shap, xgb.Booster):
+        explanation = _xgboost_shap_explanation(model_for_shap, X_test_df, feature_columns)
+        values = _normalize_shap_values(explanation.values, num_class)
+        shap_values_list = [values[:, :, c] for c in range(num_class)]
+    else:
+        explainer = shap.TreeExplainer(model_for_shap)
+        shap_values_list = _get_shap_values_per_class(explainer, X_test_df, num_class)
     print(f"SHAP値の計算 完了 ({time.time() - t0:.1f}秒)")
 
     mean_abs_per_class = pd.DataFrame(
