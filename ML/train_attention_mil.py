@@ -51,6 +51,7 @@ def run_rounds(dnf, meta_columns, tsfresh_columns, params, cfg, select_tsfresh=N
     sources = dnf['original_sample'].astype(str).to_numpy()
     parallel = max(1, min(int(cfg.get('parallel_rounds', 1)), len(plan)))
     threads = mil.default_threads(parallel) if parallel > 1 else n_jobs
+    select_tsfresh = group_holdout.limit_selector(select_tsfresh, parallel)
     stop = threading.Event()
     running, lock, epochs = {}, threading.Lock(), {}
 

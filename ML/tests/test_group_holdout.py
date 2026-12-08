@@ -160,3 +160,33 @@ def test_progress_messages_show_percent_and_eta(tmp_path):
                           progress_callback=lambda c, t, m: messages.append(m), directory=tmp_path, timestamp='t')
     assert '0/4 完了（0%' in messages[0] and '1回目' in messages[0]
     assert any('完了（25%' in m and '終了見込み' in m for m in messages)
+
+
+def test_selection_jobs_split_cpu_between_parallel_rounds_and_chunks():
+    # 4並列・CPU並列数14・63列（50列ずつ）→ 1回2プロセス（以前は1回14プロセス × 4 = 56）
+    assert group_holdout.selection_jobs(14, 4, 63, 50) == 2
+    assert group_holdout.selection_jobs(14, 4, 780, 50) == 3      # 14 // 4
+    assert group_holdout.selection_jobs(14, 1, 780, 50) == 14
+    assert group_holdout.selection_jobs(14, 4, 40, 50) == 0       # 塊1つ → プロセスを起動しない
+    assert group_holdout.selection_jobs(4, 12, 780, 50) == 0      # 1回あたり1未満 → 逐次
+
+
+def test_run_limits_tsfresh_selector_processes_when_parallel(tmp_path):
+    prepared, groups = grouped((2, 2))
+    core.configure(parallel_rounds=4)
+    selector = group_holdout.tsfresh_selector(['b'] * 63, True, 14, 50)
+    assert group_holdout.limit_selector(selector, 4).n_jobs == 2
+    assert group_holdout.limit_selector(print, 4) is print         # 独自の関数はそのまま
+    used = []
+
+    def fake_select(train_rows, columns, n_jobs, chunksize):
+        used.append(n_jobs)
+        return ['b']
+
+    from common import data_pipeline, eval_viz
+    with patch.object(eval_viz, 'plot_confusion_matrices'), \
+            patch.object(data_pipeline, 'apply_tsfresh_feature_selection', fake_select):
+        group_holdout.run(prepared, ['a'], ['b'], 'xgboost', 'rmb', sum(groups.values(), []),
+                          select_tsfresh=group_holdout.tsfresh_selector(['b'], True, 14, 50),
+                          directory=tmp_path, timestamp='t')
+    assert used == [0, 0, 0, 0]                                    # 1列 → 逐次
