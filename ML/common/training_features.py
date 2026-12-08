@@ -7,11 +7,12 @@ RMB_FEATURES = ['relative_signal', 'absolute_signal', 'signal_time'] + [f'f{i}' 
 def feature_catalog(feature_set, fc_mode='minimal'):
     if feature_set == 'rmb':
         return list(RMB_FEATURES)
-    if feature_set != 'rmc':
+    if feature_set not in ('rmc', 'rme'):
         raise ValueError(f'未対応の特徴量セット: {feature_set}')
     from common.fc_parameters import fc_parameters_for
+    from common.feature_sets import meta_feature_columns
     from tsfresh.utilities.string_manipulation import convert_to_output_format
-    columns = list(RMC_FEATURES)
+    columns = meta_feature_columns(feature_set)
     for calculator, parameters in fc_parameters_for(fc_mode).items():
         for parameter in parameters if parameters is not None else [None]:
             suffix = '__' + convert_to_output_format(parameter) if parameter else ''

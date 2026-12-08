@@ -289,7 +289,7 @@ def record_extraction(feature_set, server, share, ex, sample, file_log,
 
 def load_history(feature_set=None) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(実行履歴, ファイル履歴) を返す。feature_set=None なら rmb と rmc を結合。"""
-    sets = [feature_set] if feature_set else ["rmb", "rmc"]
+    sets = [feature_set] if feature_set else ["rmb", "rmc", "rme"]
     runs, files = [], []
     for fs in sets:
         root = paths.feature_dir(fs)

@@ -40,9 +40,29 @@ def test_finish_text_formats_time():
 
 
 def test_fraction_clock_ignores_instant_cache_progress():
-    times = iter([0, 1, 101, 101])
+    import itertools
+    times = itertools.chain([0, 1, 101], itertools.repeat(101))
     clock = eta.FractionClock(clock=lambda: next(times))
     assert clock.update(0.5) is None          # キャッシュで1秒に半分進んだ：除外
     remaining = clock.update(0.6)             # 100秒で0.1進んだ
     assert abs(remaining - 400) < 1e-6        # 残り0.4 → 400秒
-    assert clock.text(0.6).startswith('　残り約7分')
+    assert clock.label(0.6, '特徴量計算').startswith('終了見込み ')
+    assert '残り約7分・特徴量計算' in clock.label(0.6, '特徴量計算')
+
+
+def test_tag_and_split_round_trip():
+    now = datetime(2026, 12, 8, 10, 0)
+    label = eta.finish_label(1500, '特徴量計算', now)
+    assert label == '終了見込み 10:25（残り約25分・特徴量計算）'
+    body, finish = eta.split(eta.tag('ALTNA: バッチ 2/3', label))
+    assert (body, finish) == ('ALTNA: バッチ 2/3', label)
+    assert eta.split('メッセージだけ') == ('メッセージだけ', '')
+    assert eta.tag('x', '') == 'x'
+
+
+def test_queue_progress_puts_eta_after_short_sample_label():
+    import sys
+    sys.path.insert(0, 'app_tk')
+    from training_queue import sample_label
+    assert sample_label(['A', 'B']) == 'A-B'
+    assert sample_label([f'S{i}' for i in range(10)]) == 'S0-S1-S2-S3 ほか6件（計10件）'

@@ -185,10 +185,14 @@ def versioned_training(feature_set):
         def wrapped(smns, *args, feature_versions=None, feature_experiment=None,
                     feature_condition_id=None, file_filter_rules=None, **kwargs):
             smns = list(smns)
+            # rmc 用のスクリプトは common.feature_sets.use_feature_set() で rme に切り替えて使う
+            from common.feature_sets import WAVEFORM_SETS
+            active = function.__globals__.get("FEATURE_SET", feature_set)
+            current_set = active if feature_set in WAVEFORM_SETS and active in WAVEFORM_SETS else feature_set
             root = function.__globals__.get("DATA_ROOT")
-            root = Path(root) if root is not None else paths.feature_dir(feature_set)
+            root = Path(root) if root is not None else paths.feature_dir(current_set)
             selected = {(str(root.resolve()), str(sample)): resolve_version(
-                feature_set, sample, (feature_versions or {}).get(sample), root=root,
+                current_set, sample, (feature_versions or {}).get(sample), root=root,
                 experiment=feature_experiment, condition_id=feature_condition_id) for sample in smns}
             token = _inputs.set(selected)
             from common.training_file_filter import _selection, prepare_selection
@@ -196,7 +200,7 @@ def versioned_training(feature_set):
             try:
                 if file_filter_rules:
                     versions = {v['sample']: v for v in selected.values()}
-                    _selection.set(prepare_selection(feature_set, smns, versions, file_filter_rules))
+                    _selection.set(prepare_selection(current_set, smns, versions, file_filter_rules))
                 return function(smns, *args, **kwargs)
             finally:
                 _selection.reset(filter_token)
@@ -238,6 +242,8 @@ def versioned_extraction(feature_set):
                 run_id = now.strftime("%Y%m%d_%H%M%S_%f") + "_" + uuid.uuid4().hex[:8]
                 code_paths = [Path(inspect.getfile(function)), Path(__file__).with_name("tdms_io.py"),
                               Path(__file__).with_name("incremental_save.py")]
+                if feature_set == 'rme':
+                    code_paths.append(Path(__file__).with_name("baseline_window.py"))
                 hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
                 conditions = {"method": code_paths[0].stem, "code_sha256": hashes,
                               "settings": extraction_conditions or {},
@@ -258,6 +264,15 @@ def versioned_extraction(feature_set):
                 for key in ("chronos_model", "chronos_device"):
                     if key in options:
                         conditions[key] = options[key]
+                if feature_set == 'rme':
+                    from common.baseline_window import window_points
+                    window_ms = float(options["window_ms"])
+                    conditions["baseline_window"] = {
+                        "window_ms": window_ms,
+                        "points": window_points(window_ms, SAMPLE_RATE_HZ),
+                        "neighbor": "前後の区間は隣のイベントと重ならない範囲に限る",
+                        "fill": "足りない点は取れた点の平均で埋める（0点なら区間ベースライン）"}
+                    conditions["waveform"]["segments_window"] = "前の区間 + イベント本体 + 後の区間"
                 condition_id = hashlib.sha256(json.dumps(conditions, sort_keys=True).encode()).hexdigest()[:16]
                 record = {"schema_version": 1, "run_id": run_id, "sample": sample,
                           "feature_set": feature_set, "extracted_at": now.isoformat(),

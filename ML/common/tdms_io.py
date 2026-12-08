@@ -78,7 +78,11 @@ def fp(Y_data, st, sb, ss, se, si, ss_n):
     ss_n: 分割数（13 推奨） → 出力は ss_n-1 個
     """
     _, _, y0_data = clip_segment(Y_data, st, ss, se)
+    return resample_wave(y0_data, sb, si, ss_n)
 
+
+def resample_wave(y0_data, sb, si, ss_n):
+    """切り出した波形 y0_data を ss_n 等分し、ss_n-1 点に補間・正規化する（fp の本体）。"""
     if len(y0_data) <= 1:
         return [0.0] * (ss_n - 1)
 
@@ -136,7 +140,11 @@ def build_tsfresh_rows(Y_data, event_id, st, sb, ss, se, si):
             切り出しが無効な場合は空リスト。
     """
     _, _, y0_data = clip_segment(Y_data, st, ss, se)
+    return window_rows(y0_data, event_id, sb, si)
 
+
+def window_rows(y0_data, event_id, sb, si):
+    """切り出した波形を long format 行にする（build_tsfresh_rows の本体）。"""
     if len(y0_data) <= 1:
         return []
 
@@ -150,8 +158,12 @@ def build_tsfresh_rows(Y_data, event_id, st, sb, ss, se, si):
     return rows
 
 
-def apick(path_load, sample, start_event_id=0):
+def apick(path_load, sample, start_event_id=0, window_points=None):
     """ANALファイル（1つのtdmsファイル）より実験情報・イベントを取得する関数。
+
+    window_points: None なら従来どおり（rmc/rmb: 前後にイベント長の半分ずつ足して切り出す）。
+                   整数なら rme 用に、イベント本体の前後へ固定の点数を足して切り出し、
+                   各行の末尾にベースライン特徴量（common/baseline_window.py）を付ける。
 
     戻り値:
       AX          : 既存の特徴量行リスト（各行の先頭に event_id を追加）
@@ -206,6 +218,13 @@ def apick(path_load, sample, start_event_id=0):
 
         count = 0
 
+        if window_points is not None:
+            from common.baseline_window import neighbor_bounds, event_window
+            # 隣のイベント（短すぎて特徴量を作らないものも含む）と重ならない範囲
+            bounds_lo, bounds_hi = neighbor_bounds(
+                [int(s * SAMPLE_RATE_HZ) for s in SS_data],
+                [int(s * SAMPLE_RATE_HZ) for s in SE_data], len(Y_data))
+
         for m in tqdm(range(len(SP_data))):
             ssp = []
             sp = SP_data[m] * SAMPLE_RATE_HZ
@@ -228,7 +247,13 @@ def apick(path_load, sample, start_event_id=0):
 
             if st > MIN_DURATION_SAMPLES:
                 ss_n = WAVE_SEGMENTS
-                ssp = fp(Y_data, st, sb, ss, se, si, ss_n)
+                if window_points is None:
+                    ssp = fp(Y_data, st, sb, ss, se, si, ss_n)
+                    extra = []
+                else:
+                    window, extra = event_window(Y_data, ss, se, bounds_lo[m], bounds_hi[m],
+                                                 window_points, sb, si, SAMPLE_RATE_HZ)
+                    ssp = resample_wave(window, sb, si, ss_n)
                 count += 1
 
                 # このイベントの一意ID（ファイルをまたいで累積カウント）
@@ -236,11 +261,14 @@ def apick(path_load, sample, start_event_id=0):
                 event_id += 1
 
                 # データ行（先頭に event_id を追加。tsfresh特徴量と結合する際のキーになる）
-                XX = [current_event_id, e0, e1, e2, e3, sp, si, st, ss, se, sb] + ssp
+                XX = [current_event_id, e0, e1, e2, e3, sp, si, st, ss, se, sb] + ssp + extra
                 AX.append(XX)
 
                 # tsfresh用 long format 行を収集
-                rows = build_tsfresh_rows(Y_data, current_event_id, st, sb, ss, se, si)
+                if window_points is None:
+                    rows = build_tsfresh_rows(Y_data, current_event_id, st, sb, ss, se, si)
+                else:
+                    rows = window_rows(window, current_event_id, sb, si)
                 long_rows.extend(rows)
 
     except ValueError as e:
@@ -356,7 +384,7 @@ def find_anal_tdms(server, keyfolder, ex, sample):
 
 
 def collect_events_for_sample(server, keyfolder, ex, sample, tdms_paths=None,
-                              progress_callback=None, file_log=None):
+                              progress_callback=None, file_log=None, window_points=None):
     """1サンプル分の 'ANAL' フォルダを全て探索し、イベント特徴量(CX)と
     tsfresh用long format行(ALL_LONG_ROWS)をまとめて返す便利関数。
 
@@ -368,6 +396,7 @@ def collect_events_for_sample(server, keyfolder, ex, sample, tdms_paths=None,
     progress_callback : progress_callback(処理済み数, 総数, ファイル名) をファイルごとに呼ぶ。
     file_log          : リストを渡すと (パス, tdms_checkerの結果, イベント数) をファイルごとに追記する
                         （抽出履歴 common/extract_catalog.record_extraction 用）。
+    window_points     : rme 用。apick() にそのまま渡す（None なら従来どおり）。
     """
     if tdms_paths is None:
         tdms_paths = find_anal_tdms(server, keyfolder, ex, sample)
@@ -387,7 +416,8 @@ def collect_events_for_sample(server, keyfolder, ex, sample, tdms_paths=None,
         n_events = 0
         if echec == 1:
             AX, long_rows, next_event_id = apick(
-                tdms_file_path, sample, start_event_id=next_event_id
+                tdms_file_path, sample, start_event_id=next_event_id,
+                window_points=window_points,
             )
             if AX:
                 CX.extend(AX)

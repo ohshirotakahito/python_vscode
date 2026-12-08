@@ -11,7 +11,8 @@ from common.fc_parameters import fc_parameters_for
 from common.feature_store import versioned_training
 from common.ml_analysis import compare_feature_sets, plot_feature_importance
 from common.trained_models import save_model
-from common.training_features import RMC_FEATURES, select_feature_groups
+from common.feature_sets import meta_feature_columns
+from common.training_features import select_feature_groups
 
 FEATURE_SET = 'rmc'
 ALGORITHM = 'randomforest'
@@ -36,7 +37,7 @@ def run_analysis(smns, progress_callback=None):
     def report(current, message):
         if progress_callback:
             progress_callback(current, 5, message)
-    report(0, 'rmc特徴量とtsfreshデータを構築中…')
+    report(0, f'{FEATURE_SET}特徴量とtsfreshデータを構築中…')
     dnf, tsfresh_columns = build_combined_dataset(
         smns, data_root=paths.feature_dir(FEATURE_SET), fc_parameters=FC_PARAMETERS,
         cache_dir=paths.cache_dir(FEATURE_SET), n_jobs=N_JOBS, chunksize=CHUNKSIZE,
@@ -44,7 +45,7 @@ def run_analysis(smns, progress_callback=None):
     from common.dtw import attach_waveforms
     dnf = attach_waveforms(dnf, smns, paths.feature_dir(FEATURE_SET), FEATURE_SET)  # DTW距離を足す設定のときだけ
     meta_columns, tsfresh_columns = select_feature_groups(
-        RMC_FEATURES, tsfresh_columns, training_core.current_settings()['selected_features'])
+        meta_feature_columns(FEATURE_SET), tsfresh_columns, training_core.current_settings()['selected_features'])
     dnf = training_core.prepare_dataset(dnf)
     from common import group_holdout
     if group_holdout.requested():

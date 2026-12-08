@@ -34,6 +34,9 @@ METHODS = {
     "traditional（波形12点特徴量 → data/features/rmb）": {
         "module": "extract_features_traditional", "feature_set": "rmb",
     },
+    "前後のベースライン（→ data/features/rme）": {
+        "module": "extract_features_rme", "feature_set": "rme",
+    },
 }
 
 SELECTABLE = ("未抽出", "未抽出（同名の別実験あり）", "未抽出（測定ファイルなし）",
@@ -120,9 +123,40 @@ class ExtractTab(ttk.Frame):
         self.path_label.grid(row=5, column=1, columnspan=2, sticky="w")
         self.condition_note = tk.StringVar()
         self._row(form, 6, "条件メモ（処理設定は変更しません）", ttk.Entry(form, textvariable=self.condition_note))
+        # rme だけで使う設定（イベントの前後に足す幅）
+        from common.baseline_window import DEFAULT_WINDOW_MS
+        self.window_ms = tk.StringVar(value=str(DEFAULT_WINDOW_MS))
+        self.window_label = ttk.Label(form, text="前後の幅（ms）")
+        self.window_box = ttk.Frame(form)
+        ttk.Spinbox(self.window_box, from_=0.1, to=100, increment=0.1, textvariable=self.window_ms,
+                    width=6).pack(side="left")
+        ttk.Label(self.window_box, text="イベントの前後それぞれに足す時間（0.5 ms = 5点）。隣のイベントとは重ねず、"
+                  "足りない点は取れた点の平均で埋めます。", foreground=MUTED).pack(side="left", padx=6)
         for var in (self.method, self.server, self.share, self.ex, self.samples):
             var.trace_add("write", lambda *_: self._settings_changed())
+        self.method.trace_add("write", lambda *_: self._update_method_options())
+        self._update_method_options()
         self._update_path()
+
+    def _update_method_options(self):
+        """rme を選んだときだけ「前後の幅」を表示する。"""
+        if self._feature_set() == "rme":
+            self.window_label.grid(row=7, column=0, sticky="w", padx=(4, 12), pady=2)
+            self.window_box.grid(row=7, column=1, columnspan=2, sticky="w", pady=2)
+        else:
+            self.window_label.grid_remove()
+            self.window_box.grid_remove()
+
+    def _window_ms(self):
+        """前後の幅（ms）。不正なら ValueError。"""
+        from common.baseline_window import window_points
+        from common.tdms_io import SAMPLE_RATE_HZ
+        try:
+            value = float(self.window_ms.get())
+        except ValueError:
+            raise ValueError(f"前後の幅は数値で入力してください: {self.window_ms.get()}") from None
+        window_points(value, SAMPLE_RATE_HZ)
+        return value
 
     @staticmethod
     def _row(form, row, label, widget, browse=None):
@@ -528,6 +562,7 @@ class ExtractTab(ttk.Frame):
     def _run(self):
         try:
             server, share, ex, samples = self._validated_settings()
+            method_options = {"window_ms": self._window_ms()} if self._feature_set() == "rme" else {}
         except ValueError as e:
             messagebox.showerror("入力を確認してください", str(e))
             return
@@ -571,7 +606,7 @@ class ExtractTab(ttk.Frame):
             before = set(root.glob('*/*/extraction_manifest.json'))
             output_dir = module.run_extraction(samples, server=server, keyfolder=share, ex=ex,
                                          progress_callback=progress, files_by_sample=files_by_sample,
-                                         extraction_conditions=extraction_conditions)
+                                         extraction_conditions=extraction_conditions, **method_options)
             empty_results = []
             for manifest in set(root.glob('*/*/extraction_manifest.json')) - before:
                 record = json.loads(manifest.read_text(encoding='utf-8'))
@@ -618,7 +653,7 @@ class ExtractTab(ttk.Frame):
         tools = ttk.Frame(frame)
         tools.pack(fill="x")
         ttk.Label(tools, text="手法").pack(side="left")
-        self.history_set = ttk.Combobox(tools, values=["すべて", "rmb", "rmc"], state="readonly", width=8)
+        self.history_set = ttk.Combobox(tools, values=["すべて", "rmb", "rmc", "rme"], state="readonly", width=8)
         self.history_set.set("すべて")
         self.history_set.pack(side="left", padx=4)
         self.history_set.bind("<<ComboboxSelected>>", lambda _e: self._fill_history())
@@ -630,7 +665,7 @@ class ExtractTab(ttk.Frame):
         ttk.Button(tools, text="再読み込み", command=self.refresh_history).pack(side="left", padx=4)
         ttk.Button(tools, text="履歴CSVのフォルダを開く",
                    command=lambda: open_path(self._feature_dir())).pack(side="left")
-        ttk.Label(frame, text="抽出を実行するたびに data/features/<rmb|rmc>/extraction_runs.csv・"
+        ttk.Label(frame, text="抽出を実行するたびに data/features/<rmb|rmc|rme>/extraction_runs.csv・"
                               "extraction_files.csv に記録されます（この機能を入れる前の抽出は記録されていません。"
                               "過去分の有無は「ファイル確認・選択」の抽出済み件数で確認できます）。",
                   foreground=MUTED, wraplength=1200).pack(anchor="w", pady=(4, 4))

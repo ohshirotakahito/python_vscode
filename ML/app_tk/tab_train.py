@@ -72,6 +72,22 @@ PIPELINES = {
     "rmc + Attention MIL（tsfresh併用・グループ別の総当たり評価専用）": {
         "feature_set": "rmc", "module": "train_attention_mil", "tsfresh": True, "mil": True,
     },
+    # rme: 前後0.5msの波形＋ベースライン変化の特徴量（rmc と同じ学習スクリプトを切り替えて使う）
+    "rme + XGBoost（tsfresh＋前後のベースライン変化）": {
+        "feature_set": "rme", "module": "train_xgboost_tsfresh", "tsfresh": True,
+    },
+    "rme + LightGBM（tsfresh＋前後のベースライン変化）": {
+        "feature_set": "rme", "module": "train_lightgbm_tsfresh", "tsfresh": True,
+    },
+    "rme + RandomForest（tsfresh＋前後のベースライン変化）": {
+        "feature_set": "rme", "module": "train_randomforest_tsfresh", "tsfresh": True,
+    },
+    "rme波形 + k近傍DTW（前後0.5msを含む波形）": {
+        "feature_set": "rme", "module": "train_knn_dtw", "tsfresh": False, "dtw": True,
+    },
+    "rme波形 + QUANT（前後0.5msを含む波形）": {
+        "feature_set": "rme", "module": "train_quant", "tsfresh": False, "quant": True,
+    },
 }
 
 
@@ -108,9 +124,11 @@ class TrainTab(ttk.Frame):
         ttk.Label(basic, text="手順1　実験フォルダ（出どころ）を選ぶ（「複数の実験フォルダを選ぶ…」でまとめて選択可）").pack(anchor="w")
         self.experiment = tk.StringVar()
         self.experiments = []
-        self.experiment_combo = ttk.Combobox(basic, state="readonly")
+        self.experiment_combo = ttk.Combobox(basic, state="readonly", height=30)
         self.experiment_combo.pack(fill="x")
         self.experiment_combo.bind("<<ComboboxSelected>>", self._filter_samples)
+        ttk.Button(basic, text="複数の実験フォルダを選ぶ（プロジェクトをまたいでサンプル・グループを選ぶ）",
+                   command=self._choose_multiple_sources).pack(fill="x", pady=(2, 0))
         self.source_hint = ttk.Label(basic, wraplength=400, foreground=MUTED)
         self.source_hint.pack(fill="x", pady=(2, 6))
 
@@ -733,6 +751,14 @@ class TrainTab(ttk.Frame):
             chosen = previous
         self._apply_sources(chosen, previous)
 
+    def _choose_multiple_sources(self):
+        if self.runner.busy:
+            return
+        previous = source_experiments(self)
+        chosen = self._ask_experiments(previous)
+        if chosen is not None:
+            self._apply_sources(chosen, previous)
+
     def _apply_sources(self, chosen, previous):
         """選んだ実験フォルダ（複数可）のサンプルを一覧に出し、合わない版指定・絞り込みを外す。"""
         chosen = [e for e in self._experiments if e in set(chosen)]
@@ -870,6 +896,10 @@ class TrainTab(ttk.Frame):
                                   f"抽出する長さ: {waveform['duration_min_samples_exclusive']} 点より長いイベント",
                                   f"波形の分割数: {waveform['segments']}",
                                   f"正規化: {waveform['normalization']}"])
+                window = conditions.get('baseline_window')
+                if window:
+                    lines.append(f"前後の幅: {window['window_ms']} ms（{window['points']} 点）"
+                                 "・隣のイベントと重ねない・不足分は取れた点の平均で埋める")
                 for key in ('chronos_model', 'chronos_device'):
                     if key in conditions:
                         lines.append(f"{key}: {conditions[key]}")

@@ -22,6 +22,46 @@ SAMPLE_PALETTE = [('青', '#1f77b4'), ('橙', '#e66b00'), ('緑', '#228b22'),
                   ('桃', '#c52f89'), ('黒', '#222222')]
 
 
+def stack_info_boxes(info_ax, boxes, renderer, sizes=(9, 8, 7, 6)):
+    """Place statistics boxes below the legend of ``info_ax`` so nothing overlaps.
+
+    Boxes are chained top-down under the legend; when the next one would run past the bottom
+    of the panel a new column starts to the right of the widest box so far. If the columns do
+    not fit the figure width the font is made smaller and the boxes are laid out again.
+    """
+    legend = info_ax.get_legend()
+    # Top edge every column starts from: just below the legend, or the top of the panel.
+    top_anchor, top_y, top_gap = (legend, 0, -10) if legend is not None else (info_ax.transAxes, 1, -6)
+    panel_bottom = info_ax.get_window_extent(renderer).y0
+    figure_right = info_ax.figure.bbox.x1
+    placed = []
+    for size in sizes:
+        for artist in placed:
+            artist.remove()
+        placed, column = [], []
+        style = dict(textcoords='offset points', va='top', ha='left', fontsize=size, color='#111111',
+                     annotation_clip=False)
+        for text, color in boxes:
+            frame = dict(facecolor='white', edgecolor=color, linewidth=1.5, alpha=1, pad=4)
+            if column:   # directly below the previous box (the gap covers both boxes' padding)
+                box = info_ax.annotate(text, xy=(0, 0), xycoords=column[-1], xytext=(0, -12), bbox=frame, **style)
+            else:
+                box = info_ax.annotate(text, xy=(0, top_y), xycoords=top_anchor, xytext=(4, top_gap),
+                                       bbox=frame, **style)
+            if column and box.get_window_extent(renderer).y0 - 6 < panel_bottom:
+                box.remove()   # start a new column right of the widest box so far
+                widest = max(column, key=lambda t: t.get_window_extent(renderer).x1)
+                box = info_ax.annotate(text, xy=(1, top_y), xycoords=(widest, top_anchor),
+                                       xytext=(14, top_gap), bbox=frame, **style)
+                column = []
+            box.set_in_layout(False)
+            column.append(box)
+            placed.append(box)
+        if not placed or max(b.get_window_extent(renderer).x1 for b in placed) + 6 <= figure_right:
+            break
+    return placed
+
+
 # Initial histogram x-range (lower, upper); 「自動範囲に戻す」 still switches to auto.
 DEFAULT_HIST_RANGE = (0.0, 100.0)
 
@@ -41,6 +81,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.subset = pd.DataFrame()
         self.hist_range = DEFAULT_HIST_RANGE
         self.range_selectors = []
+        self.file_highlight = None
         self.sample_color_overrides = {}
         content = self
         if workspace_tabs:
@@ -59,7 +100,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         pane.add(right, weight=4)
         ttk.Label(left, text='特徴量セット / サンプル').pack(anchor='w')
         self.feature_set = tk.StringVar(value='rmc')
-        combo = ttk.Combobox(left, textvariable=self.feature_set, values=['rmb', 'rmc', 'rmd'], state='readonly')
+        combo = ttk.Combobox(left, textvariable=self.feature_set, values=['rmb', 'rmc', 'rmd', 'rme'], state='readonly')
         combo.pack(fill='x')
         combo.bind('<<ComboboxSelected>>', lambda _: self.refresh_samples())
         ttk.Label(left, text='実験フォルダ（出どころ）').pack(anchor='w', pady=(4, 0))
@@ -296,6 +337,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
 
     def _loaded(self, data):
         self.events, self.files, self.loaded_selection = data
+        self.file_highlight = None
         samples = sorted(self.files['sample'].unique()) if not self.files.empty else []
         self.color_samples.configure(values=samples)
         if self.color_sample.get() not in samples:
@@ -543,7 +585,6 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             overlay = self.hist_layout.get() == '同じ図に重ねる'
             show_all = self.hist_population.get() != 'Selected のみ'
             show_selected = self.hist_population.get() != 'All のみ'
-            group_count = int(show_all) + int(show_selected)
             columns = min(2, len(samples))
             rows = int(np.ceil(len(samples) / columns))
             grid = self.figure.add_gridspec(1 if overlay else rows, 2 if overlay else columns * 2,
@@ -552,6 +593,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             shared_info = self.figure.add_subplot(grid[0, 1]) if overlay else None
             if shared_info is not None:
                 shared_info.axis('off')
+            info_boxes = {}
             for index, sample in enumerate(samples):
                 all_events = self.events.loc[self.events['sample'].eq(sample)]
                 subset = self.subset.loc[self.subset['sample'].eq(sample)]
@@ -575,13 +617,14 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                               else 'Events (%)' if self.hist_percent.get() else 'Event count')
                 ax.grid(alpha=.25)
                 info_ax.legend(*ax.get_legend_handles_labels(), fontsize=10, loc='upper left', framealpha=1)
+                boxes = info_boxes.setdefault(info_ax, [])
                 groups = []
                 if self.show_markers.get():
                     if show_all:
-                        groups.append(('All', all_events, color, .97))
+                        groups.append(('All', all_events))
                     if show_selected:
-                        groups.append(('Selected', subset, color, .83))
-                for group_index, (group, frame, color, y) in enumerate(groups):
+                        groups.append(('Selected', subset))
+                for group, frame in groups:
                     markers = histogram_markers(frame, feature, edges)
                     lines = []
                     styles = {'Mean': '-', 'Mode*': ':', 'Q1': '--', 'Median': '-.', 'Q3': '--'}
@@ -593,17 +636,15 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                             ax.axvline(value, color=color, linestyle=styles[name], linewidth=1.5,
                                        alpha=1)
                         lines.append(f'{name}={value:.5g}' + (' (outside)' if np.isfinite(value) and not visible else ''))
-                    y = (.74 - (index * group_count + group_index) * min(.17, .70 / (len(samples) * group_count))) if overlay else .76 - group_index * .36
-                    if not lines:
-                        continue
-                    info_ax.text(.02, y, f'{sample} {group}\n' + '\n'.join(lines),
-                            transform=info_ax.transAxes, va='top', fontsize=9, color='#111111',
-                            fontweight='normal',
-                            bbox=dict(facecolor='white', edgecolor=color, linewidth=1.5, alpha=1, pad=4))
+                    if lines:
+                        boxes.append((f'{sample} {group}\n' + '\n'.join(lines), color))
                 if self.drag_range.get() and (not overlay or index == 0):
                     selector = SpanSelector(ax, self._drag_hist_range, 'horizontal',
                                             useblit=True, props=dict(alpha=.25, facecolor='#2563eb'))
                     self.range_selectors.append(selector)
+            self.figure.tight_layout()
+            for info_ax, boxes in info_boxes.items():
+                stack_info_boxes(info_ax, boxes, self.figure.canvas.get_renderer())
             self.point_info.configure(text=(
                 f'全ファイル：{total:,} 件 / 選択ファイル：{chosen:,} 件（有限のイベント値のみ）。'
                 'サンプル別に共通のビン境界で比較。範囲外の値は表示しません。'
@@ -636,7 +677,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
 
         overall_color = '#111111'
 
-        def draw_markers(ax, values, color, width, alpha):
+        def draw_markers(ax, values, color, width, alpha, artists=None):
             """Draw the chosen statistics of ``values``; return 'Mean=… Median=…' text for them."""
             if not chosen_markers or not len(values):
                 return ''
@@ -644,9 +685,14 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             for name in chosen_markers:
                 value = markers[name]
                 if np.isfinite(value) and edges[0] <= value <= edges[-1]:
-                    ax.axvline(value, color=color, linestyle=styles[name], linewidth=width, alpha=alpha,
-                               zorder=1.5 if color == overall_color else 2.5)
+                    line = ax.axvline(value, color=color, linestyle=styles[name], linewidth=width, alpha=alpha,
+                                      zorder=1.5 if color == overall_color else 2.5)
+                    if artists is not None:
+                        artists.append(line)
             return '  '.join(f'{name}={markers[name]:.4g}' for name in chosen_markers)
+
+        # Clickable file list (overlay): key -> drawn artists / list text, for _highlight_file.
+        self._file_artists, self._file_texts, self._file_items = {}, {}, {}
 
         def pooled(group):
             return np.concatenate([item['values'] for item in group]) if group else np.array([])
@@ -663,7 +709,6 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             panel_height = self.figure.get_figheight() * 72 * .82 / rows
             per_column = max(1, int((panel_height - header_lines * (size + 1) * 1.25) / (size * 1.2 + 2)))
             text_columns = max(int(np.ceil(sum(f['sample'] == s for f in files) / per_column)) for s in samples)
-            text_columns = text_columns if chosen_markers else 1
             grid = self.figure.add_gridspec(rows, columns * 2, width_ratios=[3, 1.3 * text_columns] * columns)
             renderer = self.figure.canvas.get_renderer()
             cmap = colormaps['viridis']
@@ -677,32 +722,38 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 for position, item in enumerate(group):
                     dashed = distinguish and not item['selected']
                     color = cmap(norm(position))
-                    ax.stairs(item['counts'], edges, color=color, linewidth=1,
-                              linestyle='--' if dashed else '-', alpha=.55 if dashed else .9)
-                    values = draw_markers(ax, item['values'], color, .8, .55 if dashed else .85)
+                    key = (sample, item['label'], item['sample_name'], item['ex_id'])
+                    artists = [ax.stairs(item['counts'], edges, color=color, linewidth=1,
+                                         linestyle='--' if dashed else '-', alpha=.55 if dashed else .9)]
+                    values = draw_markers(ax, item['values'], color, .8, .55 if dashed else .85, artists)
+                    self._file_artists[key] = artists
+                    self._file_items[key] = item
                     lines.append((f"{item['label']}  {values} (n={item['n']:,})" if values
-                                  else f"{item['label']} (n={item['n']:,})", color))
+                                  else f"{item['label']} (n={item['n']:,})", color, key))
                 everything = pooled(group)
                 overall = draw_markers(ax, everything, overall_color, 2.8, 1)
-                if chosen_markers:
-                    # Bold overall block first, then each file's thin line chained just below the previous
-                    # one; after ``per_column`` lines a new column starts right of the widest line so far.
-                    header = info.text(0, 1, f'Overall (n={len(everything):,})\n' + overall.replace('  ', '\n'),
-                                       transform=info.transAxes, va='top', fontsize=size + 1,
-                                       fontweight='bold', color=overall_color)
-                    previous, column = header, []
-                    for number, (line, color) in enumerate(lines):
-                        if number and number % per_column == 0:
-                            widest = max(column, key=lambda t: t.get_window_extent(renderer).width)
-                            previous = info.annotate(line, xy=(1, 1), xycoords=(widest, column[0]),
-                                                     xytext=(8, 0), textcoords='offset points', va='top',
-                                                     fontsize=size, color=color)
-                            column = [previous]
-                            continue
+                # Bold overall block first, then each file's thin line chained just below the previous
+                # one; after ``per_column`` lines a new column starts right of the widest line so far.
+                # Each file line is clickable (_pick_file -> _highlight_file).
+                header = info.text(0, 1, (f'Overall (n={len(everything):,})\n' + overall.replace('  ', '\n'))
+                                   if chosen_markers else f'Files (n={len(everything):,})',
+                                   transform=info.transAxes, va='top', fontsize=size + 1,
+                                   fontweight='bold', color=overall_color)
+                previous, column = header, []
+                for number, (line, color, key) in enumerate(lines):
+                    if number and number % per_column == 0:
+                        widest = max(column, key=lambda t: t.get_window_extent(renderer).width)
+                        previous = info.annotate(line, xy=(1, 1), xycoords=(widest, column[0]),
+                                                 xytext=(8, 0), textcoords='offset points', va='top',
+                                                 fontsize=size, color=color, picker=True)
+                        column = [previous]
+                    else:
                         previous = info.annotate(line, xy=(0, 0), xycoords=previous, xytext=(0, -2),
                                                  textcoords='offset points', va='top', fontsize=size,
-                                                 fontweight='normal', color=color)
+                                                 fontweight='normal', color=color, picker=True)
                         column.append(previous)
+                    previous.file_key = key
+                    self._file_texts[key] = previous
                 ax.set_title(f'Sample {sample}: {len(group)} files')
                 ax.set_xlim(edges[0], edges[-1])
                 ax.set_xlabel(feature)
@@ -714,7 +765,16 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 bar.set_ticks(ticks, labels=[group[t]['label'] for t in ticks])
                 bar.set_label('File (order of #)')
                 axes.append(ax)
+            for key, artists in self._file_artists.items():
+                for artist in artists:
+                    artist.base_style = (artist.get_alpha(), artist.get_linewidth(), artist.get_zorder())
+            for key, label in self._file_texts.items():
+                label.base_color = label.get_color()
+            if self.file_highlight not in self._file_artists:
+                self.file_highlight = None
+            self._highlight_file(self.file_highlight, redraw=False)
             text = ('ファイルごとのヒストグラムをサンプル内で重ねて表示（色＝ファイル番号順）。'
+                    '右の一覧の番号をクリックするとそのファイルを強調（もう一度クリックで解除）。'
                     + (f'縦線：細線＝各ファイルの {"・".join(chosen_markers)}（色＝ファイル）、'
                        '黒の太線＝表示中の全ファイルをまとめた値（右の太字）。' if chosen_markers else ''))
         else:
@@ -781,7 +841,35 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         # Rebuild selectors after Matplotlib finishes dispatching the mouse event.
         self.after_idle(self._draw_plot)
 
+    def _highlight_file(self, key, redraw=True):
+        """Emphasise one file of the overlaid per-file histograms; None restores every file."""
+        self.file_highlight = key
+        for other, artists in getattr(self, '_file_artists', {}).items():
+            for artist in artists:
+                alpha, width, zorder = artist.base_style
+                if key is None:
+                    artist.set(alpha=alpha, linewidth=width, zorder=zorder)
+                elif other == key:
+                    artist.set(alpha=1, linewidth=width * 2.8, zorder=6)
+                else:
+                    artist.set(alpha=.08, linewidth=width, zorder=zorder)
+        for other, label in getattr(self, '_file_texts', {}).items():
+            label.set(fontweight='bold' if other == key else 'normal',
+                      color=label.base_color if key in (None, other) else '#c8c8c8',
+                      bbox=dict(facecolor='#fff3b0', edgecolor='none', pad=1) if other == key else None)
+        if key is not None:
+            item = self._file_items[key]
+            self.point_info.configure(text=(
+                f"強調中：{key[0]} {item['label']} | ファイル名 {item['sample_name']} | ex_id {item['ex_id']} | "
+                f"{item['n']:,} イベント | {'選択' if item['selected'] else '対象外'}（もう一度クリックで解除）"))
+        if redraw:
+            self.canvas.draw_idle()
+
     def _pick_file(self, event):
+        key = getattr(event.artist, 'file_key', None)
+        if key is not None:
+            self._highlight_file(None if key == self.file_highlight else key)
+            return
         if not hasattr(event.artist, 'file_positions') or not len(event.ind):
             return
         row = self.plot_files.iloc[event.artist.file_positions[event.ind[0]]]

@@ -79,6 +79,10 @@ class InspectionVersions:
                                   f"抽出する長さ: {waveform['duration_min_samples_exclusive']} 点より長いイベント",
                                   f"波形の分割数: {waveform['segments']}",
                                   f"正規化: {waveform['normalization']}"])
+                window = conditions.get('baseline_window')
+                if window:
+                    lines.append(f"前後の幅: {window['window_ms']} ms（{window['points']} 点）"
+                                 "・隣のイベントと重ねない・不足分は取れた点の平均で埋める")
                 for key in ('chronos_model', 'chronos_device'):
                     if key in conditions:
                         lines.append(f"{key}: {conditions[key]}")

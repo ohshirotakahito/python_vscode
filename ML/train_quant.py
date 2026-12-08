@@ -33,7 +33,7 @@ def run_analysis(smns, progress_callback=None):
     def report(current, message):
         if progress_callback:
             progress_callback(current, 5, message)
-    report(0, 'rmc波形を読み込み中…')
+    report(0, f'{FEATURE_SET}波形を読み込み中…')
     dnf, wave_columns = dtw.build_waveform_dataset(
         smns, data_root=paths.feature_dir(FEATURE_SET), length=settings['length'],
         method=settings['normalize'], cache_dir=paths.cache_dir(FEATURE_SET),
@@ -47,7 +47,7 @@ def run_analysis(smns, progress_callback=None):
     dnf = training_core.prepare_dataset(dnf)
     config = {'quant': settings, 'normalize_label': dtw.NORMALIZE_METHODS[settings['normalize']],
               'n_quant_features': len(columns),
-              'waveform_source': 'rmc の *_tsfresh_input（ANAL抽出結果の波形）',
+              'waveform_source': f'{FEATURE_SET} の *_tsfresh_input（ANAL抽出結果の波形）',
               'transform': 'イベントごとに決まる変換（学習データに依存しない）。分類器は ExtraTrees'}
     from common import group_holdout
     if group_holdout.requested():
@@ -58,8 +58,8 @@ def run_analysis(smns, progress_callback=None):
     directory, timestamp = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
     report(2, f"QUANT + ExtraTrees（{settings['n_estimators']}本）を交差検証・評価中…")
     main = training_core.train_classifier(dnf, columns, ALGORITHM, split,
-                                          feature_set_name='rmc波形 + QUANT', n_jobs=N_JOBS)
-    training_core.save_training_details({'rmc波形 + QUANT': main}, directory)
+                                          feature_set_name=f'{FEATURE_SET}波形 + QUANT', n_jobs=N_JOBS)
+    training_core.save_training_details({f'{FEATURE_SET}波形 + QUANT': main}, directory)
     training = training_core.manifest_config(split, main)
     report(3, '混同行列を保存中…')
     conmtx(main['y_test'], main['y_pred'], main['le'], save_dir=directory,

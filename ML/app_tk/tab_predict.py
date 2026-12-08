@@ -28,7 +28,9 @@ from lib.mix_summary import (
 from theme import MUTED, WARNING
 from widgets import CheckList, DataTable, ProgressPanel, ScrollableFrame, open_path, save_csv_dialog, save_zip_dialog
 
-FEATURE_SETS = {"rmc（tsfresh特徴量）": "rmc", "rmb（波形12点特徴量）": "rmb"}
+FEATURE_SETS = {"rmc（tsfresh特徴量）": "rmc",
+                "rme（tsfresh特徴量＋前後のベースライン変化）": "rme",
+                "rmb（波形12点特徴量）": "rmb"}
 MODEL_COLUMNS = (("classes", "クラス（組み合わせ）", 220), ("algorithm", "アルゴリズム", 80),
                  ("created", "作成日時", 130), ("test_f1", "テストF1", 70),
                  ("tsfresh", "tsfresh", 70), ("balance", "偏りへの対処", 90))

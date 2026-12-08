@@ -63,7 +63,7 @@ def main():
     def show_activity(busy, elapsed, stage, fraction):
         duration = f"{elapsed // 3600:02d}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}"
         activity_label.configure(
-            text=(f"● 処理実行中　経過 {duration}　工程進捗 {fraction:.0%}　{stage}" if busy
+            text=(f"● 処理実行中　工程進捗 {fraction:.0%}　{runner.eta + '　' if runner.eta else ''}経過 {duration}\n{stage}" if busy
                   else f"待機中　直前の処理時間 {duration}"),
             foreground=ACCENT if busy else MUTED)
     runner.add_status_listener(show_activity)

@@ -467,5 +467,5 @@ def attach_waveforms(dnf, smns, data_root, feature_set='rmc', progress_callback=
     if missing:
         print(f'⚠ 波形が見つからない {missing:,} イベントを除外しました（DTW距離の計算に必要なため）')
     if joined.empty:
-        raise ValueError('DTW距離の計算に使える波形がありません。rmc の抽出結果を確認してください。')
+        raise ValueError(f'DTW距離の計算に使える波形がありません。{feature_set} の抽出結果を確認してください。')
     return joined

@@ -26,7 +26,8 @@ import common.paths as paths
 
 MODEL_INFO = 'model_info.json'
 MODEL_FILES = {'xgboost': 'model.json', 'lightgbm': 'model.txt', 'randomforest': 'model.pkl'}
-PREDICT_MODULES = {'rmc': 'predict_mix_xgboost_tsfresh', 'rmb': 'predict_mix_xgboost_traditional'}
+PREDICT_MODULES = {'rmc': 'predict_mix_xgboost_tsfresh', 'rme': 'predict_mix_xgboost_tsfresh',
+                   'rmb': 'predict_mix_xgboost_traditional'}
 
 
 def save_model(run_dir, result, algorithm, feature_set, smns, fc_parameters_mode=None, details=None):
@@ -166,6 +167,8 @@ def predict_mix(model_dir, test_smns, threshold=0.8, mix_filters=None,
     """選んだ学習器で混合サンプルを予測し、mix_results/ に保存して run_dir を返す（学習はしない）。"""
     model = load_model(model_dir)
     module = importlib.import_module(PREDICT_MODULES[model.feature_set])
+    from common.feature_sets import use_feature_set
+    use_feature_set(module, model.feature_set)  # rme の学習器は rme の抽出結果で予測する
     total = 1 + len(test_smns)
 
     def notify(i, message):

@@ -22,6 +22,28 @@ def finish_text(remaining, now=None):
     return f'残り{left}（終了見込み {day}{finish:%H:%M}）'
 
 
+TAG = '\x1f'  # 進捗メッセージの後ろに終了見込みを付ける区切り（画面側で分けて目立つ位置に出す）
+
+
+def finish_label(remaining, label='', now=None):
+    """『終了見込み HH:MM（残り約X分・label）』。時刻を先に出す（進捗の割合の横に表示する用）。"""
+    now = now or datetime.now()
+    text = finish_text(remaining, now)          # 残り…（終了見込み …）
+    left, finish = text[:-1].split('（終了見込み ')
+    return f"終了見込み {finish}（{left}{'・' + label if label else ''}）"
+
+
+def tag(message, eta_text):
+    """メッセージに終了見込みを付ける（eta_text が空なら付けない）。"""
+    return f'{message}{TAG}{eta_text}' if eta_text else message
+
+
+def split(message):
+    """tag() したメッセージを (本文, 終了見込み) に分ける。"""
+    body, _, eta_text = str(message).partition(TAG)
+    return body, eta_text
+
+
 def estimate_finish(elapsed, done, total, now=None):
     """終わった回の平均所要時間から、残り時間と終了見込み時刻の文字列を作る。"""
     if done <= 0:
@@ -66,8 +88,7 @@ class FractionClock:
         # 計算中の今の区間（まだ進みが報告されていない時間）も含めて速さを出す
         return self.work_seconds / self.work_fraction * (1 - fraction)
 
-    def text(self, fraction, label=''):
+    def label(self, fraction, label=''):
+        """終了見込みの表示（finish_label 形式）。まだ見積もれないときは空文字。"""
         remaining = self.update(fraction)
-        if remaining is None:
-            return ''
-        return f'　{label}{finish_text(remaining)}'
+        return '' if remaining is None else finish_label(remaining, label)

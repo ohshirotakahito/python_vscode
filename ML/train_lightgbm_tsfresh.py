@@ -166,6 +166,10 @@ META_PHYSICAL_CATEGORY = {
 }
 for _i in range(12):
     META_PHYSICAL_CATEGORY[f'wave_{_i}'] = '局所変動'  # 要ドメイン確認
+# rme のベースライン特徴量（rmc には無い列なので、rmc の学習では使われない）
+from common.baseline_window import BASELINE_COLUMNS  # noqa: E402
+for _name in BASELINE_COLUMNS:
+    META_PHYSICAL_CATEGORY[_name] = 'ベースライン変化'
 
 # イベントの範囲条件は全パイプライン共通（common/event_limits.py で変更する）
 from common.event_limits import DURATION_LIMIT, BASELINE_LIMIT, SIGNAL_LIMIT  # noqa: E402

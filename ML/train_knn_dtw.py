@@ -31,14 +31,14 @@ def run_analysis(smns, progress_callback=None):
     def report(current, message):
         if progress_callback:
             progress_callback(current, 4, message)
-    report(0, 'rmc波形を読み込み中…')
+    report(0, f'{FEATURE_SET}波形を読み込み中…')
     dnf, columns = dtw.build_waveform_dataset(
         smns, data_root=paths.feature_dir(FEATURE_SET), length=settings['length'],
         method=settings['normalize'], cache_dir=paths.cache_dir(FEATURE_SET),
         progress_callback=lambda current, total, message: report(current / max(total, 1), message))
     dnf = training_core.prepare_dataset(dnf)
     config = {'dtw': settings, 'normalize_label': dtw.NORMALIZE_METHODS[settings['normalize']],
-              'waveform_source': 'rmc の *_tsfresh_input（ANAL抽出結果の波形）',
+              'waveform_source': f'{FEATURE_SET} の *_tsfresh_input（ANAL抽出結果の波形）',
               'prototype_fit': '学習用イベントのみ（交差検証では各分割の学習側のみ）'}
     from common import group_holdout
     if group_holdout.requested():
@@ -49,8 +49,8 @@ def run_analysis(smns, progress_callback=None):
     directory, timestamp = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
     report(1, f"k近傍DTW（k={settings['k']}・各クラス代表{settings['n_prototypes']}本）を交差検証・評価中…")
     main = training_core.train_classifier(dnf, columns, ALGORITHM, split,
-                                          feature_set_name='rmc波形 + k近傍DTW', n_jobs=N_JOBS)
-    training_core.save_training_details({'rmc波形 + k近傍DTW': main}, directory)
+                                          feature_set_name=f'{FEATURE_SET}波形 + k近傍DTW', n_jobs=N_JOBS)
+    training_core.save_training_details({f'{FEATURE_SET}波形 + k近傍DTW': main}, directory)
     training = training_core.manifest_config(split, main)
     report(2, '混同行列を保存中…')
     conmtx(main['y_test'], main['y_pred'], main['le'], save_dir=directory,

@@ -75,6 +75,7 @@ class TaskRunner:
         self._started_at = None
         self._stage = "準備中"
         self._fraction = 0
+        self.eta = ""  # 終了見込み（実行状況欄に表示する）
         self.root.after(self.POLL_MS, self._poll)
 
     @property
@@ -102,6 +103,7 @@ class TaskRunner:
         self._started_at = time.monotonic()
         self._stage = "準備中"
         self._fraction = 0
+        self.eta = ""
         self._set_busy(True)
         self._panel = panel
         self._on_done = on_done
@@ -140,7 +142,8 @@ class TaskRunner:
                     panel.log(payload)
                 elif kind == "progress" and panel:
                     current, total, message = payload
-                    self._stage = message or self._stage
+                    body, self.eta = split_eta(message)
+                    self._stage = body or self._stage
                     self._fraction = min(max(current / max(total, 1), 0), 1)
                     panel.set_progress(*payload)
                 elif kind == "error":
@@ -168,6 +171,12 @@ class TaskRunner:
             for callback in self._status_listeners:
                 callback(self._busy, elapsed, self._stage, self._fraction)
             self.root.after(self.POLL_MS, self._poll)
+
+
+def split_eta(message):
+    """進捗メッセージを (本文, 終了見込み) に分ける（common/eta.py の tag() の逆）。"""
+    body, _, finish = str(message or "").partition("\x1f")
+    return body, finish
 
 
 class ProgressPanel(ttk.LabelFrame):
@@ -198,7 +207,9 @@ class ProgressPanel(ttk.LabelFrame):
         self.bar.stop()
         self.bar.configure(mode="determinate", value=current / total * 100)
         counter = f"{current / total:.0%}" if self.percent else f"{current}/{total}"
-        self.message.configure(text=f"{counter}  {message}")
+        body, finish = split_eta(message)
+        # 終了見込みは割合のすぐ横に出す（長いメッセージの後ろだと見えなくなるため）
+        self.message.configure(text=f"{counter}　{finish}\n{body}" if finish else f"{counter}  {body}")
 
     def log(self, text):
         self.text.configure(state="normal")
@@ -218,7 +229,7 @@ class ProgressPanel(ttk.LabelFrame):
 # 入力部品
 # =====================
 class CheckList(ttk.Frame):
-    """複数選択リスト。クリックで選択/解除が切り替わる。"""
+    """複数選択リスト。クリックで選択/解除が切り替わり、Shift＋クリックで範囲をまとめて切り替える。"""
 
     def __init__(self, master, height=8, on_change=None):
         super().__init__(master)
@@ -233,7 +244,30 @@ class CheckList(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(0, weight=1)
         self.listbox.bind("<<ListboxSelect>>", lambda _e: self._changed())
+        self.listbox.bind("<Button-1>", self._remember_anchor, add="+")
+        self.listbox.bind("<Shift-Button-1>", self._select_range)
         self._items: list[str] = []
+        self._anchor = None
+
+    def _remember_anchor(self, event):
+        self._anchor = self.listbox.nearest(event.y)
+
+    def _select_range(self, event):
+        """Shift＋クリック：直前にクリックした行からこの行までを、直前の行と同じ状態（選択/解除）にそろえる。"""
+        index = self.listbox.nearest(event.y)
+        if self._anchor is None or not 0 <= self._anchor < len(self._items):
+            self._anchor = index
+            return None  # 起点がなければ通常のクリックと同じ
+        self.select_range(self._anchor, index)
+        return "break"
+
+    def select_range(self, start, end):
+        low, high = sorted((start, end))
+        if self.listbox.selection_includes(start):
+            self.listbox.selection_set(low, high)
+        else:
+            self.listbox.selection_clear(low, high)
+        self._changed()
 
     def set_items(self, items, keep_selection=True):
         selected = set(self.get_selected()) if keep_selection else set()
