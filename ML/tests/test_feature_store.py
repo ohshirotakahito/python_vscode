@@ -208,11 +208,14 @@ class FeatureStoreTests(unittest.TestCase):
                             dp._sample_cache_key('001', 1, 'same', {'median': None}))
 
     def test_partial_read_failure_not_selected(self):
+        # A sample with no readable events is recorded as failed and skipped (not raised),
+        # so the batch continues; the failed version must never be offered for training.
         with patch.object(traditional, 'tdms_checker', return_value=3):
-            with self.assertRaises(ValueError):
-                traditional.run_extraction(['001'], output_dir=self.root,
-                                           files_by_sample={'001': [str(self.source)]})
-        self.assertEqual(list_versions('rmb', '001'), [])
+            traditional.run_extraction(['001'], output_dir=self.root,
+                                       files_by_sample={'001': [str(self.source)]})
+        self.assertEqual([v for v in list_versions('rmb', '001') if v.get('status') == 'complete'], [])
+        with self.assertRaises(Exception):
+            resolve_version('rmb', '001')
 
     def test_successful_output_with_one_failed_source_keeps_result_and_warning(self):
         other = self.source.with_name('bad.tdms')
