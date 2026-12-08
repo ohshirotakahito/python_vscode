@@ -13,6 +13,7 @@ from tkinter import messagebox, ttk
 
 from lib.catalog import list_available_samples
 from common.feature_store import list_versions, resolve_version
+from common import parallelism
 from common.fc_parameters import FC_PARAMETER_MODES
 from common.training_core import BALANCE_METHODS, DEFAULT_SETTINGS
 from tab_browser import RunResultView
@@ -181,6 +182,8 @@ class TrainTab(ttk.Frame):
         ttk.Spinbox(tune_row, from_=1, to=200, textvariable=self.n_trials, width=5).pack(side="left", padx=4)
         ttk.Label(training_frame, text="イベント単位の評価では学習用/テスト用を8:2に分けます。"
                   "元サンプル単位の評価も上で選択できます。探索すると学習時間は約（候補数+1）倍になります。", wraplength=380).pack(anchor="w", pady=(4, 0))
+
+        self._build_cpu_settings(column2)
 
         filter_frame = ttk.LabelFrame(column2, text="学習ファイルの絞り込み", padding=6)
         filter_frame.pack(fill="x", pady=(0, 6))
@@ -354,6 +357,60 @@ class TrainTab(ttk.Frame):
         section.header.pack(fill="x")
         return section
 
+    def _build_cpu_settings(self, parent):
+        """CPU並列数（tsfresh・学習）。既定はこのPCの推奨値、手動の値はPCごとに保存する。"""
+        logical, physical, memory_gb = parallelism.machine_info()
+        self.recommended_jobs = parallelism.recommended_jobs(logical, physical, memory_gb)
+        saved = parallelism.load_setting()
+        frame = ttk.LabelFrame(parent, text="CPU並列数（このPCだけの設定）", padding=6)
+        frame.pack(fill="x", pady=(0, 6))
+        self.auto_jobs = tk.BooleanVar(value=saved is None)
+        self.n_jobs = tk.StringVar(value=str(saved or self.recommended_jobs))
+        row = ttk.Frame(frame)
+        row.pack(fill="x")
+        ttk.Checkbutton(row, text=f"自動（このPCの推奨 {self.recommended_jobs}）",
+                        variable=self.auto_jobs, command=self._jobs_changed).pack(side="left")
+        ttk.Label(row, text="　手動").pack(side="left")
+        self.n_jobs_spin = ttk.Spinbox(row, from_=1, to=max(logical, 1), textvariable=self.n_jobs, width=4,
+                                       command=self._jobs_changed)
+        self.n_jobs_spin.pack(side="left", padx=4)
+        self.n_jobs_spin.bind("<FocusOut>", lambda _e: self._jobs_changed())
+        self.n_jobs_spin.bind("<Return>", lambda _e: self._jobs_changed())
+        machine = f"論理{logical}・物理{physical or '?'}コア"
+        if memory_gb:
+            machine += f"・メモリ{memory_gb:.0f}GB"
+        ttk.Label(frame, text=f"このPC：{machine}。tsfresh特徴量の計算を同時にいくつ走らせるかです。"
+                  "増やすほど速くなりますが、メモリを多く使います。メモリ不足で止まる・"
+                  "PCが重いときは減らしてください。推奨値は物理コア数・メモリ"
+                  f"（1並列{parallelism.GB_PER_JOB}GB）から自動で決めています。",
+                  wraplength=380, foreground=MUTED).pack(fill="x")
+        self._jobs_changed(save=False)
+
+    def _jobs_changed(self, save=True):
+        """並列数の欄を反映し、手動の値ならこのPCに保存する（自動なら保存を消す）。"""
+        auto = bool(self.auto_jobs.get())
+        self.n_jobs_spin.configure(state="disabled" if auto else "normal")
+        if auto:
+            self.n_jobs.set(str(self.recommended_jobs))
+        if not save:
+            return
+        try:
+            parallelism.save_setting(None if auto else self._n_jobs())
+        except (OSError, ValueError) as error:
+            messagebox.showerror("CPU並列数", str(error))
+
+    def _n_jobs(self):
+        """学習に使う並列数。手動欄が不正なら ValueError。"""
+        if self.auto_jobs.get():
+            return self.recommended_jobs
+        try:
+            value = int(self.n_jobs.get())
+        except ValueError:
+            raise ValueError(f"CPU並列数は整数で入力してください: {self.n_jobs.get()}") from None
+        if value < 1:
+            raise ValueError("CPU並列数は1以上にしてください。")
+        return value
+
     def _custom_settings(self):
         """既定から変えている詳細設定の一覧（閉じた欄の見出しに表示する）。"""
         changed = []
@@ -375,6 +432,8 @@ class TrainTab(ttk.Frame):
             changed.append("学習設定")
         if self.file_filter_rules:
             changed.append("ファイル絞り込み")
+        if not self.auto_jobs.get():
+            changed.append("CPU並列数")
         return changed
 
     def _update_ready(self, jobs):
@@ -927,6 +986,11 @@ class TrainTab(ttk.Frame):
         except ValueError as e:
             messagebox.showerror("入力エラー", str(e))
             return
+        try:
+            n_jobs = self._n_jobs() if hasattr(self, 'auto_jobs') else None  # None＝実行時にPCの設定を使う
+        except ValueError as e:
+            messagebox.showerror("入力エラー", str(e))
+            return
         fc_mode = self.fc_mode.get()
         use_selection = self.use_selection.get()
         # Resolve on the UI thread once for the whole batch, before imports/calculation.
@@ -942,7 +1006,7 @@ class TrainTab(ttk.Frame):
         file_filter_rules = list(self.file_filter_rules)
         return dict(combinations=combinations, pipeline=dict(pipeline), pipeline_name=self.pipeline.get(),
                     experiment=self.experiment.get(), training_settings=training_settings,
-                    fc_mode=fc_mode, use_selection=use_selection,
+                    fc_mode=fc_mode, use_selection=use_selection, n_jobs=n_jobs,
                     feature_versions=feature_versions, file_filter_rules=file_filter_rules)
 
     def _enqueue(self):

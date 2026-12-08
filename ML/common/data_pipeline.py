@@ -374,11 +374,14 @@ def build_combined_dataset(smns, data_root=None, use_cache=True,
 
     all_meta = []
     per_sample_features = []
+    from common.eta import FractionClock
+    clock = FractionClock()  # 特徴量計算の終了見込み（キャッシュ読込分は除いて見積もる）
 
     for sample_index, smn in enumerate(smns):
         def report(current, total, message):
             if progress_callback:
-                progress_callback((sample_index + current / max(total, 1)) / len(smns), 1, message)
+                fraction = (sample_index + current / max(total, 1)) / len(smns)
+                progress_callback(fraction, 1, message + clock.text(fraction, '特徴量計算 '))
         report(0, 1, f"{smn}: メタデータを読み込み中（{sample_index + 1}/{len(smns)}サンプル）")
         meta_df, tsfresh_path = load_meta_data(smn, data_root=data_root, filters=filters)
         if meta_df is None or meta_df.empty:

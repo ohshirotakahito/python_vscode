@@ -22,13 +22,13 @@ import shutil
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
 from sklearn.model_selection import StratifiedKFold
 
 from common import paths, training_core
+from common.eta import estimate_finish  # noqa: F401  （従来どおり group_holdout.estimate_finish でも使える）
 
 SPLIT_MODE = 'holdout_rounds'
 MIN_SOURCES = 2   # 各群：テスト用1 + 学習用1以上
@@ -46,25 +46,6 @@ def tsfresh_selector(tsfresh_columns, enabled, n_jobs, chunksize):
     from common.data_pipeline import apply_tsfresh_feature_selection
     return lambda train_rows: apply_tsfresh_feature_selection(
         train_rows, tsfresh_columns, n_jobs=n_jobs, chunksize=chunksize)
-
-
-def estimate_finish(elapsed, done, total, now=None):
-    """終わった回の平均所要時間から、残り時間と終了見込み時刻の文字列を作る。"""
-    if done <= 0:
-        return '　残り時間は1回目が終わると表示します'
-    if done >= total:
-        return ''
-    remaining = elapsed / done * (total - done)
-    finish = (now or datetime.now()) + timedelta(seconds=remaining)
-    minutes = int(round(remaining / 60))
-    if remaining < 60:
-        left = '1分未満'
-    elif minutes < 60:
-        left = f'約{minutes}分'
-    else:
-        left = f'約{minutes // 60}時間{minutes % 60}分'
-    day = '' if finish.date() == (now or datetime.now()).date() else finish.strftime('%m/%d ')
-    return f'　残り{left}（終了見込み {day}{finish:%H:%M}）'
 
 
 def round_count(groups):

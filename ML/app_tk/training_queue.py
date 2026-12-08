@@ -2,6 +2,7 @@
 import copy
 import importlib
 import threading
+import time
 
 
 class TrainingCancelled(Exception):
@@ -71,16 +72,26 @@ def execute(queue, progress, cancelled):
                 if hasattr(module, 'FC_PARAMETERS_MODE'):
                     module.FC_PARAMETERS_MODE = settings['fc_mode']
                 module.USE_TSFRESH_FEATURE_SELECTION = settings['use_selection']
-            from common import training_core
+            from common import parallelism, training_core
+            from common.eta import estimate_finish
+            n_jobs = settings.get('n_jobs') or parallelism.effective_jobs()
+            parallelism.apply_to_module(module, n_jobs)
+            print(f'[セット{job["id"]}] CPU並列数 {n_jobs}')
             training_core.reset()
             training_core.configure(**settings['training_settings'])
+            started = time.monotonic()
             for index, samples in enumerate(combinations):
-                def inner(current, total, message='', index=index, samples=samples):
+                # 2件目以降は、終わった組み合わせの平均時間から全体の終了見込みを出す
+                overall = (estimate_finish(time.monotonic() - started, index, len(combinations))
+                           if index > 0 else '')
+
+                def inner(current, total, message='', index=index, samples=samples, overall=overall):
                     if cancelled.is_set():
                         raise TrainingCancelled()
                     fraction = (index + min(current, total) / max(total, 1)) / len(combinations)
                     progress(int(fraction * 1000), 1000,
-                             f"セット{job['id']} [{index + 1}/{len(combinations)}] {'-'.join(samples)}: {message}")
+                             f"セット{job['id']} [{index + 1}/{len(combinations)}] {'-'.join(samples)}: {message}"
+                             + (f'　｜全体{overall.strip()}' if overall else ''))
                 try:
                     inner(0, 1, '開始')
                     directory = module.run_analysis(samples, progress_callback=inner,
