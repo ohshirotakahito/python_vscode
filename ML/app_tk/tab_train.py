@@ -92,16 +92,19 @@ class TrainTab(ttk.Frame):
         ttk.Label(basic, text="手順3　いちばん下の「学習を開始」を押す",
                   foreground=MUTED).pack(anchor="w", pady=(4, 0))
 
-        advanced = self._collapsible(left, "詳細設定（任意・既定のままで学習できます）")
+        # 詳細設定はスクロールせずに全項目を見渡せるよう、ボタン一つで開く別ウィンドウに
+        # 3列で並べる（変更はその場で反映される。閉じても設定は残る）。
+        advanced = self._settings_window(left, "詳細設定（任意・既定のままで学習できます）")
         self.advanced_section = advanced
-        ttk.Label(advanced.body, text="パイプライン").pack(anchor="w")
+        column0, column1, column2 = advanced.columns
+        ttk.Label(column0, text="パイプライン").pack(anchor="w")
         self.pipeline = tk.StringVar(value=list(PIPELINES)[0])
-        combo = ttk.Combobox(advanced.body, textvariable=self.pipeline, values=list(PIPELINES),
+        combo = ttk.Combobox(column0, textvariable=self.pipeline, values=list(PIPELINES),
                              state="readonly")
         combo.pack(fill="x", pady=(0, 6))
         combo.bind("<<ComboboxSelected>>", lambda _e: self._pipeline_changed())
 
-        version_frame = ttk.LabelFrame(advanced.body, text="使用する抽出結果の版", padding=6)
+        version_frame = ttk.LabelFrame(column0, text="使用する抽出結果の版", padding=6)
         version_frame.pack(fill="x", pady=(0, 6))
         ttk.Button(version_frame, text="抽出結果の日時・条件を確認 / 使用する版を選択",
                    command=self._choose_versions).pack(fill="x")
@@ -109,7 +112,7 @@ class TrainTab(ttk.Frame):
                                          wraplength=340)
         self.version_summary.pack(anchor="w")
 
-        group_frame = ttk.LabelFrame(advanced.body, text="分類単位・グループ設定", padding=6)
+        group_frame = ttk.LabelFrame(column1, text="分類単位・グループ設定", padding=6)
         group_frame.pack(fill="x", pady=(0, 6))
         self.classification_mode = tk.StringVar(value="sample")
         ttk.Radiobutton(group_frame, text="サンプル別（従来）", variable=self.classification_mode,
@@ -143,7 +146,7 @@ class TrainTab(ttk.Frame):
         ttk.Label(group_frame, text="グループ別では登録した全所属サンプルで1回学習します。\n"
                   "実行する内容は「複数の組み合わせ」欄に表示します。", wraplength=380).pack(fill="x")
 
-        self.tsfresh_frame = ttk.LabelFrame(advanced.body, text="tsfresh設定", padding=6)
+        self.tsfresh_frame = ttk.LabelFrame(column0, text="tsfresh設定", padding=6)
         self.tsfresh_frame.pack(fill="x", pady=(0, 6))
         self.fc_mode = tk.StringVar(value="minimal")
         for mode, label in FC_PARAMETER_MODES.items():
@@ -153,7 +156,7 @@ class TrainTab(ttk.Frame):
         ttk.Checkbutton(self.tsfresh_frame, text="tsfresh特徴量選択を使う（学習用データのみで選択）",
                         variable=self.use_selection).pack(anchor="w")
 
-        feature_frame = ttk.LabelFrame(advanced.body, text="学習に使う特徴量", padding=6)
+        feature_frame = ttk.LabelFrame(column2, text="学習に使う特徴量", padding=6)
         feature_frame.pack(fill="x", pady=(0, 6))
         ttk.Button(feature_frame, text="特徴量を選択 / 除外（検索・一括選択）",
                    command=self._choose_training_features).pack(fill="x")
@@ -163,7 +166,7 @@ class TrainTab(ttk.Frame):
         self.fc_mode.trace_add('write', lambda *_: self._update_feature_summary())
 
         # 全パイプライン共通の学習設定（common/training_core.py）
-        training_frame = self.training_frame = ttk.LabelFrame(advanced.body, text="学習設定（全パイプライン共通）", padding=6)
+        training_frame = self.training_frame = ttk.LabelFrame(column2, text="学習設定（全パイプライン共通）", padding=6)
         training_frame.pack(fill="x", pady=(0, 6))
         ttk.Label(training_frame, text="クラスの偏りへの対処").pack(anchor="w")
         self.balance = tk.StringVar(value=BALANCE_METHODS[DEFAULT_SETTINGS["balance"]])
@@ -179,7 +182,7 @@ class TrainTab(ttk.Frame):
         ttk.Label(training_frame, text="イベント単位の評価では学習用/テスト用を8:2に分けます。"
                   "元サンプル単位の評価も上で選択できます。探索すると学習時間は約（候補数+1）倍になります。", wraplength=380).pack(anchor="w", pady=(4, 0))
 
-        filter_frame = ttk.LabelFrame(advanced.body, text="学習ファイルの絞り込み", padding=6)
+        filter_frame = ttk.LabelFrame(column2, text="学習ファイルの絞り込み", padding=6)
         filter_frame.pack(fill="x", pady=(0, 6))
         self.settings_end = ttk.Frame(filter_frame)
         self.settings_end.pack(fill="x")
@@ -293,6 +296,64 @@ class TrainTab(ttk.Frame):
         section.header.pack(fill="x")
         return section
 
+    def _settings_window(self, parent, title):
+        """ボタン一つで全項目を一度に表示する設定ウィンドウ。
+
+        中身は戻り値の .columns（3列）に配置する。ウィンドウは作成時は隠しておき、
+        閉じても破棄せず隠すだけなので、変数・ウィジェットと設定値はそのまま残る。
+        """
+        section = ttk.Frame(parent)
+        section.pack(fill="x", pady=(0, 6))
+        section.title = title
+        window = section.window = tk.Toplevel(self)
+        window.withdraw()
+        window.title("学習・評価：詳細設定")
+        window.transient(self.winfo_toplevel())
+        frame = ttk.Frame(window, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="変更はすぐに反映されます。閉じても設定は残ります。",
+                  foreground=MUTED).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
+        section.columns = []
+        for index in range(3):
+            column = ttk.Frame(frame)
+            column.grid(row=1, column=index, sticky="nsew", padx=(0 if index == 0 else 8, 0))
+            frame.columnconfigure(index, weight=1, uniform="advanced_columns")
+            section.columns.append(column)
+        ttk.Button(frame, text="閉じる", command=lambda: hide()).grid(
+            row=2, column=2, sticky="e", pady=(8, 0))
+        section.opened = False
+
+        def label(opened):
+            return ("▲ 閉じる：" if opened else "⚙ 開く：") + section.title + "（別ウィンドウで全項目を表示）"
+
+        def hide():
+            section.opened = False
+            window.withdraw()
+            section.header.configure(text=label(False))
+
+        def toggle():
+            if section.opened:
+                hide()
+                return
+            section.opened = True
+            window.update_idletasks()
+            width = max(window.winfo_reqwidth(), 1100)
+            height = min(window.winfo_reqheight(), window.winfo_screenheight() - 80)
+            top = self.winfo_toplevel()
+            x = max(0, min(top.winfo_rootx() + 40, window.winfo_screenwidth() - width))
+            y = max(0, top.winfo_rooty() + 40)
+            window.geometry(f"{width}x{height}+{x}+{y}")
+            window.deiconify()
+            window.lift()
+            window.focus_set()
+            section.header.configure(text=label(True))
+
+        window.protocol("WM_DELETE_WINDOW", hide)
+        section.label = label
+        section.header = ttk.Button(section, text=label(False), command=toggle)
+        section.header.pack(fill="x")
+        return section
+
     def _custom_settings(self):
         """既定から変えている詳細設定の一覧（閉じた欄の見出しに表示する）。"""
         changed = []
@@ -349,7 +410,7 @@ class TrainTab(ttk.Frame):
         if self.advanced_section.title != title:
             self.advanced_section.title = title
             self.advanced_section.header.configure(
-                text=("▼ " if self.advanced_section.opened else "▶ ") + title)
+                text=self.advanced_section.label(self.advanced_section.opened))
         batch_title = ("複数の組み合わせをまとめて学習（任意）"
                        + (f"— 組み合わせ {combos} 件" if combos else "")
                        + (f"— 待機セット {waiting} 件" if waiting else ""))
@@ -641,7 +702,7 @@ class TrainTab(ttk.Frame):
         self.refresh_samples()
         pipeline = PIPELINES[self.pipeline.get()]
         if pipeline["tsfresh"]:
-            self.tsfresh_frame.pack(fill="x", pady=6, before=self.training_frame)
+            self.tsfresh_frame.pack(fill="x", pady=(0, 6))  # 左列の最後
         else:
             self.tsfresh_frame.pack_forget()
 
