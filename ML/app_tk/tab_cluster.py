@@ -9,10 +9,6 @@ from widgets import CheckList, ProgressPanel, DataTable, ImageGallery, Scrollabl
 class ClusterTab(ReviewTab):
     def __init__(self, master, runner):
         super().__init__(master, runner, workspace_tabs=True)
-        self.hist_layout.set('同じ図に重ねる')
-        self.hist_range = (0.0, 50.0)
-        self.range_min.set('0')
-        self.range_max.set('50')
         self.train_button.configure(text='この条件で教師なし学習・可視化', command=self._open_training)
         self.cluster_window = None
         ttk.Label(self.learning_page, text='「データ精査・絞り込み」でデータを読み込んでから、'

@@ -21,6 +21,10 @@ SAMPLE_PALETTE = [('青', '#1f77b4'), ('橙', '#e66b00'), ('緑', '#228b22'),
                   ('桃', '#c52f89'), ('黒', '#222222')]
 
 
+# Initial histogram x-range (lower, upper); 「自動範囲に戻す」 still switches to auto.
+DEFAULT_HIST_RANGE = (0.0, 100.0)
+
+
 class ReviewTab(InspectionVersions, ttk.Frame):
     def __init__(self, master, runner, on_train=None, *, workspace_tabs=False):
         super().__init__(master, padding=10)
@@ -34,7 +38,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.rules = []
         self.table_window = None
         self.subset = pd.DataFrame()
-        self.hist_range = None
+        self.hist_range = DEFAULT_HIST_RANGE
         self.range_selectors = []
         self.sample_color_overrides = {}
         content = self
@@ -111,7 +115,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         ttk.Button(plot_bar, text='統計表を表示', command=self._show_tables).pack(side='right')
         hist_bar = ttk.Frame(right)
         hist_bar.pack(fill='x', pady=4)
-        self.plot_mode = tk.StringVar(value='ファイル別指標')
+        self.plot_mode = tk.StringVar(value='全イベントのヒストグラム')
         mode = ttk.Combobox(hist_bar, textvariable=self.plot_mode,
                            values=['ファイル別指標', '全イベントのヒストグラム'], state='readonly', width=25)
         mode.pack(side='left')
@@ -135,7 +139,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         ttk.Checkbutton(layout_bar, text='総カウントを10,000に正規化', variable=self.hist_normalized,
                         command=lambda: self._normalization_changed('normalized')).pack(side='left', padx=5)
         ttk.Label(layout_bar, text='ヒストグラム配置').pack(side='left')
-        self.hist_layout = tk.StringVar(value='サンプル別')
+        self.hist_layout = tk.StringVar(value='同じ図に重ねる')
         layout = ttk.Combobox(layout_bar, textvariable=self.hist_layout,
                               values=['サンプル別', '同じ図に重ねる'], state='readonly', width=20)
         layout.pack(side='left', padx=5)
@@ -181,7 +185,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         range_bar.pack(fill='x', pady=4)
         ttk.Label(range_bar, text='横軸範囲　下限').pack(side='left')
         self.range_min = tk.StringVar(value='0')
-        self.range_max = tk.StringVar()
+        self.range_max = tk.StringVar(value=f'{DEFAULT_HIST_RANGE[1]:g}')
         ttk.Entry(range_bar, textvariable=self.range_min, width=12).pack(side='left', padx=4)
         ttk.Label(range_bar, text='上限').pack(side='left')
         ttk.Entry(range_bar, textvariable=self.range_max, width=12).pack(side='left', padx=4)
