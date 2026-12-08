@@ -612,6 +612,25 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             return
         many = len({f['sample'] for f in files}) > 1
         axes = []
+        styles = {'Mean': '-', 'Mode*': ':', 'Q1': '--', 'Median': '-.', 'Q3': '--'}
+        chosen_markers = [name for name in styles if self.marker_selection[name].get()] if self.show_markers.get() else []
+
+        overall_color = '#111111'
+
+        def draw_markers(ax, values, color, width, alpha):
+            """Draw the chosen statistics of ``values``; return 'Mean=… Median=…' text for them."""
+            if not chosen_markers or not len(values):
+                return ''
+            markers = histogram_markers(pd.DataFrame({feature: values}), feature, edges)
+            for name in chosen_markers:
+                value = markers[name]
+                if np.isfinite(value) and edges[0] <= value <= edges[-1]:
+                    ax.axvline(value, color=color, linestyle=styles[name], linewidth=width, alpha=alpha,
+                               zorder=1.5 if color == overall_color else 2.5)
+            return '  '.join(f'{name}={markers[name]:.4g}' for name in chosen_markers)
+
+        def pooled(group):
+            return np.concatenate([item['values'] for item in group]) if group else np.array([])
         if self.hist_layout.get() == 'ファイル別に重ねる':
             from matplotlib import colormaps
             from matplotlib.cm import ScalarMappable
@@ -619,15 +638,34 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             samples = list(dict.fromkeys(f['sample'] for f in files))
             columns = min(2, len(samples))
             rows = int(np.ceil(len(samples) / columns))
+            grid = self.figure.add_gridspec(rows, columns * 2, width_ratios=[3, 1.3] * columns)
             cmap = colormaps['viridis']
             for index, sample in enumerate(samples):
-                ax = self.figure.add_subplot(rows, columns, index + 1)
+                ax = self.figure.add_subplot(grid[index // columns, (index % columns) * 2])
+                info = self.figure.add_subplot(grid[index // columns, (index % columns) * 2 + 1])
+                info.axis('off')
                 group = [f for f in files if f['sample'] == sample]
                 norm = Normalize(0, max(len(group) - 1, 1))
+                lines = []
                 for position, item in enumerate(group):
                     dashed = distinguish and not item['selected']
-                    ax.stairs(item['counts'], edges, color=cmap(norm(position)), linewidth=1.2,
+                    color = cmap(norm(position))
+                    ax.stairs(item['counts'], edges, color=color, linewidth=1,
                               linestyle='--' if dashed else '-', alpha=.55 if dashed else .9)
+                    values = draw_markers(ax, item['values'], color, .8, .55 if dashed else .85)
+                    lines.append((f"{item['label']}  {values}" if values else item['label'], color))
+                everything = pooled(group)
+                overall = draw_markers(ax, everything, overall_color, 2.8, 1)
+                if chosen_markers:
+                    size = max(5, min(8, 260 / max(len(group), 1)))
+                    # Bold overall block first, then each file's thin line chained just below the previous one.
+                    previous = info.text(0, 1, f'Overall (n={len(everything):,})\n' + overall.replace('  ', '\n'),
+                                         transform=info.transAxes, va='top', fontsize=size + 1,
+                                         fontweight='bold', color=overall_color)
+                    for line, color in lines:
+                        previous = info.annotate(line, xy=(0, 0), xycoords=previous, xytext=(0, -2),
+                                                 textcoords='offset points', va='top', fontsize=size,
+                                                 fontweight='normal', color=color)
                 ax.set_title(f'Sample {sample}: {len(group)} files')
                 ax.set_xlim(edges[0], edges[-1])
                 ax.set_xlabel(feature)
@@ -639,14 +677,15 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 bar.set_ticks(ticks, labels=[group[t]['label'] for t in ticks])
                 bar.set_label('File (order of #)')
                 axes.append(ax)
-            text = 'ファイルごとのヒストグラムをサンプル内で重ねて表示（色＝ファイル番号順）。'
+            text = ('ファイルごとのヒストグラムをサンプル内で重ねて表示（色＝ファイル番号順）。'
+                    + (f'縦線：細線＝各ファイルの {"・".join(chosen_markers)}（色＝ファイル）、'
+                       '黒の太線＝表示中の全ファイルをまとめた値（右の太字）。' if chosen_markers else ''))
         else:
             limit = 60
             shown = files[:limit]
             columns = int(np.ceil(np.sqrt(len(shown) * 1.6)))
             rows = int(np.ceil(len(shown) / columns))
             colors = self._sample_colors()
-            styles = {'Mean': '-', 'Mode*': ':', 'Q1': '--', 'Median': '-.', 'Q3': '--'}
             first = None
             for index, item in enumerate(shown):
                 ax = self.figure.add_subplot(rows, columns, index + 1, sharex=first, sharey=first)
@@ -655,18 +694,21 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 color = colors.get(item['sample'], '#2563eb')
                 ax.stairs(item['counts'], edges, color=color, linewidth=1.2,
                           linestyle='--' if dashed else '-', alpha=.55 if dashed else 1)
-                if self.show_markers.get() and item['n']:
-                    frame = pd.DataFrame({feature: item['values']})
-                    for name, value in histogram_markers(frame, feature, edges).items():
-                        if self.marker_selection[name].get() and np.isfinite(value) and edges[0] <= value <= edges[-1]:
-                            ax.axvline(value, color=color, linestyle=styles[name], linewidth=.8)
+                draw_markers(ax, item['values'], color, .8, 1)
+                draw_markers(ax, pooled([f for f in files if f['sample'] == item['sample']]), overall_color, 2, 1)
                 title = f"{item['sample']}:{item['label']}" if many else item['label']
                 ax.set_title(f"{title} (n={item['n']:,})", fontsize=7, pad=2)
                 ax.tick_params(labelsize=6)
                 ax.grid(alpha=.25)
                 axes.append(ax)
             first.set_xlim(edges[0], edges[-1])
+            overall = {sample: draw_markers(Figure().add_subplot(), pooled([f for f in files if f['sample'] == sample]),
+                                            overall_color, 1, 1)
+                       for sample in dict.fromkeys(f['sample'] for f in files)} if chosen_markers else {}
             text = (f'ファイルごとに1枚ずつ表示（{len(shown)} / {len(files)} ファイル、縦軸・横軸は共通）。'
+                    + ('細線＝各ファイル、黒の太線＝サンプル全体。全体：'
+                       + '／'.join(f'{sample} {values}' for sample, values in overall.items()) + '。'
+                       if overall else '')
                     + (f'先頭 {limit} ファイルのみ表示しています。ファイルの絞り込みで減らしてください。'
                        if len(files) > limit else '')
                     + f' 横軸：{feature}　縦軸：{ylabel}。')
