@@ -117,6 +117,17 @@ def _direction_of(label, positions):
     return FORWARD if len(positions) < 2 or positions[-1] >= positions[0] else REVERSE
 
 
+def _nanmean(q):
+    """np.nanmean(q) と同じ値（欠けた値を0にして同じ足し方で足し、件数で割って同じ型に戻す）を、
+    余計な確認なしで出す。数万本の読みで呼ぶので速くしてある。すべて欠けていれば nan"""
+    missing = np.isnan(q)
+    count = np.sum(~missing)
+    if not count:
+        return np.nan
+    total = np.where(missing, q.dtype.type(0), q).sum()
+    return float(total.dtype.type(total / count))
+
+
 def extract_reads(df: pd.DataFrame) -> pd.DataFrame:
     """LAP Table を読み（1行＝1読み）に切り分ける。
 
@@ -138,38 +149,41 @@ def extract_reads(df: pd.DataFrame) -> pd.DataFrame:
     reads_no = pd.to_numeric(df['L#'], errors='coerce').to_numpy() if 'L#' in df else np.full(n, np.nan)
     directions = df['Direction'].to_numpy() if 'Direction' in df else np.full(n, '')
 
-    rows = []
-    current: list[int] = []
-    current_key = None
-
-    def flush():
-        if not current:
-            return
-        idx = np.array(current)
-        p = pos[idx].astype(int)
-        order = np.argsort(p, kind='stable')
-        q = quals[idx][order]
-        rows.append(dict(file=current_key[0], read=current_key[1], start=int(p.min()), end=int(p.max()),
-                         direction=_direction_of(directions[idx[0]], p), length=len(p),
-                         sequence=''.join(b or '?' for b in bases[idx][order]), values=values[idx][order],
-                         quals=q, mean_q=float(np.nanmean(q)) if np.isfinite(q).any() else np.nan))
-
-    for i in range(n):
-        x = pos[i]
-        if not np.isfinite(x):
-            continue
-        key = (files[i], reads_no[i])
-        if key != current_key and not (current_key and key[0] == current_key[0]
-                                       and np.isnan(key[1]) and np.isnan(current_key[1])):
-            flush()
-            current, current_key = [], key
-        if x == 0 or x == last:
-            flush()
-            current = []
-            continue
-        current.append(i)
-    flush()
-    return pd.DataFrame(rows, columns=READ_COLUMNS)
+    # 位置のある行だけを見て、読みの区切りをまとめて決める（1行ずつ見るより数倍速い）
+    rows = np.flatnonzero(np.isfinite(pos))
+    p = pos[rows]
+    file_codes = pd.factorize(pd.Series(files[rows], dtype=object))[0]
+    numbers = reads_no[rows].astype(float)
+    same_number = (numbers[1:] == numbers[:-1]) | (np.isnan(numbers[1:]) & np.isnan(numbers[:-1]))
+    changed = np.r_[True, (file_codes[1:] != file_codes[:-1]) | ~same_number]   # ファイル・L# の変わり目
+    separator = (p == 0) | (p == last)                                          # 区切りの B は読みに含めない
+    begins = ~separator & (changed | np.r_[True, separator[:-1]])
+    keep = ~separator
+    members = rows[keep]                          # 読みに入る行（元の順）
+    if not len(members):
+        return pd.DataFrame(columns=READ_COLUMNS)
+    segment = (np.cumsum(begins) - 1)[keep]       # 各行がどの読みか
+    firsts = np.flatnonzero(np.r_[True, segment[1:] != segment[:-1]])
+    lasts = np.r_[firsts[1:], len(members)] - 1
+    ordered = members[np.lexsort((pos[members], segment))]     # 読みごとに位置の昇順（同じ位置は元の順）
+    cuts = firsts[1:]
+    positions = pos[ordered].astype(int)
+    value_parts = np.split(values[ordered], cuts)
+    qual_parts = np.split(quals[ordered], cuts)
+    letters = np.where(bases[ordered] == '', '?', bases[ordered])
+    sequences = [''.join(part) for part in np.split(letters, cuts)]
+    first_rows, last_rows = members[firsts], members[lasts]
+    lengths = lasts - firsts + 1
+    out = []
+    for k in range(len(firsts)):
+        q = qual_parts[k]
+        span = positions[firsts[k]:lasts[k] + 1]
+        order_ends = pos[[first_rows[k], last_rows[k]]].astype(int) if lengths[k] > 1 else pos[[first_rows[k]]].astype(int)
+        out.append(dict(file=files[first_rows[k]], read=reads_no[first_rows[k]], start=int(span[0]),
+                        end=int(span[-1]), direction=_direction_of(directions[first_rows[k]], order_ends),
+                        length=int(lengths[k]), sequence=sequences[k], values=value_parts[k], quals=q,
+                        mean_q=_nanmean(q)))
+    return pd.DataFrame(out, columns=READ_COLUMNS)
 
 
 def reference(df: pd.DataFrame) -> pd.Series:

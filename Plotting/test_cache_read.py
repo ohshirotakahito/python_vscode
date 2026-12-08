@@ -320,5 +320,86 @@ class ViolinCurveTests(unittest.TestCase):
         np.testing.assert_array_equal(plots._kde_by_value(same, np.array([0.3, 0.4], dtype=np.float32)), [1.0, 0.0])
 
 
+def rowwise_extract_reads(df):
+    """答え合わせ用: 以前の、1行ずつ読みに切り分けるやり方（bnal_assembly 0.15.2 まで）"""
+    pos = pd.to_numeric(df['MS_IDX'], errors='coerce').to_numpy()
+    if df.empty or not np.isfinite(pos).any():
+        return pd.DataFrame(columns=asm.READ_COLUMNS)
+    n, last = len(df), int(np.nanmax(pos))
+    bases = df['Assigned Base'].fillna('').astype(str).str.strip().to_numpy()
+    values = pd.to_numeric(df['Relative Averaged Data'], errors='coerce').to_numpy()
+    quals = pd.to_numeric(df['Q value [x]'], errors='coerce').to_numpy()
+    files, numbers = df['file'].to_numpy(), pd.to_numeric(df['L#'], errors='coerce').to_numpy()
+    directions = df['Direction'].to_numpy()
+    rows, current, key_now = [], [], None
+
+    def flush():
+        if not current:
+            return
+        idx = np.array(current)
+        p = pos[idx].astype(int)
+        order = np.argsort(p, kind='stable')
+        q = quals[idx][order]
+        rows.append(dict(file=key_now[0], read=key_now[1], start=int(p.min()), end=int(p.max()),
+                         direction=asm._direction_of(directions[idx[0]], p), length=len(p),
+                         sequence=''.join(b or '?' for b in bases[idx][order]), values=values[idx][order],
+                         quals=q, mean_q=float(np.nanmean(q)) if np.isfinite(q).any() else np.nan))
+
+    for i in range(n):
+        if not np.isfinite(pos[i]):
+            continue
+        key = (files[i], numbers[i])
+        if key != key_now and not (key_now and key[0] == key_now[0] and np.isnan(key[1]) and np.isnan(key_now[1])):
+            flush()
+            current, key_now = [], key
+        if pos[i] == 0 or pos[i] == last:
+            flush()
+            current = []
+            continue
+        current.append(i)
+    flush()
+    return pd.DataFrame(rows, columns=asm.READ_COLUMNS)
+
+
+class ExtractReadsTests(unittest.TestCase):
+    def assert_same_reads(self, expected, result):
+        self.assertEqual(list(result.columns), list(expected.columns))
+        self.assertEqual(len(result), len(expected))
+        for column in expected.columns:
+            self.assertEqual(result[column].dtype, expected[column].dtype, column)
+            if column in ('values', 'quals'):
+                for a, b in zip(expected[column], result[column]):
+                    np.testing.assert_array_equal(a, b)
+                    self.assertEqual(a.dtype, b.dtype)
+            else:
+                pd.testing.assert_series_equal(result[column], expected[column], check_names=False)
+
+    def test_same_reads_as_rowwise_cutting(self):
+        import warnings
+        warnings.simplefilter('ignore', RuntimeWarning)
+        rng = np.random.default_rng(3)
+        for _ in range(300):
+            n = int(rng.integers(0, 40))
+            df = pd.DataFrame({'file': rng.choice(['a', 'b'], n), 'L#': rng.choice([1.0, 2.0, np.nan], n),
+                               'MS_IDX': rng.choice([0, 1, 2, 3, 4, 5, np.nan], n),
+                               'Assigned Base': rng.choice(['A', 'C', '', None], n),
+                               'Relative Averaged Data': rng.random(n).astype(np.float32),
+                               'Q value [x]': rng.choice([10.0, 21.5, np.nan], n).astype(np.float32),
+                               'Direction': rng.choice(["5'→3'", "3'→5'", '', None], n)})
+            self.assert_same_reads(rowwise_extract_reads(df), asm.extract_reads(df))
+
+    def test_mean_q_matches_numpy(self):
+        import warnings
+        warnings.simplefilter('ignore', RuntimeWarning)
+        rng = np.random.default_rng(4)
+        for dtype in (np.float32, np.float64):
+            for _ in range(2000):
+                q = rng.uniform(0, 45, int(rng.integers(1, 40))).astype(dtype)
+                q[rng.random(len(q)) < 0.2] = np.nan
+                expected = float(np.nanmean(q)) if np.isfinite(q).any() else np.nan
+                result = asm._nanmean(q)
+                self.assertTrue(result == expected or (np.isnan(result) and np.isnan(expected)))
+
+
 if __name__ == '__main__':
     unittest.main()
