@@ -16,12 +16,38 @@ from common.feature_store import list_versions, resolve_version
 from common import parallelism
 from common.fc_parameters import FC_PARAMETER_MODES
 from common.training_core import BALANCE_METHODS, DEFAULT_SETTINGS
+from common.dtw import DEFAULT_PARAMS as DTW_DEFAULTS, NORMALIZE_METHODS
+from common.quant import DEFAULT_PARAMS as QUANT_DEFAULTS
 from tab_browser import RunResultView
 from theme import MUTED, SUCCESS, WARNING
 from widgets import CheckList, ProgressPanel, ScrollableFrame
 from training_queue import TrainingQueue, execute as execute_training_queue
 
 DEFAULT_PARALLEL_ROUNDS = 4   # 総当たり評価で同時に学習する回数の既定値
+ALL_SOURCES = "すべて（旧形式を含む）"
+MULTI_SOURCES = "複数の実験フォルダを選ぶ…"
+
+
+def source_experiments(tab):
+    """選択中の実験フォルダ（出どころ）の一覧。[] はすべて（旧形式を含む）。"""
+    chosen = getattr(tab, 'experiments', None)
+    if chosen is not None:
+        return list(chosen)
+    variable = getattr(tab, 'experiment', None)
+    value = variable.get() if variable is not None else ''
+    return [value] if value else []
+
+
+def resolve_source(feature_set, sample, run_id, experiments):
+    """選択中の実験フォルダの中からサンプルの抽出版を決める（複数なら最も新しい版）。"""
+    if len(experiments) <= 1:
+        return resolve_version(feature_set, sample, run_id,
+                               experiment=experiments[0] if experiments else None)
+    for version in list_versions(feature_set, sample):
+        if version.get('ex') in experiments and run_id in (None, 'latest', version['run_id']):
+            return version
+    raise FileNotFoundError(f"{sample}: 選択した実験フォルダ（{'・'.join(experiments)}）に"
+                            f"使える抽出結果がありません（{run_id or '最新'}）")
 
 PIPELINES = {
     "rmc + XGBoost（tsfresh併用）": {
@@ -35,6 +61,12 @@ PIPELINES = {
     },
     "rmb + XGBoost（波形12点特徴量のみ）": {
         "feature_set": "rmb", "module": "train_xgboost_traditional", "tsfresh": False,
+    },
+    "rmc波形 + k近傍DTW（1-NN DTW・抽出結果をそのまま使用）": {
+        "feature_set": "rmc", "module": "train_knn_dtw", "tsfresh": False, "dtw": True,
+    },
+    "rmc波形 + QUANT（区間の分位点 + ExtraTrees・抽出結果をそのまま使用）": {
+        "feature_set": "rmc", "module": "train_quant", "tsfresh": False, "quant": True,
     },
 }
 
@@ -69,8 +101,9 @@ class TrainTab(ttk.Frame):
 
         basic = ttk.LabelFrame(left, text="必須の手順", padding=6)
         basic.pack(fill="x", pady=(0, 6))
-        ttk.Label(basic, text="手順1　実験フォルダ（出どころ）を選ぶ").pack(anchor="w")
+        ttk.Label(basic, text="手順1　実験フォルダ（出どころ）を選ぶ（「複数の実験フォルダを選ぶ…」でまとめて選択可）").pack(anchor="w")
         self.experiment = tk.StringVar()
+        self.experiments = []
         self.experiment_combo = ttk.Combobox(basic, state="readonly")
         self.experiment_combo.pack(fill="x")
         self.experiment_combo.bind("<<ComboboxSelected>>", self._filter_samples)
@@ -156,6 +189,62 @@ class TrainTab(ttk.Frame):
         self.use_selection = tk.BooleanVar(value=True)
         ttk.Checkbutton(self.tsfresh_frame, text="tsfresh特徴量選択を使う（学習用データのみで選択）",
                         variable=self.use_selection).pack(anchor="w")
+        self.dtw_features = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.tsfresh_frame, text="DTW距離を特徴量に追加（「既存+tsfresh+DTW距離」も学習して比較）",
+                        variable=self.dtw_features, command=self._update_dtw_frame).pack(anchor="w")
+        ttk.Label(self.tsfresh_frame, text="各クラスの代表波形までのDTW距離を足します。設定は「DTW設定」欄。"
+                  "代表は分割ごとに学習用データだけから選びます。計算時間が延び、学習器は保存しません。",
+                  wraplength=380, foreground=MUTED).pack(fill="x")
+
+        # k近傍DTW 専用の設定（DTWのパイプラインを選んだときだけ表示）
+        self.dtw_frame = ttk.LabelFrame(column0, text="DTW設定", padding=6)
+        self.dtw_vars = {key: tk.StringVar(value=str(DTW_DEFAULTS[key]))
+                         for key in ('length', 'window', 'k', 'n_prototypes')}
+        for key, label, low, high, step in (
+                ('length', '波形の点数（線形補間でそろえる）', 8, 1000, 8),
+                ('window', 'ずらせる幅（長さに対する割合 0〜1）', 0, 1, 0.05),
+                ('k', '近傍数 k（1 = 1-NN DTW）', 1, 99, 1),
+                ('n_prototypes', '各クラスの代表波形の本数', 1, 100000, 50)):
+            row = ttk.Frame(self.dtw_frame)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=label).pack(side="left")
+            ttk.Spinbox(row, from_=low, to=high, increment=step, textvariable=self.dtw_vars[key],
+                        width=7).pack(side="right")
+        ttk.Label(self.dtw_frame, text="波形の正規化").pack(anchor="w")
+        self.dtw_normalize = tk.StringVar(value=NORMALIZE_METHODS[DTW_DEFAULTS['normalize']])
+        ttk.Combobox(self.dtw_frame, textvariable=self.dtw_normalize, values=list(NORMALIZE_METHODS.values()),
+                     state="readonly").pack(fill="x")
+        ttk.Label(self.dtw_frame, text="rmc の抽出結果（ANAL）の波形をそのまま使います。代表波形は学習用データだけから"
+                  "各クラス同じ本数を選ぶため、偏りへの対処・特徴量の選択は使いません。計算時間は"
+                  "おおよそ「テストイベント数 × 代表の総数 × 点数²× 窓」に比例します。"
+                  "学習器は保存しません（混合予測には未対応）。",
+                  wraplength=380, foreground=MUTED).pack(fill="x", pady=(2, 0))
+
+        # QUANT 専用の設定（QUANTのパイプラインを選んだときだけ表示）
+        self.quant_frame = ttk.LabelFrame(column0, text="QUANT設定", padding=6)
+        self.quant_vars = {key: tk.StringVar(value=str(QUANT_DEFAULTS[key]))
+                           for key in ('length', 'depth', 'div', 'n_estimators', 'max_features')}
+        for key, label, low, high, step in (
+                ('length', '波形の点数（線形補間でそろえる）', 8, 1000, 8),
+                ('depth', '区切りの段数（全体・2等分・4等分…）', 1, 10, 1),
+                ('div', '分位点の間隔（区間の何点ごとに1つ）', 1, 64, 1),
+                ('n_estimators', 'ExtraTrees の木の本数', 1, 5000, 50),
+                ('max_features', '各分岐で使う特徴量の割合（0〜1）', 0.01, 1, 0.05)):
+            row = ttk.Frame(self.quant_frame)
+            row.pack(fill="x", pady=1)
+            ttk.Label(row, text=label).pack(side="left")
+            ttk.Spinbox(row, from_=low, to=high, increment=step, textvariable=self.quant_vars[key],
+                        width=7).pack(side="right")
+        ttk.Label(self.quant_frame, text="波形の正規化").pack(anchor="w")
+        self.quant_normalize = tk.StringVar(value=NORMALIZE_METHODS[QUANT_DEFAULTS['normalize']])
+        ttk.Combobox(self.quant_frame, textvariable=self.quant_normalize, values=list(NORMALIZE_METHODS.values()),
+                     state="readonly").pack(fill="x")
+        ttk.Label(self.quant_frame, text="rmc の抽出結果（ANAL）の波形をそのまま使います（抽出し直し不要）。"
+                  "元の波形・差分・2階差分・フーリエ振幅を区間に分け、各区間の分位点を特徴量にして ExtraTrees で"
+                  "分類します。変換はイベントごとに決まるため、学習データの情報は混ざりません。偏りへの対処は"
+                  "他と共通、特徴量の選択は使いません。点数を増やすと特徴量の数とメモリがほぼ比例して増えます。"
+                  "学習器は保存しません（混合予測には未対応）。",
+                  wraplength=380, foreground=MUTED).pack(fill="x", pady=(2, 0))
 
         feature_frame = ttk.LabelFrame(column2, text="学習に使う特徴量", padding=6)
         feature_frame.pack(fill="x", pady=(0, 6))
@@ -423,7 +512,7 @@ class TrainTab(ttk.Frame):
         if self.split_mode.get() != 'event':
             changed.append("評価単位")
         if PIPELINES[self.pipeline.get()]["tsfresh"] and (
-                self.fc_mode.get() != 'minimal' or not self.use_selection.get()):
+                self.fc_mode.get() != 'minimal' or not self.use_selection.get() or self.dtw_features.get()):
             changed.append("tsfresh")
         if self._selected_training_features() is not None:
             changed.append("特徴量")
@@ -523,6 +612,7 @@ class TrainTab(ttk.Frame):
             self._pipeline_changed()
         # Review may supply versions from a different source, or multiple sources.
         self.experiment.set('')
+        self.experiments = []
         self.refresh_samples()
         self.feature_versions = dict(versions)
         self.version_feature_set = feature_set
@@ -562,8 +652,8 @@ class TrainTab(ttk.Frame):
             return
         feature_set = PIPELINES[self.pipeline.get()]["feature_set"]
         try:
-            versions = {s: resolve_version(feature_set, s, self.feature_versions.get(s),
-                                           experiment=self.experiment.get() or None)['run_id']
+            experiments = source_experiments(self)
+            versions = {s: resolve_source(feature_set, s, self.feature_versions.get(s), experiments)['run_id']
                         for s in names}
         except (OSError, ValueError) as exc:
             messagebox.showerror("抽出結果を確認してください", str(exc))
@@ -595,31 +685,94 @@ class TrainTab(ttk.Frame):
         self._source_versions = {name: list_versions(feature_set, name) for name in self._sample_names}
         self._experiments = sorted({v['ex'] for versions in self._source_versions.values()
                                     for v in versions if v.get('ex')})
-        self.experiment_combo.configure(values=['すべて（旧形式を含む）', *self._experiments])
-        experiment = self.experiment.get()
-        self.experiment_combo.current(self._experiments.index(experiment) + 1
-                                      if experiment in self._experiments else 0)
-        self._filter_samples()
+        self.experiment_combo.configure(values=[ALL_SOURCES, *self._experiments, MULTI_SOURCES])
+        previous = source_experiments(self)
+        self._apply_sources([e for e in previous if e in self._experiments], previous)
 
     def _filter_samples(self, _event=None):
         index = self.experiment_combo.current()
-        experiment = self._experiments[index - 1] if index > 0 else ''
-        changed = experiment != self.experiment.get()
-        self.experiment.set(experiment)
-        names = [name for name in self._sample_names if not experiment or any(
-            v.get('ex') == experiment for v in self._source_versions[name])]
-        if experiment:
+        previous = source_experiments(self)
+        if index == len(self._experiments) + 1:
+            chosen = self._ask_experiments(previous)
+            if chosen is None:  # キャンセル：選択を元に戻す
+                chosen = previous
+        elif index > 0:
+            chosen = [self._experiments[index - 1]]
+        elif index == 0:
+            chosen = []
+        else:  # 複数選択の表示中（一覧にない文字列）
+            chosen = previous
+        self._apply_sources(chosen, previous)
+
+    def _apply_sources(self, chosen, previous):
+        """選んだ実験フォルダ（複数可）のサンプルを一覧に出し、合わない版指定・絞り込みを外す。"""
+        chosen = [e for e in self._experiments if e in set(chosen)]
+        self.experiments = chosen
+        self.experiment.set(' + '.join(chosen))
+        if len(chosen) > 1:
+            self.experiment_combo.set(f'{len(chosen)}件：' + ' + '.join(chosen))
+        else:
+            self.experiment_combo.current(self._experiments.index(chosen[0]) + 1 if chosen else 0)
+        names = [name for name in self._sample_names if not chosen or any(
+            v.get('ex') in chosen for v in self._source_versions[name])]
+        if chosen:
             self.feature_versions = {name: run_id for name, run_id in self.feature_versions.items()
-                                     if any(v['run_id'] == run_id and v.get('ex') == experiment
+                                     if any(v['run_id'] == run_id and v.get('ex') in chosen
                                             for v in self._source_versions.get(name, []))}
-        if changed:
+        if chosen != list(previous):
             self._set_file_filters([])
         self.version_summary.configure(text=f'版を指定: {len(self.feature_versions)} サンプル / '
                                        'その他は選択した出どころの最新完了版')
         self.samples.set_items(names)
-        self.source_hint.configure(text=(
-            f'{len(names)} サンプル：組み合わせも選択した実験の抽出結果で学習します'
-            if experiment else 'すべての出どころを表示。旧形式は出どころ不明です。'))
+        if not chosen:
+            hint = 'すべての出どころを表示。旧形式は出どころ不明です。'
+        elif len(chosen) == 1:
+            hint = f'{len(names)} サンプル：組み合わせも選択した実験の抽出結果で学習します'
+        else:
+            counts = '・'.join(f'{e} {sum(any(v.get("ex") == e for v in self._source_versions[n]) for n in names)}'
+                              for e in chosen)
+            hint = (f'{len(names)} サンプル（{counts}）：選んだ実験フォルダをまとめて表示します。'
+                    'グループ・組み合わせに別の実験のサンプルを混ぜて学習できます。')
+            shared = [n for n in names
+                      if len({v.get('ex') for v in self._source_versions[n] if v.get('ex') in chosen}) > 1]
+            if shared:
+                hint += ('\n同じ名前のサンプルが複数の実験にあります（新しい方の抽出結果を使用。'
+                         '詳細設定の「使用する版」で変更可）: ' + '、'.join(shared))
+        self.source_hint.configure(text=hint)
+
+    def _ask_experiments(self, previous):
+        """複数の実験フォルダを選ぶ小窓。OKなら選んだ一覧、キャンセルなら None。"""
+        dialog = tk.Toplevel(self)
+        dialog.title("実験フォルダを複数選ぶ")
+        dialog.geometry("420x460")
+        dialog.transient(self.winfo_toplevel())
+        dialog.grab_set()
+        ttk.Label(dialog, text="学習に使う実験フォルダをクリックして選んでください（2つ以上）。\n"
+                  "選んだフォルダのサンプルをまとめて手順2に表示します。",
+                  wraplength=390).pack(anchor="w", padx=10, pady=8)
+        checks = CheckList(dialog, height=14)
+        checks.pack(fill="both", expand=True, padx=10)
+        checks.set_items(self._experiments)
+        for index, name in enumerate(self._experiments):
+            if name in previous:
+                checks.listbox.selection_set(index)
+        checks._changed()
+        result = {}
+
+        def ok():
+            selected = checks.get_selected()
+            if not selected:
+                messagebox.showerror("入力エラー", "実験フォルダを1つ以上選んでください。", parent=dialog)
+                return
+            result['chosen'] = selected
+            dialog.destroy()
+
+        buttons = ttk.Frame(dialog)
+        buttons.pack(fill="x", padx=10, pady=8)
+        ttk.Button(buttons, text="OK", command=ok).pack(side="right")
+        ttk.Button(buttons, text="キャンセル", command=dialog.destroy).pack(side="right", padx=6)
+        self.wait_window(dialog)
+        return result.get('chosen')
 
     def _choose_versions(self):
         feature_set = PIPELINES[self.pipeline.get()]["feature_set"]
@@ -648,8 +801,8 @@ class TrainTab(ttk.Frame):
         sample_combo = ttk.Combobox(toolbar, textvariable=sample_var, values=names, state="readonly", width=24)
         sample_combo.pack(side="left", padx=6)
         ttk.Label(toolbar, text="実験群で絞り込み").pack(side="left")
-        source_experiment = getattr(self, 'experiment', None)
-        locked_experiment = source_experiment.get() if source_experiment is not None else ''
+        locked_experiments = source_experiments(self)
+        locked_experiment = ' + '.join(locked_experiments)
         experiment_var = tk.StringVar(value=locked_experiment)
         experiment_entry = ttk.Entry(toolbar, textvariable=experiment_var, width=24)
         experiment_entry.pack(side="left", padx=6)
@@ -707,8 +860,14 @@ class TrainTab(ttk.Frame):
             sample = sample_var.get()
             experiment = experiment_var.get().strip() or None
             condition = condition_var.get().strip() or None
-            versions = list_versions(feature_set, sample, experiment=experiment,
-                                     condition_id=condition) if sample else []
+            if len(locked_experiments) > 1:  # 複数の実験フォルダ：そのどれかの版だけを出す
+                versions = [v for v in list_versions(feature_set, sample, experiment=None,
+                                                     condition_id=condition)
+                            if v.get('ex') in locked_experiments] if sample else []
+                experiment = None
+            else:
+                versions = list_versions(feature_set, sample, experiment=experiment,
+                                         condition_id=condition) if sample else []
             if versions:
                 # With a filter, selecting latest pins the latest matching result rather than
                 # silently reverting to an unfiltered result at training time.
@@ -764,6 +923,21 @@ class TrainTab(ttk.Frame):
             self.tsfresh_frame.pack(fill="x", pady=(0, 6))  # 左列の最後
         else:
             self.tsfresh_frame.pack_forget()
+        self._update_dtw_frame()
+        if pipeline.get("quant"):
+            self.quant_frame.pack(fill="x", pady=(0, 6))
+        else:
+            self.quant_frame.pack_forget()
+
+    def _dtw_in_use(self):
+        pipeline = PIPELINES[self.pipeline.get()]
+        return bool(pipeline.get("dtw") or (pipeline["tsfresh"] and self.dtw_features.get()))
+
+    def _update_dtw_frame(self):
+        if self._dtw_in_use():
+            self.dtw_frame.pack(fill="x", pady=(0, 6))
+        else:
+            self.dtw_frame.pack_forget()
 
     def _training_settings(self):
         """学習設定欄を common.training_core.configure() の引数に変換する。不正なら ValueError。"""
@@ -781,7 +955,31 @@ class TrainTab(ttk.Frame):
             raise ValueError(f"同時に学習する回数は整数で入力してください: {parallel_var.get()}") from None
         if not 1 <= parallel <= 64:
             raise ValueError("同時に学習する回数は1〜64にしてください。")
+        dtw = None
+        if self._dtw_in_use():
+            from common.dtw import validate_params
+            try:
+                dtw = {key: float(var.get()) if key == 'window' else int(float(var.get()))
+                       for key, var in self.dtw_vars.items()}
+            except ValueError:
+                raise ValueError("DTW設定は数値で入力してください。") from None
+            dtw['normalize'] = next(key for key, label in NORMALIZE_METHODS.items()
+                                    if label == self.dtw_normalize.get())
+            dtw = validate_params(dtw)
+        quant = None
+        if PIPELINES[self.pipeline.get()].get("quant"):
+            from common.quant import validate_params as validate_quant
+            try:
+                quant = {key: float(var.get()) if key == 'max_features' else int(float(var.get()))
+                         for key, var in self.quant_vars.items()}
+            except ValueError:
+                raise ValueError("QUANT設定は数値で入力してください。") from None
+            quant['normalize'] = next(key for key, label in NORMALIZE_METHODS.items()
+                                      if label == self.quant_normalize.get())
+            quant = validate_quant(quant)
         return {"balance": balance, "tune": bool(self.tune.get()), "n_trials": n_trials,
+                "dtw": dtw, "quant": quant,
+                "dtw_features": bool(PIPELINES[self.pipeline.get()]["tsfresh"] and self.dtw_features.get()),
                 "classification_mode": self.classification_mode.get(),
                 "sample_groups": {k: list(v) for k, v in self.sample_groups.items()},
                 "split_mode": self.split_mode.get(),
@@ -877,7 +1075,7 @@ class TrainTab(ttk.Frame):
             result = normalize_groups(draft)
             unknown = {s for items in result.values() for s in items} - available
             if unknown:
-                raise ValueError(f'現在の実験フォルダにないサンプル: {sorted(unknown)}')
+                raise ValueError(f'選択中の実験フォルダにないサンプル: {sorted(unknown)}')
             return result
 
         def save_file():
@@ -958,7 +1156,7 @@ class TrainTab(ttk.Frame):
                 groups = normalize_groups(self.sample_groups.items())
                 samples = [s for items in groups.values() for s in items]
                 if set(samples) - set(self.samples.listbox.get(0, 'end')):
-                    raise ValueError('現在の実験フォルダにない所属サンプルがあります。グループ設定を確認してください。')
+                    raise ValueError('選択中の実験フォルダにない所属サンプルがあります。グループ設定を確認してください。')
                 combinations = [samples]
             except ValueError as error:
                 messagebox.showerror('グループ設定エラー', str(error))
@@ -994,10 +1192,10 @@ class TrainTab(ttk.Frame):
         fc_mode = self.fc_mode.get()
         use_selection = self.use_selection.get()
         # Resolve on the UI thread once for the whole batch, before imports/calculation.
+        experiments = source_experiments(self)
         try:
-            selected_versions = {sample: resolve_version(pipeline['feature_set'], sample,
-                                 self.feature_versions.get(sample),
-                                 experiment=self.experiment.get() or None)
+            selected_versions = {sample: resolve_source(pipeline['feature_set'], sample,
+                                 self.feature_versions.get(sample), experiments)
                                  for sample in {s for group in combinations for s in group}}
         except (OSError, ValueError) as error:
             messagebox.showerror("抽出結果を確認してください", str(error))

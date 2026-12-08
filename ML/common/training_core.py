@@ -47,6 +47,9 @@ DEFAULT_SETTINGS = {
     'test_size': 0.2,            # テスト用に分けるイベントの割合
     'n_cv_folds': 10,            # 学習用内の交差検証の分割数（従来と同じ10）
     'random_state': 0,
+    'dtw': None,                 # k近傍DTW の設定（None なら common.dtw.DEFAULT_PARAMS）
+    'quant': None,               # QUANT の設定（None なら common.quant.DEFAULT_PARAMS）
+    'dtw_features': False,       # tsfresh系で「既存+tsfresh+DTW距離」も学習して比べるか
     'max_rounds': 500,           # 木の本数の上限（early stoppingで決める）
     'early_stopping_rounds': 20,
     'parallel_rounds': 1,        # 総当たり評価で同時に学習する回数（common/group_holdout.py）
@@ -75,6 +78,12 @@ def configure(**changes):
         raise ValueError('交差検証の分割数は2以上にしてください。')
     if merged['classification_mode'] not in ('sample', 'group') or merged['split_mode'] not in ('event', 'sample', 'holdout_rounds'):
         raise ValueError('分類単位または評価方法が不正です。')
+    if merged.get('dtw') is not None:
+        from common.dtw import validate_params
+        merged['dtw'] = validate_params(merged['dtw'])
+    if merged.get('quant') is not None:
+        from common.quant import validate_params as validate_quant
+        merged['quant'] = validate_quant(merged['quant'])
     if merged['classification_mode'] == 'group':
         merged['sample_groups'] = normalize_groups(merged['sample_groups'].items())
     if merged['split_mode'] == 'holdout_rounds' and merged['classification_mode'] != 'group':
@@ -229,11 +238,36 @@ def balance_training(X, y, method, seed):
 # モデル（XGBoost / LightGBM）
 # ============================================================
 
+# 学習器を保存できるアルゴリズム（k近傍DTW 'knn_dtw'・QUANT 'quant' は評価のみで、ここには含めない）
 ALGORITHMS = ('xgboost', 'lightgbm', 'randomforest')
+# 波形から作る特徴量をそのまま使うアルゴリズム（標準化・特徴量の選択・DTW距離の追加をしない）
+WAVEFORM_ALGORITHMS = ('knn_dtw', 'quant')
 
 
-def base_params(algorithm, num_class, n_jobs, seed):
+class _Identity:
+    """k近傍DTW 用：波形は時刻ごとに標準化すると形が崩れるため、そのまま使う（QUANT は木なので不要）。"""
+
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+        return np.asarray(X, dtype=float)
+
+
+def _scaler(algorithm, x):
+    return (_Identity() if algorithm in WAVEFORM_ALGORITHMS else StandardScaler()).fit(x)
+
+
+def base_params(algorithm, num_class, n_jobs, seed, settings=None):
     """探索しない場合の既定値（従来の各スクリプトの値）。"""
+    if algorithm == 'knn_dtw':
+        from common.dtw import classifier_params
+        cfg = settings or current_settings()
+        return {**classifier_params(cfg.get('dtw')), 'random_state': seed, 'n_jobs': n_jobs}
+    if algorithm == 'quant':
+        from common.quant import classifier_params as quant_params
+        cfg = settings or current_settings()
+        return {**quant_params(cfg.get('quant')), 'random_state': seed, 'n_jobs': n_jobs}
     if algorithm == 'randomforest':
         return {'max_depth': None, 'min_samples_leaf': 1, 'max_features': 'sqrt',
                 'bootstrap': True, 'random_state': seed, 'n_jobs': n_jobs}
@@ -253,6 +287,14 @@ def _log_uniform(rng, low, high):
 
 def sample_params(algorithm, rng):
     """ランダム探索の候補を1つ作る（過学習を抑える方向の正則化も含める）。"""
+    if algorithm == 'knn_dtw':
+        # 代表波形の本数は計算時間に直結するので探索しない
+        return {'k': int(rng.choice([1, 3, 5, 9, 15])), 'window': float(rng.choice([0.05, 0.1, 0.2, 0.3]))}
+    if algorithm == 'quant':
+        # 木の本数は計算時間に直結するので探索しない
+        return {'max_features': float(rng.choice([0.05, 0.1, 0.2, 0.3])),
+                'min_samples_leaf': int(rng.choice([1, 2, 5])),
+                'criterion': str(rng.choice(['entropy', 'gini']))}
     if algorithm == 'randomforest':
         return {'max_depth': [None, 8, 16, 32][int(rng.integers(4))],
                 'min_samples_leaf': int(rng.choice([1, 2, 5, 10])),
@@ -278,6 +320,14 @@ def sample_params(algorithm, rng):
 def _fit(algorithm, params, X, y, weight, feature_names, rounds,
          X_valid=None, y_valid=None, early_stopping_rounds=None):
     """(model, 使う木の本数, evals_result) を返す。検証データがあれば early stopping する。"""
+    if algorithm == 'knn_dtw':
+        from common.dtw import KnnDtwClassifier
+        return KnnDtwClassifier(**params).fit(X, y), 1, None
+    if algorithm == 'quant':
+        from sklearn.ensemble import ExtraTreesClassifier
+        model = ExtraTreesClassifier(**params)
+        model.fit(X, y, sample_weight=weight)
+        return model, int(params['n_estimators']), None
     if algorithm == 'randomforest':
         from sklearn.ensemble import RandomForestClassifier
         model = RandomForestClassifier(**params, n_estimators=rounds)
@@ -308,7 +358,7 @@ def _fit(algorithm, params, X, y, weight, feature_names, rounds,
 
 
 def predict_proba(algorithm, model, X, feature_names, rounds):
-    if algorithm == 'randomforest':
+    if algorithm in ('randomforest', 'knn_dtw', 'quant'):
         return model.predict_proba(X)
     if algorithm == 'xgboost':
         import xgboost as xgb
@@ -316,13 +366,21 @@ def predict_proba(algorithm, model, X, feature_names, rounds):
     return model.predict_proba(X, num_iteration=rounds)
 
 
-def cross_validate(algorithm, params, x_train_raw, y_train, cv_splits, feature_names, cfg, num_class):
-    """学習用内の層化CV（イベント単位）。(平均Macro F1, 各foldのF1, 各foldの最良本数)。"""
+def cross_validate(algorithm, params, x_train_raw, y_train, cv_splits, feature_names, cfg, num_class,
+                   folds=None):
+    """学習用内の層化CV（イベント単位）。(平均Macro F1, 各foldのF1, 各foldの最良本数)。
+
+    folds: 分割ごとの (学習側DataFrame, 検証側DataFrame)。DTW距離のように分割ごとに
+           作り直す特徴量を、候補ごとに再計算しないよう先に作って渡す。
+    """
     scores, rounds = [], []
-    for fold_train, fold_valid in cv_splits:
-        scaler = StandardScaler().fit(x_train_raw.iloc[fold_train])
-        X_fold = scaler.transform(x_train_raw.iloc[fold_train])
-        X_valid = scaler.transform(x_train_raw.iloc[fold_valid])
+    if folds is None:
+        folds = [(x_train_raw.iloc[t], x_train_raw.iloc[v]) for t, v in cv_splits]
+    for (fold_train, fold_valid), (x_fold, x_valid) in zip(cv_splits, folds):
+        feature_names = list(x_fold.columns)
+        scaler = _scaler(algorithm, x_fold)
+        X_fold = scaler.transform(x_fold)
+        X_valid = scaler.transform(x_valid)
         X_bal, y_bal, weight = balance_training(X_fold, y_train[fold_train], cfg['balance'], cfg['random_state'])
         model, best, _ = _fit(algorithm, params, X_bal, y_bal, weight, feature_names, cfg['max_rounds'],
                               X_valid, y_train[fold_valid], cfg['early_stopping_rounds'])
@@ -333,15 +391,20 @@ def cross_validate(algorithm, params, x_train_raw, y_train, cv_splits, feature_n
 
 
 def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='model',
-                     n_jobs=4, settings=None, threads=None):
+                     n_jobs=4, settings=None, threads=None, dtw_features=None):
     """分割済みのデータで学習・評価する。戻り値の辞書は従来の各スクリプトと同じキーを持つ。
 
     threads を指定すると、1モデルが使うスレッド数をその値に制限する（XGBoostも含む）。
     複数の学習を同時に走らせるときに、CPUの取り合いを防ぐため。
+    dtw_features=True なら、各クラスの代表波形までのDTW距離を特徴量に足す（None なら設定に従う）。
+    代表は交差検証の各分割・最終学習それぞれで学習側の行だけから選ぶ。
     """
     cfg = settings or current_settings()
+    use_dtw = (bool(cfg.get('dtw_features') if dtw_features is None else dtw_features)
+               and algorithm not in WAVEFORM_ALGORITHMS)
     feature_columns = list(feature_columns)
-    if cfg.get('selected_features') is not None:
+    if cfg.get('selected_features') is not None and algorithm not in WAVEFORM_ALGORITHMS:
+        # k近傍DTW・QUANT は波形から作った全列を使う（特徴量の選択は対象外）
         feature_columns = [c for c in feature_columns if c in cfg['selected_features']]
     if not feature_columns:
         raise ValueError('学習に使える特徴量がありません。特徴量の選択・自動選択設定を確認してください。')
@@ -356,7 +419,23 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
     y_train, y_test = y[idx_train], y[idx_test]
 
     seed = cfg['random_state']
-    base = base_params(algorithm, num_class, threads or n_jobs, seed)
+    folds = [(x_train_raw.iloc[t], x_train_raw.iloc[v]) for t, v in split['cv']]
+    if use_dtw:
+        from common import dtw
+        wave_columns = [c for c in dnf.columns if str(c).startswith(dtw.COLUMN_PREFIX)]
+        if not wave_columns:
+            raise ValueError('DTW距離の計算に必要な波形がありません（common.dtw.attach_waveforms で結合してください）。')
+        waves = dnf[wave_columns].to_numpy(dtype=np.float64)
+        w_train, w_test = waves[idx_train], waves[idx_test]
+        dtw_jobs = threads or n_jobs
+        print(f'[{feature_set_name}] DTW距離を計算中（{len(folds)}分割 + 最終学習）…')
+        folds = [dtw.add_distance_features(x_fold, x_valid, w_train[t], w_train[v], y_train[t], class_names,
+                                           cfg.get('dtw'), seed, dtw_jobs)
+                 for (t, v), (x_fold, x_valid) in zip(split['cv'], folds)]
+        x_train_raw, x_test_raw = dtw.add_distance_features(x_train_raw, x_test_raw, w_train, w_test, y_train,
+                                                            class_names, cfg.get('dtw'), seed, dtw_jobs)
+        feature_columns = list(x_train_raw.columns)
+    base = base_params(algorithm, num_class, threads or n_jobs, seed, settings=cfg)
     if threads and algorithm == 'xgboost':
         base['nthread'] = int(threads)
     candidates = [('既定値', base)]
@@ -368,7 +447,7 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
     rows, best = [], None
     for number, (name, params) in enumerate(candidates, start=1):
         mean_f1, scores, rounds = cross_validate(algorithm, params, x_train_raw, y_train, split['cv'],
-                                                 feature_columns, cfg, num_class)
+                                                 feature_columns, cfg, num_class, folds=folds)
         rows.append({'candidate': name, 'cv_macro_f1': mean_f1, 'cv_macro_f1_std': float(np.std(scores)),
                      'median_rounds': int(round(np.median(rounds))),
                      **{k: v for k, v in params.items() if k not in ('num_class', 'objective', 'eval_metric',
@@ -383,7 +462,7 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
     print(f"[{feature_set_name}] 学習用内 {len(split['cv'])}分割CV: "
           f"Macro F1={cv_macro_f1:.4f}, 採用={best_name}, 木の本数={selected_rounds}")
 
-    scaler = StandardScaler().fit(x_train_raw)
+    scaler = _scaler(algorithm, x_train_raw)
     X_train = scaler.transform(x_train_raw)
     X_test = scaler.transform(x_test_raw)
     X_bal, y_bal, weight = balance_training(X_train, y_train, cfg['balance'], seed)
@@ -425,6 +504,7 @@ def train_classifier(dnf, feature_columns, algorithm, split, feature_set_name='m
         'classification_mode': cfg['classification_mode'],
         'sample_groups': cfg['sample_groups'] if cfg['classification_mode'] == 'group' else {},
         'split_info': split['info'],
+        'dtw_features': use_dtw,
     }
     source = dnf.iloc[idx_test].get('original_sample', dnf.iloc[idx_test]['sample']).astype(str).to_numpy()
     result['source_sample_scores'] = pd.DataFrame({

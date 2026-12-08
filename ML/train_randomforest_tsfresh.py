@@ -22,10 +22,12 @@ N_JOBS = 4
 CHUNKSIZE = 10
 
 
-def train_rf_classifier(dnf, feature_columns, feature_set_name='model', n_jobs=N_JOBS, split=None):
+def train_rf_classifier(dnf, feature_columns, feature_set_name='model', n_jobs=N_JOBS, split=None,
+                        dtw_features=None):
     split = split or training_core.make_split(dnf)
     return training_core.train_classifier(dnf, feature_columns, ALGORITHM, split,
-                                          feature_set_name=feature_set_name, n_jobs=n_jobs)
+                                          feature_set_name=feature_set_name, n_jobs=n_jobs,
+                                          dtw_features=dtw_features)
 
 
 @versioned_training(FEATURE_SET)
@@ -39,6 +41,8 @@ def run_analysis(smns, progress_callback=None):
         smns, data_root=paths.feature_dir(FEATURE_SET), fc_parameters=FC_PARAMETERS,
         cache_dir=paths.cache_dir(FEATURE_SET), n_jobs=N_JOBS, chunksize=CHUNKSIZE,
         progress_callback=lambda current, total, message: report(current / max(total, 1), message))
+    from common.dtw import attach_waveforms
+    dnf = attach_waveforms(dnf, smns, paths.feature_dir(FEATURE_SET), FEATURE_SET)  # DTW距離を足す設定のときだけ
     meta_columns, tsfresh_columns = select_feature_groups(
         RMC_FEATURES, tsfresh_columns, training_core.current_settings()['selected_features'])
     dnf = training_core.prepare_dataset(dnf)

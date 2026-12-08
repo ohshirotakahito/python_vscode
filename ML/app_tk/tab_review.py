@@ -8,7 +8,7 @@ from matplotlib.figure import Figure
 from matplotlib.widgets import SpanSelector
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
-from group_dialog import open_group_dialog
+from group_dialog import open_group_delete_dialog, open_group_dialog
 from inspection_versions import InspectionVersions
 from common.feature_store import list_versions, resolve_version
 from lib.catalog import list_available_samples
@@ -118,6 +118,9 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.group_button = ttk.Button(plot_bar, text='選んだファイルで新しいグループを作成',
                                        command=lambda: open_group_dialog(self))
         self.group_button.pack(side='right', padx=6)
+        self.group_delete_button = ttk.Button(plot_bar, text='グループを削除',
+                                              command=lambda: open_group_delete_dialog(self))
+        self.group_delete_button.pack(side='right')
         hist_bar = ttk.Frame(right)
         hist_bar.pack(fill='x', pady=4)
         self.plot_mode = tk.StringVar(value='全イベントのヒストグラム')
@@ -217,6 +220,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         runner.add_busy_listener(lambda busy: self.load_button.configure(state='disabled' if busy else 'normal'))
         runner.add_busy_listener(lambda busy: self.train_button.configure(state='disabled' if busy else 'normal'))
         runner.add_busy_listener(lambda busy: self.group_button.configure(state='disabled' if busy else 'normal'))
+        runner.add_busy_listener(lambda busy: self.group_delete_button.configure(state='disabled' if busy else 'normal'))
         self.refresh_samples()
 
     def refresh_samples(self):
@@ -414,12 +418,21 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.table_window = tk.Toplevel(self)
         self.table_window.title('抽出ファイル精査：統計表（青：選択 / 灰：対象外）')
         self.table_window.geometry('1200x650')
+        bar = ttk.Frame(self.table_window)
+        bar.pack(fill='x', padx=6, pady=(6, 0))
         views = ttk.Notebook(self.table_window)
         views.pack(fill='both', expand=True)
         self.file_table = DataTable(views)
         self.stat_table = DataTable(views)
         views.add(self.file_table, text='全ファイルの統計・選択状態')
         views.add(self.stat_table, text='全体との統計比較')
+
+        def export_current():
+            if views.index('current') == 0:
+                self._export(self._display_files(), parent=self.table_window, name='file_statistics.csv')
+            else:
+                self._export(self.result, parent=self.table_window, name='statistics_comparison.csv')
+        ttk.Button(bar, text='表示中の表をCSVで保存', command=export_current).pack(side='right')
         self.file_table.tree.tag_configure('included', background=SELECTED, foreground=TEXT)
         self.file_table.tree.tag_configure('excluded', background=SURFACE, foreground=MUTED)
         self._update_tables()
@@ -775,10 +788,12 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         state = '選択' if row.name in self.filtered.index else '対象外'
         self.point_info.configure(text=f'{state} | {row["sample_name"]} | sample={row["sample"]} | ex_id={row["ex_id"]} | {self.metric.get()}={row[self.metric.get()]:g}')
 
-    def _export(self, frame):
+    def _export(self, frame, parent=None, name=''):
         if frame.empty:
+            messagebox.showinfo('CSV保存', '保存する行がありません。', parent=parent)
             return
-        path = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV', '*.csv')])
+        path = filedialog.asksaveasfilename(defaultextension='.csv', filetypes=[('CSV', '*.csv')],
+                                            parent=parent, initialfile=name)
         if path:
             try:
                 frame.to_csv(path, index=False, encoding='utf-8-sig')

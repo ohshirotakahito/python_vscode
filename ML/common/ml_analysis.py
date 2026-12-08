@@ -1123,6 +1123,13 @@ def compare_feature_sets(dnf, meta_feature_cols, tsfresh_feature_cols, train_fn,
     feature_sets = OrderedDict((name, cols) for name, cols in feature_sets.items() if cols)
     if not feature_sets:
         raise ValueError('学習に使える特徴量がありません。特徴量の選択・自動選択設定を確認してください。')
+    # DTW距離を足す設定なら「既存+tsfresh+DTW距離」も同じ分割で学習し、主な結果にする
+    # （DTW距離なしの3セットと並べて、DTWの上乗せ効果を比べられるようにする）
+    from common.dtw import distance_features_requested
+    with_dtw = distance_features_requested()
+    dtw_name = f'{combined_name}+DTW距離'
+    if with_dtw:
+        feature_sets[dtw_name] = list(meta_feature_cols) + list(tsfresh_feature_cols)
 
     results = {}
     rows = []
@@ -1130,12 +1137,15 @@ def compare_feature_sets(dnf, meta_feature_cols, tsfresh_feature_cols, train_fn,
     for name, cols in feature_sets.items():
         print(f"\n===== Step1: 特徴量セット『{name}』（{len(cols)}列）で学習 =====")
         kwargs = {'feature_set_name': name}
+        if with_dtw:
+            kwargs['dtw_features'] = name == dtw_name
         if n_jobs is not None:
             kwargs['n_jobs'] = n_jobs
         result = train_fn(dnf, cols, **kwargs)
         results[name] = result
 
-        row = {'feature_set': name, 'n_features': len(cols), 'macro_f1': result['macro_f1']}
+        row = {'feature_set': name, 'n_features': len(result.get('feature_columns', cols)),
+               'macro_f1': result['macro_f1']}
         row.update({f'f1_{cls}': score for cls, score in result['per_class_f1'].items()})
         rows.append(row)
 
@@ -1183,7 +1193,9 @@ def compare_feature_sets(dnf, meta_feature_cols, tsfresh_feature_cols, train_fn,
         plt.show()
         plt.close(fig)
 
-    feature_set_names = {'meta': meta_name, 'tsfresh': tsfresh_name, 'combined': combined_name}
+    feature_set_names = {'meta': meta_name, 'tsfresh': tsfresh_name,
+                         'combined': dtw_name if with_dtw else combined_name,
+                         'combined_without_dtw': combined_name}
     return results, comparison_df, feature_set_names
 
 

@@ -95,6 +95,7 @@ class VersionDialogTests(unittest.TestCase):
                               'Legacy': [{'run_id': 'legacy', 'ex': None}]},
             feature_versions={'Glu': 'b'}, _set_file_filters=Mock(),
             version_summary=Mock(), samples=Mock(), source_hint=Mock())
+        tab._apply_sources = lambda *a: tab_train.TrainTab._apply_sources(tab, *a)
         tab.experiment_combo.current.return_value = 1
         tab_train.TrainTab._filter_samples(tab)
         self.assertEqual(tab.experiment.get(), 'A')
@@ -104,6 +105,37 @@ class VersionDialogTests(unittest.TestCase):
         tab.experiment_combo.current.return_value = 0
         tab_train.TrainTab._filter_samples(tab)
         tab.samples.set_items.assert_called_with(['Glu', 'Lys', 'Legacy'])
+
+    def test_multiple_sources_list_samples_from_every_chosen_experiment(self):
+        tab = SimpleNamespace(experiment=Variable(''), experiment_combo=Mock(),
+            _experiments=['Kumamoto', 'Kumamoto_N', 'Other'], _sample_names=['CA01', 'KSN1', 'Glu'],
+            _source_versions={'CA01': [{'run_id': 'c', 'ex': 'Kumamoto_N'}],
+                              'KSN1': [{'run_id': 'k', 'ex': 'Kumamoto'}],
+                              'Glu': [{'run_id': 'g', 'ex': 'Other'}]},
+            feature_versions={'KSN1': 'k', 'Glu': 'g'}, _set_file_filters=Mock(),
+            version_summary=Mock(), samples=Mock(), source_hint=Mock(),
+            _ask_experiments=Mock(return_value=['Kumamoto_N', 'Kumamoto']))
+        tab._apply_sources = lambda *a: tab_train.TrainTab._apply_sources(tab, *a)
+        tab.experiment_combo.current.return_value = 4  # 「複数の実験フォルダを選ぶ…」
+        tab_train.TrainTab._filter_samples(tab)
+        self.assertEqual(tab.experiments, ['Kumamoto', 'Kumamoto_N'])
+        tab.samples.set_items.assert_called_once_with(['CA01', 'KSN1'])
+        self.assertEqual(tab.feature_versions, {'KSN1': 'k'})
+        tab.experiment_combo.set.assert_called_once_with('2件：Kumamoto + Kumamoto_N')
+        self.assertIn('Kumamoto 1・Kumamoto_N 1', tab.source_hint.configure.call_args.kwargs['text'])
+        # キャンセルしたら選択はそのまま
+        tab._ask_experiments.return_value = None
+        tab_train.TrainTab._filter_samples(tab)
+        self.assertEqual(tab.experiments, ['Kumamoto', 'Kumamoto_N'])
+
+    def test_multiple_sources_resolve_newest_version_among_chosen_experiments(self):
+        versions = [{'run_id': 'new', 'ex': 'Other'}, {'run_id': 'mid', 'ex': 'Kumamoto_N'},
+                    {'run_id': 'old', 'ex': 'Kumamoto'}]
+        with patch.object(tab_train, 'list_versions', return_value=versions):
+            self.assertEqual(tab_train.resolve_source('rmc', 'X', None, ['Kumamoto', 'Kumamoto_N'])['run_id'], 'mid')
+            self.assertEqual(tab_train.resolve_source('rmc', 'X', 'old', ['Kumamoto', 'Kumamoto_N'])['run_id'], 'old')
+            with self.assertRaises(FileNotFoundError):
+                tab_train.resolve_source('rmc', 'X', 'new', ['Kumamoto', 'Kumamoto_N'])
 
     def test_registered_combination_requires_versions_from_selected_source(self):
         tab = self.tab([], ('Glu, Lys',))

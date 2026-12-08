@@ -36,6 +36,10 @@ def save_model(run_dir, result, algorithm, feature_set, smns, fc_parameters_mode
              解析が途中で止まっても比較できるよう、run_manifest.json とは別にここへ残す。
     """
     run_dir = Path(run_dir)
+    if result.get('dtw_features'):
+        # DTW距離の列は代表波形が無いと予測時に作れないため、まだ保存しない（混合予測は未対応）
+        print('DTW距離を特徴量に使った学習器は保存しません（混合予測には未対応）。')
+        return None
     if algorithm == 'xgboost':
         result['booster'].save_model(str(run_dir / MODEL_FILES[algorithm]))
     elif algorithm == 'lightgbm':

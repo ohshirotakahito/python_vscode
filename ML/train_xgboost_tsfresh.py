@@ -223,7 +223,8 @@ dp.FILTERS = FILTERS
 # 学習・評価
 # ============================================================
 
-def train_xgb_classifier(dnf, feature_columns, feature_set_name="model", n_jobs=N_JOBS, split=None):
+def train_xgb_classifier(dnf, feature_columns, feature_set_name="model", n_jobs=N_JOBS, split=None,
+                         dtw_features=None):
     """イベント単位の分割・CV・（任意）ハイパーパラメータ探索で学習する（common/training_core.py）。
 
     split は run_analysis() で1回だけ作った分割（全特徴量セットで共通）。未指定ならここで作る。
@@ -231,7 +232,8 @@ def train_xgb_classifier(dnf, feature_columns, feature_set_name="model", n_jobs=
     from common import training_core
     split = split or training_core.make_split(dnf)
     return training_core.train_classifier(dnf, feature_columns, 'xgboost', split,
-                                          feature_set_name=feature_set_name, n_jobs=n_jobs)
+                                          feature_set_name=feature_set_name, n_jobs=n_jobs,
+                                          dtw_features=dtw_features)
 
 
 # ============================================================
@@ -303,6 +305,8 @@ def run_analysis(smns, progress_callback=None):
         n_jobs=N_JOBS, chunksize=CHUNKSIZE,
         progress_callback=lambda current, total, message: _report(current / max(total, 1), message),
     )
+    from common.dtw import attach_waveforms
+    dnf = attach_waveforms(dnf, smns, data_root, FEATURE_SET)  # DTW距離を足す設定のときだけ
 
     # 学習用/テスト用はイベント単位で1回だけ決め、全特徴量セットで共通に使う
     from common import training_core

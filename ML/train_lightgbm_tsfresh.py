@@ -316,7 +316,8 @@ dp.FILTERS = FILTERS
 # train_lgbm_classifier として拡張。learn_dataset は後方互換用ラッパー。
 # ============================================================
 
-def train_lgbm_classifier(dnf, feature_columns, feature_set_name="model", n_jobs=N_JOBS, split=None):
+def train_lgbm_classifier(dnf, feature_columns, feature_set_name="model", n_jobs=N_JOBS, split=None,
+                          dtw_features=None):
     """イベント単位の分割・CV・（任意）ハイパーパラメータ探索で学習する（common/training_core.py）。
 
     XGBoost版と同じ分割・クラスの偏りへの対処・探索方法を使う。
@@ -325,7 +326,8 @@ def train_lgbm_classifier(dnf, feature_columns, feature_set_name="model", n_jobs
     from common import training_core
     split = split or training_core.make_split(dnf)
     return training_core.train_classifier(dnf, feature_columns, 'lightgbm', split,
-                                          feature_set_name=feature_set_name, n_jobs=n_jobs)
+                                          feature_set_name=feature_set_name, n_jobs=n_jobs,
+                                          dtw_features=dtw_features)
 
 
 # ============================================================
@@ -371,6 +373,8 @@ def run_analysis(smns, progress_callback=None):
         smns, data_root=data_root, use_cache=True,
         n_jobs=N_JOBS, chunksize=CHUNKSIZE
     )
+    from common.dtw import attach_waveforms
+    dnf = attach_waveforms(dnf, smns, data_root, FEATURE_SET)  # DTW距離を足す設定のときだけ
 
     # 学習用/テスト用はイベント単位で1回だけ決め、全特徴量セットで共通に使う
     from common import training_core

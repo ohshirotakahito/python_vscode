@@ -63,3 +63,16 @@ def test_group_name_rules():
     for bad in ['', ' ', 'r 1', 'r/1', '_r1', 'あ']:
         with pytest.raises(ValueError):
             group_name('CLTNA', bad)
+
+
+def test_delete_only_groups(tmp_path):
+    from common.derived_samples import delete_group, list_groups
+    source = _source(tmp_path, 'rmc')
+    create_group('rmc', source, 'CLTNA_r1', [('f#2', 'e')], root=tmp_path)
+    assert [g['name'] for g in list_groups('rmc', root=tmp_path)] == ['CLTNA_r1']
+    with pytest.raises(ValueError):
+        delete_group('rmc', 'CLTNA', root=tmp_path)
+    delete_group('rmc', 'CLTNA_r1', root=tmp_path)
+    assert not (tmp_path / 'CLTNA_r1').exists()
+    assert (tmp_path / 'CLTNA').exists()
+    assert list_groups('rmc', root=tmp_path) == []

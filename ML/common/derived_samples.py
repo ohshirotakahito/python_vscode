@@ -130,3 +130,53 @@ def create_group(feature_set, source_version, name, files, *, rules=None, root=N
     _write(directory / MANIFEST, record)
     progress(1, 1, f'{name}: 作成完了（{count:,} イベント）')
     return {**record, 'directory': str(directory.resolve())}
+
+
+def _group_manifests(feature_set, name, root):
+    """Manifests under root/name; a folder counts as a group only if every one has derived_from."""
+    folder = root / _component(name)
+    records = []
+    for path in folder.glob(f'*/{MANIFEST}'):
+        try:
+            records.append(json.loads(path.read_text(encoding='utf-8')))
+        except (OSError, ValueError):
+            records.append({})
+    return folder, records
+
+
+def list_groups(feature_set, root=None):
+    """Groups made by create_group: [{'name', 'source', 'files', 'event_count', 'derived_at'}]."""
+    root = Path(root) if root is not None else paths.feature_dir(feature_set)
+    groups = []
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()) if root.exists() else []:
+        try:
+            _, records = _group_manifests(feature_set, folder.name, root)
+        except ValueError:
+            continue
+        if not records or not all(isinstance(r.get('derived_from'), dict) for r in records):
+            continue
+        latest = max(records, key=lambda r: str(r.get('derived_at', '')))
+        groups.append({'name': folder.name, 'source': latest['derived_from'].get('sample', ''),
+                       'files': len(latest['derived_from'].get('files', [])),
+                       'event_count': latest.get('event_count'), 'derived_at': latest.get('derived_at', ''),
+                       'status': latest.get('status', '')})
+    return groups
+
+
+def models_using(feature_set, name):
+    """Saved models trained with this sample (they can no longer be re-run once it is deleted)."""
+    from common.trained_models import list_models
+    return [m for m in list_models(feature_set) if name in (m.get('smns') or m.get('class_names') or [])]
+
+
+def delete_group(feature_set, name, root=None):
+    """Delete a group made by create_group. Ordinary extracted samples are refused."""
+    import shutil
+    root = Path(root) if root is not None else paths.feature_dir(feature_set)
+    folder, records = _group_manifests(feature_set, name, root)
+    if not folder.is_dir():
+        raise FileNotFoundError(f'{name} が見つかりません。')
+    stray = [p.name for p in folder.iterdir() if not (p.is_dir() and (p / MANIFEST).is_file())]
+    if not records or stray or not all(isinstance(r.get('derived_from'), dict) for r in records):
+        raise ValueError(f'{name} はこの画面で作ったグループではないため削除できません。')
+    shutil.rmtree(folder)
