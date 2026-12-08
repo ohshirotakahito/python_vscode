@@ -81,8 +81,12 @@ class RunResultView(ttk.Frame):
         self.open_button.configure(state="normal")
 
         report_path = self.run_dir / "classification_report.txt"
-        self._set_text(self.report, report_path.read_text(encoding="utf-8")
-                       if report_path.exists() else "（classification_report.txt がありません）")
+        report = (report_path.read_text(encoding="utf-8") if report_path.exists()
+                  else "（classification_report.txt がありません）")
+        shap_error_path = self.run_dir / "shap_error.txt"
+        if shap_error_path.exists():
+            report = shap_error_path.read_text(encoding="utf-8") + "\n\n" + report
+        self._set_text(self.report, report)
         comparison_path = self.run_dir / "step1_feature_set_comparison.csv"
         self.comparison.show(pd.read_csv(comparison_path) if comparison_path.exists() else None)
 

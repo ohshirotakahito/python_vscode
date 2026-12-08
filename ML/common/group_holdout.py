@@ -39,13 +39,47 @@ def requested():
     return training_core.current_settings()['split_mode'] == SPLIT_MODE
 
 
+def selection_jobs(n_jobs, parallel, n_columns, chunksize):
+    """総当たりの1回で tsfresh 特徴量選択に使うプロセス数（0＝プロセスを起動せず逐次）。
+
+    同時に学習する回それぞれがプロセスを起動するため、CPU並列数を同時実行数で割る。
+    さらに、列の塊（chunksize 列ずつ）の数より多く起動しても遊ぶだけなので、塊の数で抑える。
+    以前は各回が CPU並列数ぶん起動し（例：4並列 × 14 = 56プロセス）、メモリ不足で落ちていた。
+    """
+    budget = max(1, int(n_jobs) // max(1, int(parallel)))
+    chunks = max(1, -(-int(n_columns) // max(1, int(chunksize))))
+    jobs = min(budget, chunks)
+    return 0 if jobs <= 1 else jobs
+
+
+class TsfreshSelector:
+    """各回の学習用の行だけで tsfresh 特徴量を選ぶ（呼び出し：selector(train_rows) -> 選んだ列）。"""
+
+    def __init__(self, tsfresh_columns, n_jobs, chunksize):
+        self.columns, self.n_jobs, self.chunksize = list(tsfresh_columns), n_jobs, chunksize
+
+    def __call__(self, train_rows):
+        from common.data_pipeline import apply_tsfresh_feature_selection
+        return apply_tsfresh_feature_selection(train_rows, self.columns, n_jobs=self.n_jobs,
+                                               chunksize=self.chunksize)
+
+    def for_parallel(self, parallel):
+        """同時に parallel 回学習するときの、1回あたりのプロセス数に抑えた選択関数。"""
+        return TsfreshSelector(self.columns, selection_jobs(self.n_jobs, parallel, len(self.columns),
+                                                            self.chunksize), self.chunksize)
+
+
 def tsfresh_selector(tsfresh_columns, enabled, n_jobs, chunksize):
     """各回の学習用の行だけでtsfresh特徴量を選ぶ関数（選択しない設定なら None）。"""
     if not enabled or not tsfresh_columns:
         return None
-    from common.data_pipeline import apply_tsfresh_feature_selection
-    return lambda train_rows: apply_tsfresh_feature_selection(
-        train_rows, tsfresh_columns, n_jobs=n_jobs, chunksize=chunksize)
+    return TsfreshSelector(tsfresh_columns, n_jobs, chunksize)
+
+
+def limit_selector(select_tsfresh, parallel):
+    """選択関数が TsfreshSelector なら、同時実行数に合わせてプロセス数を抑える（それ以外はそのまま）。"""
+    limit = getattr(select_tsfresh, 'for_parallel', None)
+    return limit(parallel) if limit is not None else select_tsfresh
 
 
 def round_count(groups):
@@ -262,6 +296,7 @@ def run(dnf, meta_columns, tsfresh_columns, algorithm, feature_set, smns, select
     # 1回ずつのときは従来どおり（threads=None）。
     threads = None if parallel == 1 else max(1, (os.cpu_count() or 4) // parallel)
     mode = f'{parallel}並列' if parallel > 1 else '1回ずつ'
+    select_tsfresh = limit_selector(select_tsfresh, parallel)
     rounds_started = time.monotonic()
 
     def progress(offset, phase):
