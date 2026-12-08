@@ -1,0 +1,65 @@
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from common.derived_samples import create_group, group_name, next_suffix
+from common.feature_store import MANIFEST, fingerprint, list_versions, _artifacts
+from common.tdms_io import META_COLUMNS
+
+
+def _source(root, feature_set, sample='CLTNA'):
+    directory = root / sample / 'run1'
+    directory.mkdir(parents=True)
+    stem = f'{sample}_10k_Sample_ANAL'
+    names = ['f#1', 'f#1', 'f#2', 'f#3']
+    if feature_set == 'rmb':
+        rows = [[i, n, 'e', 0., sample, 0, 10. + i, 5, 0, 5, 1.] + [0.] * 12 for i, n in enumerate(names)]
+        np.save(directory / f'{stem}_rmb.npy', np.array(rows, dtype=object), allow_pickle=True)
+    else:
+        pd.DataFrame({'event_id': range(4), 'sample_name': names, 'ex_id': 'e', 'sample': sample,
+                      'signal': [10., 11., 12., 13.]}).to_parquet(directory / f'{stem}_meta.parquet', index=False)
+        pd.DataFrame({'id': [0, 0, 1, 2, 3], 'time': [0, 1, 0, 0, 0], 'value': 1.}).to_csv(
+            directory / f'{stem}_tsfresh_input.csv', index=False)
+    record = {'schema_version': 1, 'run_id': 'run1', 'sample': sample, 'feature_set': feature_set,
+              'extracted_at': '2026-12-01T00:00:00+09:00', 'ex': 'Takahagi', 'condition_id': 'c1',
+              'status': 'complete',
+              'outputs': [fingerprint(p) for p in _artifacts(directory, sample, feature_set)]}
+    (directory / MANIFEST).write_text(json.dumps(record), encoding='utf-8')
+    return list_versions(feature_set, sample, root=root)[0]
+
+
+@pytest.mark.parametrize('feature_set', ['rmc', 'rmb'])
+def test_group_keeps_only_chosen_files_and_is_listed(tmp_path, feature_set):
+    source = _source(tmp_path, feature_set)
+    record = create_group(feature_set, source, 'CLTNA_r1', [('f#1', 'e'), ('f#3', 'e')],
+                          rules=[('events', '>=', '2')], root=tmp_path)
+    assert record['event_count'] == 3
+    listed = list_versions(feature_set, 'CLTNA_r1', root=tmp_path, experiment='Takahagi')
+    assert [v['run_id'] for v in listed] == [record['run_id']]
+    assert listed[0]['derived_from']['files'] == [['f#1', 'e'], ['f#3', 'e']]
+    directory = Path(record['directory'])
+    if feature_set == 'rmc':
+        meta = pd.read_parquet(directory / 'CLTNA_r1_10k_Sample_ANAL_meta.parquet')
+        assert meta['event_id'].tolist() == [0, 1, 3]
+        assert set(meta['sample']) == {'CLTNA_r1'}
+        long = pd.read_csv(directory / 'CLTNA_r1_10k_Sample_ANAL_tsfresh_input.csv')
+        assert long['id'].tolist() == [0, 0, 1, 3]
+    else:
+        array = np.load(directory / 'CLTNA_r1_10k_Sample_ANAL_rmb.npy', allow_pickle=True)
+        assert array[:, META_COLUMNS.index('event_id')].tolist() == [0, 1, 3]
+    assert next_suffix(feature_set, 'CLTNA', root=tmp_path) == 'r2'
+    with pytest.raises(ValueError):
+        create_group(feature_set, source, 'CLTNA_r1', [('f#2', 'e')], root=tmp_path)
+
+
+def test_group_name_rules():
+    assert group_name('CLTNA', 'r1') == 'CLTNA_r1'
+    for bad in ['', ' ', 'r 1', 'r/1', '_r1', 'あ']:
+        with pytest.raises(ValueError):
+            group_name('CLTNA', bad)

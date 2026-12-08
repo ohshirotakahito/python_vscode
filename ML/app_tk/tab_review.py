@@ -8,6 +8,7 @@ from matplotlib.figure import Figure
 from matplotlib.widgets import SpanSelector
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
+from group_dialog import open_group_dialog
 from inspection_versions import InspectionVersions
 from common.feature_store import list_versions, resolve_version
 from lib.catalog import list_available_samples
@@ -97,6 +98,9 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.rule_list.pack(fill='x')
         ttk.Button(filters, text='選択した条件を削除', command=self._remove_rule).pack(fill='x')
         ttk.Button(filters, text='絞り込みを解除', command=self._reset).pack(fill='x', pady=3)
+        self.group_button = ttk.Button(left, text='選んだファイルで新しいグループを作成',
+                                       command=lambda: open_group_dialog(self))
+        self.group_button.pack(fill='x', pady=(0, 3))
         self.train_button = ttk.Button(left, text='この条件で学習・評価へ', command=self._open_training)
         self.train_button.pack(fill='x', pady=(0, 6))
         self.progress = ProgressPanel(left, log_height=3)
@@ -211,6 +215,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         ttk.Button(bar, text='比較統計をCSV保存', command=lambda: self._export(self.result)).pack(side='left', padx=4)
         runner.add_busy_listener(lambda busy: self.load_button.configure(state='disabled' if busy else 'normal'))
         runner.add_busy_listener(lambda busy: self.train_button.configure(state='disabled' if busy else 'normal'))
+        runner.add_busy_listener(lambda busy: self.group_button.configure(state='disabled' if busy else 'normal'))
         self.refresh_samples()
 
     def refresh_samples(self):
@@ -638,7 +643,15 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             samples = list(dict.fromkeys(f['sample'] for f in files))
             columns = min(2, len(samples))
             rows = int(np.ceil(len(samples) / columns))
-            grid = self.figure.add_gridspec(rows, columns * 2, width_ratios=[3, 1.3] * columns)
+            # Per-file lines wrap into extra text columns when one column would overflow the panel height.
+            size = 7
+            header_lines = 1 + len(chosen_markers)
+            panel_height = self.figure.get_figheight() * 72 * .82 / rows
+            per_column = max(1, int((panel_height - header_lines * (size + 1) * 1.25) / (size * 1.2 + 2)))
+            text_columns = max(int(np.ceil(sum(f['sample'] == s for f in files) / per_column)) for s in samples)
+            text_columns = text_columns if chosen_markers else 1
+            grid = self.figure.add_gridspec(rows, columns * 2, width_ratios=[3, 1.3 * text_columns] * columns)
+            renderer = self.figure.canvas.get_renderer()
             cmap = colormaps['viridis']
             for index, sample in enumerate(samples):
                 ax = self.figure.add_subplot(grid[index // columns, (index % columns) * 2])
@@ -653,19 +666,29 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                     ax.stairs(item['counts'], edges, color=color, linewidth=1,
                               linestyle='--' if dashed else '-', alpha=.55 if dashed else .9)
                     values = draw_markers(ax, item['values'], color, .8, .55 if dashed else .85)
-                    lines.append((f"{item['label']}  {values}" if values else item['label'], color))
+                    lines.append((f"{item['label']}  {values} (n={item['n']:,})" if values
+                                  else f"{item['label']} (n={item['n']:,})", color))
                 everything = pooled(group)
                 overall = draw_markers(ax, everything, overall_color, 2.8, 1)
                 if chosen_markers:
-                    size = max(5, min(8, 260 / max(len(group), 1)))
-                    # Bold overall block first, then each file's thin line chained just below the previous one.
-                    previous = info.text(0, 1, f'Overall (n={len(everything):,})\n' + overall.replace('  ', '\n'),
-                                         transform=info.transAxes, va='top', fontsize=size + 1,
-                                         fontweight='bold', color=overall_color)
-                    for line, color in lines:
+                    # Bold overall block first, then each file's thin line chained just below the previous
+                    # one; after ``per_column`` lines a new column starts right of the widest line so far.
+                    header = info.text(0, 1, f'Overall (n={len(everything):,})\n' + overall.replace('  ', '\n'),
+                                       transform=info.transAxes, va='top', fontsize=size + 1,
+                                       fontweight='bold', color=overall_color)
+                    previous, column = header, []
+                    for number, (line, color) in enumerate(lines):
+                        if number and number % per_column == 0:
+                            widest = max(column, key=lambda t: t.get_window_extent(renderer).width)
+                            previous = info.annotate(line, xy=(1, 1), xycoords=(widest, column[0]),
+                                                     xytext=(8, 0), textcoords='offset points', va='top',
+                                                     fontsize=size, color=color)
+                            column = [previous]
+                            continue
                         previous = info.annotate(line, xy=(0, 0), xycoords=previous, xytext=(0, -2),
                                                  textcoords='offset points', va='top', fontsize=size,
                                                  fontweight='normal', color=color)
+                        column.append(previous)
                 ax.set_title(f'Sample {sample}: {len(group)} files')
                 ax.set_xlim(edges[0], edges[-1])
                 ax.set_xlabel(feature)
