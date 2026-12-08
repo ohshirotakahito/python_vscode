@@ -181,7 +181,7 @@ def sample_summary(samples):
 
 
 @versioned_training(FEATURE_SET)
-def run_analysis(smns, progress_callback=None):
+def run_analysis(smns, progress_callback=None, on_run_created=None):
     from common.eval_viz import conmtx
     started = time.monotonic()
     cfg = training_core.current_settings()
@@ -206,6 +206,8 @@ def run_analysis(smns, progress_callback=None):
 
     report(2, 'Attention MIL の結果を保存中…')
     directory, timestamp = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
+    if on_run_created is not None:
+        on_run_created(directory)
     rounds, samples = pd.DataFrame(round_rows), pd.DataFrame(sample_rows)
     class_names = sorted(cfg['sample_groups'])
     bags = bags.assign(truth_group=lambda f: [class_names[i] for i in f['truth']],

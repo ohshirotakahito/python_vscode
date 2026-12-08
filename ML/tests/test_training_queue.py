@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import threading
 from types import SimpleNamespace
 import unittest
@@ -73,6 +74,23 @@ class TrainingQueueTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(len(errors), 1)
         self.assertEqual([job['state'] for job in queue.rows()], ['失敗', '完了'])
+
+    def test_keeps_report_when_later_analysis_fails(self):
+        queue = TrainingQueue()
+        queue.add(settings())
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+
+            def run(samples, on_run_created, **kwargs):
+                on_run_created(directory)
+                (directory / 'classification_report.txt').write_text('report', encoding='utf-8')
+                raise MemoryError()
+
+            with patch.object(queue_module, 'load_pipeline', return_value=SimpleNamespace(run_analysis=run)):
+                results, errors, _ = execute(queue, Mock(), threading.Event())
+        self.assertEqual(results, [(['first', 'reference'], directory)])
+        self.assertIsInstance(errors[0][1], MemoryError)
+        self.assertEqual(queue.rows()[0]['state'], '一部失敗')
 
     def test_each_tsfresh_set_applies_its_own_mode_and_selection_flag(self):
         queue, observed = TrainingQueue(), []

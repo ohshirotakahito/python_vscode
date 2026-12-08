@@ -26,7 +26,7 @@ def _quant_settings():
 
 
 @versioned_training(FEATURE_SET)
-def run_analysis(smns, progress_callback=None):
+def run_analysis(smns, progress_callback=None, on_run_created=None):
     started = time.monotonic()
     settings = _quant_settings()
 
@@ -56,6 +56,8 @@ def run_analysis(smns, progress_callback=None):
                                  progress_callback=progress_callback, n_jobs=N_JOBS, config=config)
     split = training_core.make_split(dnf)
     directory, timestamp = paths.new_run(FEATURE_SET, ALGORITHM, smns=smns, run_type='train')
+    if on_run_created is not None:
+        on_run_created(directory)
     report(2, f"QUANT + ExtraTrees（{settings['n_estimators']}本）を交差検証・評価中…")
     main = training_core.train_classifier(dnf, columns, ALGORITHM, split,
                                           feature_set_name=f'{FEATURE_SET}波形 + QUANT', n_jobs=N_JOBS)
