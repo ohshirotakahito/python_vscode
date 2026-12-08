@@ -248,6 +248,10 @@ class CopyTest(unittest.TestCase):
             jobs = core.plan_batch([specs[0], second_destination])
             self.assertEqual(jobs[1][1].numbers['10k'], [1])
             self.assertEqual(core.execute_batch([jobs[1]], lambda s: None)[0][3], '完了')
+            # a source moved away after listing names the set and the missing folder
+            moved = dict(specs[1], sources=[root/'moved_away'])
+            with self.assertRaisesRegex(ValueError, r'セット 2: コピー元の測定フォルダが見つかりません: .*moved_away'):
+                core.plan_batch([specs[0], moved])
 
     def test_raw_files_are_not_hashed(self):
         with tempfile.TemporaryDirectory() as directory:

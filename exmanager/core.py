@@ -296,8 +296,12 @@ def plan(source, target, sample, kind, progress=None, verify=False, reserved=Non
     source, target = Path(source), Path(target)
     if kind not in ('Sample', 'Blank') or sample != target.name:
         raise ValueError('保存先サンプル・区分が不正です')
-    if not source.is_dir() or not target.is_dir():
-        raise ValueError('コピー元と保存先サンプルフォルダが必要です')
+    if not source.is_dir():
+        raise ValueError(f'コピー元の測定フォルダが見つかりません: {source}\n'
+                         'Recent_Data から Archived_Data へ移された可能性があります。'
+                         '「① コピー元一覧を更新」で一覧を取り直し、このセットを削除して登録し直してください。')
+    if not target.is_dir():
+        raise ValueError(f'保存先サンプルフォルダが見つかりません: {target}')
     if source.resolve() == target.resolve() or source.resolve() in target.resolve().parents or target.resolve() in source.resolve().parents:
         raise ValueError('コピー元と保存先が重なっています')
     items, warnings, numbers = [], destination_warnings(target, kind), {}
@@ -619,7 +623,10 @@ def plan_batch(sets, progress=None):
             callback = None
             if progress:
                 callback = lambda phase, n, total, detail: progress(f'セット {set_no}/{len(sets)} 予定作成', n, total, detail)
-            p = plan(source, spec['target'], Path(spec['target']).name, spec['context']['kind'], progress=callback, reserved=reserved)
+            try:
+                p = plan(source, spec['target'], Path(spec['target']).name, spec['context']['kind'], progress=callback, reserved=reserved)
+            except ValueError as exc:
+                raise ValueError(f'セット {set_no}: {exc}') from exc
             for item in p.items:
                 reserved[item.destination] = item.source
             jobs.append((set_no, p, spec))
