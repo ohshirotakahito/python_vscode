@@ -84,7 +84,12 @@ LOAD_WORKERS = 2   # TDMS 読込中の一時データが同時に積み上がる
 # 1回にまとめて渡す件数。キャッシュから読む時は1件が数ミリ秒なので、区切りごとの待ち（画面の確認間隔）を減らす
 LOAD_BATCH = 32
 CACHE_FREE_RESERVE = 5 * 1024**3
-WINDOWS_MEMORY_RESERVE = 4 * 1024**3
+WINDOWS_MEMORY_RESERVE = 2 * 1024**3
+
+
+def load_workers():
+    available = available_windows_memory()
+    return 1 if available is not None and available < 4 * 1024**3 else LOAD_WORKERS
 
 
 def windows_memory():
@@ -249,14 +254,14 @@ class LoadPanel(ttk.Frame):
 
         actions = ttk.Frame(upper)
         actions.pack(fill='x', pady=(6, 0))
-        ttk.Button(actions, text='選択を予定に追加', command=self.add_pending).pack(side='left')
+        ttk.Button(actions, text='② 選択を予定に追加 →', command=self.add_pending).pack(side='left')
         ttk.Button(actions, text='同じ配列グループを選択', command=self.select_sequence_group).pack(side='left', padx=(10, 0))
         ttk.Button(actions, text='同じ実験の全サンプルから選択',
                    command=self.select_across_samples).pack(side='left', padx=(6, 0))
         ttk.Button(actions, text='別のサンプルから選択…',
                    command=self.select_other_samples).pack(side='left', padx=(6, 0))
         self.keep_below(self.candidates, actions, hint)
-        planned = ttk.Labelframe(top_panes, text='② 読み込み予定', padding=6)
+        planned = ttk.Labelframe(top_panes, text='③ 読み込み予定を確認して「予定を読み込む」を押す', padding=6)
         top_panes.add(planned, weight=2)
         self.planned = self.make_tree(planned, ('group', 'name', 'tdms'), CANDIDATE_TITLES[:3],
                                       show='headings', widths=dict(group=130, name=300, tdms=65))
@@ -264,7 +269,7 @@ class LoadPanel(ttk.Frame):
         self.planned.column('name', stretch=True)
         controls = ttk.Frame(planned)
         controls.pack(fill='x', pady=(6, 0))
-        self.load_button = ttk.Button(controls, text='予定を読み込む', style='Execute.TButton',
+        self.load_button = ttk.Button(controls, text='③ 予定を読み込む', style='Execute.TButton',
                                       command=self.start_load, state='disabled')
         self.load_button.pack(side='left')
         self.cancel_button = ttk.Button(controls, text='中止', command=self.cancel_flag.set, state='disabled')
@@ -286,7 +291,7 @@ class LoadPanel(ttk.Frame):
         self.keep_below(self.planned, progress_row, edit_row, controls)
 
         # 下段: 読み込み済み
-        lower = ttk.Labelframe(panes, text='③ 読み込み済みデータ', padding=6)
+        lower = ttk.Labelframe(panes, text='④ 読み込み済みデータを確認 → 上の「アセンブリ」タブでサンプルを選択', padding=6)
         panes.add(lower, weight=1)
         self.loaded = self.make_tree(lower, LOADED_COLUMNS, LOADED_TITLES, show='headings',
                                      widths=dict(group=150, experiment=170, sample=110, target=200, files=90,
@@ -381,6 +386,7 @@ class LoadPanel(ttk.Frame):
         except Exception as exc:
             messagebox.showerror('DBを読めません', f'{src.DEFAULT_DB}\n{exc}', parent=self)
             return
+        self.cache_index = src.CacheIndex()   # キャッシュ列: 一覧ファイルを1件ずつ開かずに表示する
         self.set_source(entries)
 
     def choose_pilot(self):
@@ -489,7 +495,7 @@ class LoadPanel(ttk.Frame):
     def candidate_row(self, entry):
         """(values, tags)。キャッシュ済みの target は色を付ける"""
         occ = entry.occurrence(self.choice[entry.key])
-        info = src.cache_info(entry, occ)
+        info = src.cache_info(entry, occ, index=getattr(self, 'cache_index', None))
         others = ', '.join(f'{o.group}({fmt_count(o.tdms)})' for o in entry.occurrences if o is not occ)
         if info is None:
             cache_text, tags = '未', ()
@@ -688,6 +694,7 @@ class LoadPanel(ttk.Frame):
         if not keys:
             messagebox.showinfo('読み込み予定', '上の一覧からサンプルまたは target を選んでください。', parent=self)
             return
+        before = len(self.pending_jobs)
         for key in keys:
             entry = self.entries[key]
             occurrence = entry.occurrence(self.choice[key])
@@ -695,6 +702,10 @@ class LoadPanel(ttk.Frame):
             if ident not in self.batch_jobs:
                 self.enqueue(ident, entry, occurrence)
         self.update_pending_count()
+        if self.worker is None:
+            added = len(self.pending_jobs) - before
+            note = f'{added}件追加しました' if added else 'すでに予定に入っています'
+            self.status.set(f'{note}。次は「③ 予定を読み込む」を押してください。')
 
     def enqueue(self, ident, entry, occurrence, index='end'):
         if ident not in self.pending_jobs:
@@ -828,7 +839,8 @@ class LoadPanel(ttk.Frame):
 
     def start_batch(self):
         if self.memory_pause.is_set() or (self.pending_jobs and not self.cancel_flag.is_set() and windows_memory_low()):
-            self.load_pause = 'Windowsの利用可能メモリが4 GiB未満のため停止しました。空きメモリを確保して再開できます。'
+            self.memory_pause.set()
+            self.load_pause = '空きメモリが2 GiBを下回ったため停止しました。'
         if self.pending_jobs and not self.cancel_flag.is_set() and not self.load_pause:
             if not self._load_offline:
                 cache_volume = src.CACHE_DIR if src.CACHE_DIR.exists() else src.CACHE_DIR.parent
@@ -840,12 +852,13 @@ class LoadPanel(ttk.Frame):
         if self.cancel_flag.is_set() or self.load_pause or not self.pending_jobs:
             self.finish(self._errors)
             return
-        ids = self.planned.get_children()[:LOAD_BATCH]
+        workers = load_workers()
+        ids = self.planned.get_children()[:1 if workers == 1 else LOAD_BATCH]
         self.batch_jobs = {ident: self.pending_jobs[ident] for ident in ids}
         self._batch_start = self._load_done
         self.worker = threading.Thread(target=self.run_jobs,
                                        args=(list(self.batch_jobs.values()), self._load_offline, self.memory_pause,
-                                             self.precount_plan()),
+                                             self.precount_plan(), workers),
                                        daemon=True)
         self.remove_pending(ids)
         self.status.set(self.progress_text())
@@ -860,7 +873,7 @@ class LoadPanel(ttk.Frame):
             min_q = 0.0
         return min_q, self.site_positions
 
-    def run_jobs(self, jobs, offline, memory_pause=None, precount=None):
+    def run_jobs(self, jobs, offline, memory_pause=None, precount=None, workers=LOAD_WORKERS):
         """ワーカースレッド: target を LOAD_WORKERS 件ずつ同時に読む（Tk には queue 経由でだけ触れる）。
 
         1件ごとにサーバーへファイル一覧を問い合わせる待ち時間を重ねて短くする。
@@ -893,11 +906,11 @@ class LoadPanel(ttk.Frame):
                     pass
             return result
 
-        with ThreadPoolExecutor(max_workers=LOAD_WORKERS) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             pending = deque()
             todo = iter(enumerate(jobs))
             while True:
-                while len(pending) < LOAD_WORKERS * 2 and not self.cancel_flag.is_set():
+                while len(pending) < workers * 2 and not self.cancel_flag.is_set():
                     item = next(todo, None)
                     if item is None:
                         break
@@ -942,6 +955,8 @@ class LoadPanel(ttk.Frame):
             self.app.add_datasets(results)
             self.update_pending_count()
             for result in results:
+                if getattr(self, 'cache_index', None) is not None:
+                    self.cache_index.refresh(result.entry, result.occurrence)   # 書き換わった一覧ファイル
                 self.update_candidate(result.entry.key)
         if done:
             dispatched = 0 if self.memory_pause.is_set() else self._load_done - self._batch_start
@@ -976,6 +991,15 @@ class LoadPanel(ttk.Frame):
         self._load_detail = ''
         self.status.set(self.load_pause or (f'中止しました（{took}）' if self.cancel_flag.is_set()
                         else f'読み込み完了（{len(self.app.datasets):,} target 読込済み・所要 {took}）'))
+        if self.load_pause:
+            available = available_windows_memory()
+            hint = ''
+            if self.memory_pause.is_set():
+                if available is not None:
+                    hint = f'現在の空きメモリは {available / 1024**3:.2f} GiB です。\n'
+                hint += '不要なアプリを閉じて空きメモリを2 GiB以上にしてください。\n'
+            messagebox.showwarning('読み込みを一時停止しました', self.load_pause + '\n' + hint +
+                                   '予定は残っています。「③ 予定を読み込む」で再開できます。', parent=self)
         if errors:
             messagebox.showerror('読み込みエラー', '\n'.join(errors[:20]), parent=self)
 

@@ -232,7 +232,30 @@ def _finish_position_axis(ax, positions, preps=()):
     table = assigned_base_table(preps)
     bases = table.groupby(POSITION)['Assigned Base'].agg('/'.join).to_dict()
     ax.set_xticks(range(len(positions)))
-    ax.set_xticklabels([f'{p}\n{bases.get(p, "—")}' if bases else str(p) for p in positions])
+    labels = [f'{p}\n{bases.get(p, "—")}' if bases else str(p) for p in positions]
+    if len(positions) > 40:
+        # リサイズやPNG保存時にも、同じ段の番号が重ならない間隔を確保する。
+        ax.tick_params(axis='x', labelsize=8)
+        digits = max(len(str(p)) for p in positions)
+        base_chars = max(map(len, bases.values()), default=0)
+
+        def position_label(x, index):
+            i = int(x)
+            pitch = ax.get_window_extent().width * 72 / ax.figure.dpi / (len(positions) + 0.2)
+            rows = min(8, int(np.ceil((digits * 5.5 + 2) / max(pitch, 1))))
+            base_rows = min(8, int(np.ceil(base_chars * 6 / max(pitch, 1))))
+            if rows == 1 and base_rows <= 1:
+                return labels[i]
+            p = positions[i]
+            base = ''
+            if bases:
+                offset = i % base_rows
+                base = '\n' * offset + bases.get(p, '—') + '\n' * (base_rows - offset)
+            return base + '\n' * (i % rows) + str(p)
+
+        ax.xaxis.set_major_formatter(position_label)
+    else:
+        ax.set_xticklabels(labels)
     ax.set_xlabel(f'{POSITION_LABEL} / Assigned Base' if bases else POSITION_LABEL)
     ax.set_xlim(-0.6, len(positions) - 0.4)
     ax.grid(axis='y', alpha=0.3)
