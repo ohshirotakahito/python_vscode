@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from common.feature_store import resolve_version
-from common.tdms_io import META_COLUMNS
+from common.tdms_io import META_COLUMNS, SAMPLE_RATE_HZ
 
 KEYS = ['sample', 'sample_name', 'ex_id', 'run_id']
 STATS = ['count', 'mean', 'std', 'min', '25%', '50%', '75%', 'max']
@@ -66,10 +66,26 @@ def numeric_features(events):
             if c not in ['event_id', 'peak_pos', 'start', 'end']]
 
 
-def file_statistics(events):
+def region_numbers(starts, seconds):
+    """One-based bins from file zero. Event positions are sample offsets."""
+    if not isinstance(seconds, int) or seconds <= 0:
+        raise ValueError('区間幅は1以上の整数（秒）で指定してください。')
+    points = pd.to_numeric(pd.Series(starts), errors='coerce').to_numpy(dtype=float)
+    if not np.isfinite(points).all() or (points < 0).any():
+        raise ValueError('開始位置が不明なイベントがあるため分割できません。')
+    return np.floor(points / SAMPLE_RATE_HZ / seconds).astype('int64') + 1
+
+
+def file_statistics(events, region_seconds=None):
     if events.empty:
         return pd.DataFrame()
-    groups = events.groupby(KEYS, sort=True, dropna=False)
+    keys = KEYS.copy()
+    if region_seconds is not None:
+        if 'start' not in events:
+            raise ValueError('開始位置のないデータは分割できません。')
+        keys.append(pd.Series(region_numbers(events['start'], region_seconds),
+                              index=events.index, name='region'))
+    groups = events.groupby(keys, sort=True, dropna=False)
     result = groups.size().rename('events').to_frame()
     for column in ['experiment', 'condition_id', 'extracted_at']:
         result[column] = groups[column].first()

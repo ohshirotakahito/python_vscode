@@ -668,8 +668,98 @@ def load_target(entry: TargetEntry, occurrence: Occurrence, offline=False, cache
     return _attach_cache(result, data_path, data)
 
 
-def cache_info(entry: TargetEntry, occurrence: Occurrence, cache_dir=None) -> tuple[int, bool] | None:
-    """(キャッシュ済みファイル数, 現行形式か)。未キャッシュなら None。サーバーにはアクセスしない。"""
+CACHE_INDEX_NAME = '.meta_index.json'
+
+
+def _read_meta_info(meta_path):
+    """(ファイル数, 現行形式か)。読めなければ None"""
+    try:
+        meta = json.loads(Path(meta_path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return len(meta.get('files', {})), meta.get('version', 1) == CACHE_VERSION
+
+
+class CacheIndex:
+    """cache/ の一覧ファイル（*.json）の (ファイル数, 現行形式か) をまとめて持つ。
+
+    一覧の表示で target ごとに一覧ファイルを開くと数万件で数十秒かかるので、cache/ をフォルダ単位で
+    1回なめ（Windows では更新日時・サイズも一覧と一緒に返る）、前回から日時・サイズの変わった一覧ファイル
+    だけ読み直し、結果を cache/.meta_index.json に残す。テスト用共有（.pilot）の分は含めない。"""
+
+    VERSION = 1
+
+    def __init__(self, cache_dir=None):
+        self.base = Path(cache_dir or CACHE_DIR)
+        self.items: dict[tuple, tuple[int, bool] | None] = {}
+        self.read_files = 0   # 今回読み直した一覧ファイルの数（確認用）
+        self._build()
+
+    @staticmethod
+    def key(group, experiment, sample, target):
+        return (_safe(group.replace('/', '_')).casefold(), _safe(experiment).casefold(),
+                _safe(sample).casefold(), _safe(target).casefold())
+
+    def _build(self):
+        index_path = self.base / CACHE_INDEX_NAME
+        try:
+            saved = json.loads(index_path.read_text(encoding='utf-8'))
+            saved = saved['entries'] if saved.get('version') == self.VERSION else {}
+        except (OSError, ValueError, KeyError, AttributeError):
+            saved = {}
+        entries, changed = {}, False
+        if self.base.is_dir():
+            for rel, stat in self._walk():
+                old = saved.get(rel)
+                if old is not None and old[:2] == [stat.st_mtime_ns, stat.st_size]:
+                    info = None if old[2] is None else (old[2], bool(old[3]))
+                else:
+                    info = _read_meta_info(self.base / rel)
+                    self.read_files += 1
+                    changed = True
+                entries[rel] = [stat.st_mtime_ns, stat.st_size, *(info or (None, None))]
+                self.items[self.key(*rel.split('/')[:3], rel.split('/')[3][:-len('.json')])] = info
+        if changed or set(saved) != set(entries):
+            try:
+                tmp = index_path.with_name(index_path.name + '.tmp')
+                tmp.write_text(json.dumps(dict(version=self.VERSION, entries=entries), ensure_ascii=False),
+                               encoding='utf-8')
+                os.replace(tmp, index_path)
+            except OSError:
+                pass   # 残せなくても今回の表示はできる
+
+    def _walk(self):
+        """('共有/プロジェクト/サンプル/target.json', stat) を cache/ の4階層目から。.pilot・一時ファイルは除く"""
+        def scan(folder, parts):
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        if len(parts) < 3:
+                            if entry.is_dir(follow_symlinks=False) and not (not parts and entry.name.startswith('.')):
+                                yield from scan(entry.path, (*parts, entry.name))
+                        elif entry.name.lower().endswith('.json') and entry.is_file(follow_symlinks=False):
+                            yield '/'.join((*parts, entry.name)), entry.stat(follow_symlinks=False)
+            except OSError:
+                return
+        yield from scan(self.base, ())
+
+    def info(self, entry: TargetEntry, occurrence: Occurrence):
+        return self.items.get(self.key(occurrence.group, *entry.key))
+
+    def refresh(self, entry: TargetEntry, occurrence: Occurrence):
+        """読み込みでキャッシュを書き換えた後に、その1件だけ読み直す（索引ファイルは次の起動で更新）"""
+        if occurrence.pilot_files is None:
+            _, meta_path = _occurrence_cache_paths(entry, occurrence, self.base)
+            self.items[self.key(occurrence.group, *entry.key)] = _read_meta_info(meta_path)
+
+
+def cache_info(entry: TargetEntry, occurrence: Occurrence, cache_dir=None,
+               index: CacheIndex | None = None) -> tuple[int, bool] | None:
+    """(キャッシュ済みファイル数, 現行形式か)。未キャッシュなら None。サーバーにはアクセスしない。
+
+    index（CacheIndex）を渡すと一覧ファイルを開かずに答える（テスト用共有の分は従来どおり読む）。"""
+    if index is not None and occurrence.pilot_files is None:
+        return index.info(entry, occurrence)
     _, meta_path = _occurrence_cache_paths(entry, occurrence, cache_dir)
     if not meta_path.exists():
         return None

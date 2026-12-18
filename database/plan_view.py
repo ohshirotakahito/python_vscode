@@ -212,7 +212,7 @@ def create_panel(parent, window):
         saved['conflicts'] = sample_plan.conflicted_copies()
         label = dict(Nucleotide='核酸', Peptide='アミノ酸', Base='核酸', **{'Amino acid': 'アミノ酸'})
         choice['seqlist_box']['values'] = (KEEP, NONE, *(f'{n}（{label.get(k, "不明")}）' for n, k in seq_kinds.items()))
-        choice['bc_box']['values'] = (KEEP, NONE, *(f'{n}（{label.get(k, "不明")}）' for n, k in bc_kinds.items()))
+        choice['bc_box']['values'] = (KEEP, NONE, *(f'{n}（{label.get(k, k or "不明")}）' for n, k in bc_kinds.items()))
         show()
 
     def apply():

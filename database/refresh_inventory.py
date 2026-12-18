@@ -12,7 +12,11 @@ from shared import catalog, rack_store
 from database.scan_lock import ScanLock
 
 
-def targets(path, group=None):
+def share_name(source):
+    return source['root'].replace('\\', '/').rstrip('/').split('/')[-1]
+
+
+def targets(path, group=None, analysis_only=False):
     sources = {catalog.root_identity(f'//{server}/{share}'): dict(
         server=server, root=f'//{server}/{share}', kind='analysis')
         for server, share in rack_store.ANALYSIS_GROUPS}
@@ -23,16 +27,15 @@ def targets(path, group=None):
                     sources[catalog.root_identity(root)] = dict(root=root, server=server, kind='analysis')
     result = list(sources.values())
     if group:
-        def label(source):
-            share = source['root'].replace('\\', '/').rstrip('/').split('/')[-1]
-            return rack_store.group_label(source['server'], share)
-        result = [source for source in result if label(source) == group]
+        result = [source for source in result if rack_store.group_label(source['server'], share_name(source)) == group]
+    if analysis_only:  # the shares where analyses run (the others are copies that rarely change)
+        result = [source for source in result if share_name(source).casefold() == 'analysis']
     if not result:
         raise ValueError('更新対象のサーバー共有が見つかりません。')
     return result
 
 
-def refresh(path, sources, cancel, emit):
+def refresh(path, sources, cancel, emit, quick=False):
     lock = ScanLock('シグナル解析からのサーバー一覧更新')
     if not lock.acquire():
         raise RuntimeError(f'ほかのサーバー調査が実行中です。終了後に再実行してください。\n{lock.holder()}')
@@ -42,9 +45,15 @@ def refresh(path, sources, cancel, emit):
             return None
         emit('progress', f"{source['server']} {source['root']} を調査中")
         try:
-            count = rack_store.scan_group(source, path, cancel,
-                lambda event, value: emit(event, value) if event == 'progress' else None)
-            return f"{source['root']}: {count}サンプル"
+            last = []
+
+            def report(event, value):
+                if event == 'progress':
+                    last[:] = [value]
+                    emit(event, f"{source['server']}/{share_name(source)}: {value}")
+            count = rack_store.scan_group(source, path, cancel, report, quick=quick)
+            # quick: the last progress line is the summary with the unchanged / re-read numbers
+            return f"{source['root']}: " + (last[0] if quick and last else f'{count}サンプル')
         except catalog.ScanCancelled:
             return None
         except Exception as exc:
@@ -63,6 +72,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db', required=True)
     parser.add_argument('--group')
+    parser.add_argument('--quick', action='store_true',
+                        help='re-list only samples whose T / ANAL / stocked folder times changed')
+    parser.add_argument('--analysis-only', action='store_true', help='only the */analysis shares')
     args = parser.parse_args()
     cancel = threading.Event()
 
@@ -78,7 +90,7 @@ def main():
         with printing:
             print(json.dumps(dict(event=event, message=message), ensure_ascii=False), flush=True)
     try:
-        refresh(args.db, targets(args.db, args.group), cancel, emit)
+        refresh(args.db, targets(args.db, args.group, args.analysis_only), cancel, emit, quick=args.quick)
     except Exception as exc:
         emit('error', str(exc))
         return 1

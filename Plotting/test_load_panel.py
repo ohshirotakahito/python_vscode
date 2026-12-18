@@ -8,6 +8,15 @@ import app
 
 
 class RunJobsTests(TestCase):
+    def test_memory_limits(self):
+        gib = 1024**3
+        for available, paused, workers in [(2*gib-1, True, 1), (2*gib, False, 1),
+                                           (4*gib-1, False, 1), (4*gib, False, 2)]:
+            with self.subTest(available=available), mock.patch.object(
+                    app, 'available_windows_memory', return_value=available):
+                self.assertEqual(app.windows_memory_low(), paused)
+                self.assertEqual(app.load_workers(), workers)
+
     def run_jobs(self, delays, fail=()):
         """delays[i] 秒かかる target を読む。結果の順番と同時に動いた数を返す"""
         lock = threading.Lock()

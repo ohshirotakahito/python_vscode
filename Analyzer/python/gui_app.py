@@ -147,6 +147,18 @@ def is_a_file(name):
 # ---------------------------------------------------------------------------
 # widgets
 # ---------------------------------------------------------------------------
+class RefreshCombo(QComboBox):
+    """Combo box that calls before_popup() first, so files saved since the screen opened are listed."""
+
+    def __init__(self, before_popup):
+        super().__init__()
+        self.before_popup = before_popup
+
+    def showPopup(self):
+        self.before_popup()
+        super().showPopup()
+
+
 class DropList(QListWidget):
     """File list that accepts dropped files / folders."""
 
@@ -1419,11 +1431,25 @@ class ServerAnalPage(QWidget):
             QMessageBox.information(self, "一覧の更新", "解析が終了してから一覧を更新してください。")
             return
         group = self.group.currentText()
-        scope = group if group not in ("", "すべて") else "すべての解析サーバー共有（新規サンプルを含む）"
-        if QMessageBox.question(self, "サーバーから一覧を更新",
-                f"対象: {scope}\n\nサーバーに接続し、新しいプロジェクト・サンプルとANAL進捗を調べてDBに保存します。\n"
-                "現在の検索・状態フィルターに隠れているサンプルも調査します。時間がかかる場合があります。\n実行しますか？") != QMessageBox.StandardButton.Yes:
+        one = group not in ("", "すべて")
+        ask = QMessageBox(QMessageBox.Icon.Question, "サーバーから一覧を更新",
+            f"対象: {group if one else 'すべての解析サーバー共有（新規サンプルを含む）'}\n\n"
+            "サーバーに接続し、新しいプロジェクト・サンプルとANAL進捗を調べてDBに保存します。\n"
+            "現在の検索・状態フィルターに隠れているサンプルも調査します。\n\n"
+            "ざっと: T・ANAL・stocked フォルダの更新日時が前回から変わったサンプルだけ読み直します"
+            "（ファイルの追加・削除・移動で日時が変わります。変わっていないサンプルは前回の値のまま）。\n"
+            "詳しく: すべてのサンプルのファイルを数え直します（時間がかかります）。", parent=self)
+        choices = {}
+        if not one:
+            choices[ask.addButton("analysis 共有をざっと（おすすめ）", QMessageBox.ButtonRole.AcceptRole)] = (True, True)
+        choices[ask.addButton("ざっと" if one else "全共有をざっと", QMessageBox.ButtonRole.AcceptRole)] = (True, False)
+        choices[ask.addButton("詳しく" if one else "全共有を詳しく", QMessageBox.ButtonRole.AcceptRole)] = (False, False)
+        ask.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+        ask.setDefaultButton(next(iter(choices)))
+        ask.exec()
+        if ask.clickedButton() not in choices:
             return
+        quick, analysis_only = choices[ask.clickedButton()]
         import json
 
         class ScanDialog(QDialog):
@@ -1493,8 +1519,12 @@ class ServerAnalPage(QWidget):
                 finished()
         process.errorOccurred.connect(process_error)
         args = [str(REPO_ROOT / "database" / "refresh_inventory.py"), "--db", str(Path(self.db.text().strip()).resolve())]
-        if group not in ("", "すべて"):
+        if one:
             args += ["--group", group]
+        if quick:
+            args.append("--quick")
+        if analysis_only:
+            args.append("--analysis-only")
         process.start(sys.executable, args)
         dialog.exec()
 
@@ -2424,13 +2454,16 @@ class BcDialog(QDialog):
 
     COLS = [("文字", 1), ("名前", 2), ("相対レベル", 4), ("STD", 5), ("説明", 6)]
 
-    def __init__(self, parent, folder, source, levels):
+    def __init__(self, parent, folder, source, levels, *, kind=None):
         super().__init__(parent)
         self.setWindowTitle("新しい BC ファイル")
         self.resize(640, 640)
         self.folder, self.saved = Path(folder), None
+        self.kind = kind
         lay = QVBoxLayout(self)
         form = QFormLayout()
+        if kind:
+            form.addRow("解析対象", QLabel(kind))
         form.addRow("元の BC", QLabel(source or "（なし：空から作成）"))
         self.filename = QLineEdit(server_bnal.next_bc_name(self.folder))
         form.addRow("新しいファイル名", self.filename)
@@ -2440,6 +2473,8 @@ class BcDialog(QDialog):
         except OSError as e:
             QMessageBox.warning(self, "BC", f"{source} を読めませんでした。\n{e}")
             rows = []
+        if kind and not source:
+            rows = [["0", "B", "Baseline", "0", "0", "2", ""]]
         self.table = PasteTable(0, len(self.COLS))
         self.table.setHorizontalHeaderLabels([c for c, _ in self.COLS])
         self.table.horizontalHeader().setSectionResizeMode(len(self.COLS) - 1, QHeaderView.ResizeMode.Stretch)
@@ -2523,6 +2558,12 @@ class BcDialog(QDialog):
         if "B" not in letters:
             self.problem("Baseline の行（文字 B）が必要です")
             return
+        if self.kind and not (letters - {"B"}):
+            self.problem("Baseline に加えて、測定した電流値の行を1つ以上入力してください")
+            return
+        if self.kind and any(letter != letter.upper() for letter in letters):
+            self.problem("target リストと照合できるように、文字は英大文字で入力してください")
+            return
         for i, row in enumerate(out):  # LabVIEW numbers the rows 0, 1, 2, ...
             row[0] = str(i)
         name = self.filename.text().strip()
@@ -2532,7 +2573,7 @@ class BcDialog(QDialog):
             return
         path = self.folder / (stem + ".csv")
         try:
-            server_bnal.write_bc_rows(path, out)
+            server_bnal.write_bc_rows(path, out, kind=self.kind)
         except FileExistsError:
             self.problem(f"{path.name} はすでにあります。別の名前にしてください")
             return
@@ -2566,9 +2607,14 @@ class PasteTable(QTableWidget):
 class TargetDialog(QDialog):
     """Draft a new SEQlist CSV or add targets to the selected CSV."""
 
-    def __init__(self, parent, seq_dir, current_csv, current_kind, bc_for_kind, *, new_list, base=None):
+    def __init__(self, parent, seq_dir, current_csv, current_kind, bc_for_kind, *, new_list, from_existing=False, base=None):
         super().__init__(parent)
-        self.setWindowTitle("新しい target リスト" if new_list else "既存リストに target を追加")
+        title = "新しい target リスト"
+        if from_existing:
+            title = "既存リストを元に新しい target リストを作成"
+        elif not new_list:
+            title = "既存リストに target を追加"
+        self.setWindowTitle(title)
         self.resize(900, 620)
         self.seq_dir, self.current_csv = Path(seq_dir), current_csv
         self.bc_for_kind = bc_for_kind
@@ -2578,20 +2624,33 @@ class TargetDialog(QDialog):
         lay = QVBoxLayout(self)
         form = QFormLayout()
         self.kind_box = QComboBox()
-        self.kind_box.addItems(["", *server_bnal.SEQ_KINDS])
+        self.kind_box.addItems(["", *server_bnal.ANALYSIS_KINDS])
         if new_list:
-            self.source_box = QComboBox()
-            self.source_box.addItem("空のリストから作成", "")
-            for filename, kind in server_bnal.seq_file_kinds(self.seq_dir).items():
-                if kind:
-                    self.source_box.addItem(filename, kind)
+            files = server_bnal.seq_file_kinds(self.seq_dir)
+            for kind in sorted(set(files.values()) - {None, *server_bnal.ANALYSIS_KINDS}, key=str.casefold):
+                self.kind_box.addItem(kind)
+            if from_existing:
+                self.source_box = QComboBox()
+                self.source_box.addItem("元リストを選択", "")
+                for filename, kind in files.items():
+                    if kind:
+                        self.source_box.addItem(filename, kind)
+                form.addRow("元リスト", self.source_box)
             self.filename = QLineEdit()
-            self.source_filename = ""
-            form.addRow("元リスト", self.source_box)
             form.addRow("新しいファイル名", self.filename)
-            form.addRow("分類", self.kind_box)
+            if self.kind_box.findText(current_kind) < 0:
+                self.kind_box.addItem(current_kind)
+            self.kind_box.setCurrentText(current_kind)
+            kind_row = QHBoxLayout()
+            kind_row.addWidget(self.kind_box, 1)
+            add_kind = QPushButton("分類を追加…")
+            add_kind.clicked.connect(self.add_kind)
+            kind_row.addWidget(add_kind)
+            form.addRow("分類", kind_row)
         else:
             form.addRow("追加先", QLabel(f"{current_csv}（{current_kind}）"))
+            if self.kind_box.findText(current_kind) < 0:
+                self.kind_box.addItem(current_kind)
             self.kind_box.setCurrentText(current_kind)
         self.name = QLineEdit(base[0] if base else "")
         self.seq = QLineEdit(base[1] if base else "")
@@ -2638,7 +2697,7 @@ class TargetDialog(QDialog):
         self.table.setToolTip("target 名と配列を直接入力できます（長さは自動）。\n"
                               "Excel でコピーした「target 名・配列」の2列を Ctrl+V で貼り付けできます。")
         tables = QSplitter(Qt.Orientation.Horizontal)
-        if new_list:
+        if from_existing:
             source_panel = QWidget()
             source_layout = QVBoxLayout(source_panel)
             source_layout.setContentsMargins(0, 0, 0, 0)
@@ -2679,20 +2738,30 @@ class TargetDialog(QDialog):
         lay.addLayout(row)
         self.kind_box.currentTextChanged.connect(self.update_kind)
         self.update_kind(self.kind_box.currentText())
-        if new_list:
-            self.source_box.currentIndexChanged.connect(self.load_source)
+        if from_existing:
             index = self.source_box.findText(current_csv)
-            if index > 0:
-                self.source_box.setCurrentIndex(index)
-            else:
-                self.load_source()
+            self.source_box.setCurrentIndex(max(0, index))
+            self.source_box.currentIndexChanged.connect(self.load_source)
+            self.load_source()
+
+    def add_kind(self):
+        kind, ok = QInputDialog.getText(self, "分類を追加", "新しい分類名")
+        if not ok:
+            return
+        kind = kind.strip()
+        if not server_bnal.valid_seq_kind(kind):
+            QMessageBox.warning(self, "分類を追加", "分類名を入力してください。 / と \\ は使えません。")
+            return
+        for index in range(self.kind_box.count()):
+            if self.kind_box.itemText(index).casefold() == kind.casefold():
+                self.kind_box.setCurrentIndex(index)
+                return
+        self.kind_box.addItem(kind)
+        self.kind_box.setCurrentText(kind)
 
     def load_source(self):
         index = self.source_box.currentIndex()
         filename = self.source_box.currentText() if index > 0 else ""
-        if self.filename.text() == self.source_filename:
-            self.filename.setText(filename)
-        self.source_filename = filename
         self.kind_box.setCurrentText(self.source_box.currentData() or "")
         try:
             self.source_rows = server_bnal.read_targets(self.seq_dir / filename) if filename else []
@@ -2730,7 +2799,7 @@ class TargetDialog(QDialog):
 
     def update_kind(self, kind):
         bc = self.bc_for_kind(kind) if kind else []
-        self.colors = server_bnal.species(bc)
+        self.colors = server_bnal.species(bc, kind)
         self.mod_letter.clear()
         self.mod_letter.addItems([f"{b}  {n}" for b, n, *_ in bc if b != "B"])
         self.update_preview()
@@ -2948,7 +3017,7 @@ class TargetDialog(QDialog):
             return
         kind = self.kind_box.currentText()
         if not kind:
-            self.msg.setText("新規 CSV の分類（Peptide または Nucleotide）を選択してください")
+            self.msg.setText("新規 CSV の分類を選択するか、分類を追加してください")
             self.kind_box.setFocus()
             return
         filename = self.filename.text().strip()
@@ -3050,6 +3119,7 @@ class ServerBnalPage(QWidget):
         self.targets, self.checked_targets, self.bnals, self.live = [], set(), {}, {}
         self.bnal_numbers = {}
         self.combos = []          # [(sample row, target, sequence)] to analyse
+        self.combo_kind = None
         self.overrides = {}       # edited relative levels {letter: level}
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 20)
@@ -3115,26 +3185,25 @@ class ServerBnalPage(QWidget):
             if s.value("bc_file") in server_bnal.bc_files(kind):
                 s.setValue(f"bc_file/{kind}", s.value("bc_file"))
         self.kind_box = QComboBox()
-        self.kind_box.addItems(list(server_bnal.SEQ_KINDS))
-        self.kind_box.setCurrentText(settings().value("seq_kind", "Nucleotide"))
-        self.kind_box.setToolTip("Nucleotide → BC は Base、Peptide → BC は Amino acid のリストから選びます")
+        self.kind_box.addItems(server_bnal.ANALYSIS_KINDS)
+        self.kind_box.setToolTip("選んだ解析対象に対応する BC と target リストを表示します")
         self.kind_box.currentTextChanged.connect(
             lambda k: (settings().setValue("seq_kind", k), self.overrides.clear(), self.fill_dirs(),
                        self.apply_kind_rr()))
-        f2.addWidget(self.kind_box)
         self.seq_dir = QLineEdit(settings().value("seqlist_folder", str(server_bnal.SEQ_DIR)))
         self.seq_dir.setToolTip("SEQlist のフォルダ（分類が未指定の CSV は配列から自動判定）")
         f2.addWidget(self.seq_dir, 1)
         buttons(f2, [("参照…", self.choose_seq_dir)])
         l2.addLayout(f2)
         f3 = QHBoxLayout()
-        self.csv_box = QComboBox()
+        self.csv_box = RefreshCombo(self.refresh_csv_list)
         self.csv_box.setMinimumWidth(200)
         self.csv_box.currentTextChanged.connect(self.load_targets)
         f3.addWidget(self.csv_box, 1)
+        buttons(f3, [("新規作成…", lambda: self.edit_targets(new_list=True))])
         edit = QPushButton("target リストを編集")
         menu = QMenu(edit)
-        menu.addAction("新しい target リストを作成…", lambda: self.edit_targets(new_list=True))
+        menu.addAction("既存リストを元に新規作成…", lambda: self.edit_targets(new_list=True, from_existing=True))
         append_action = menu.addAction("既存リストに target を追加…", lambda: self.edit_targets(new_list=False))
         kind_action = menu.addAction("既存リストの分類を変更…", self.change_csv_kind)
         menu.aboutToShow.connect(lambda: (
@@ -3158,7 +3227,6 @@ class ServerBnalPage(QWidget):
                          self.targets[i.row()][0] for i in self.target_table.selectedIndexes()}))])
         r2.addStretch()
         l2.addLayout(r2)
-        top.addWidget(g2)
 
         # (3) conditions
         g3 = QGroupBox("③ 解析条件")
@@ -3169,7 +3237,8 @@ class ServerBnalPage(QWidget):
         self.rrmin = spin(SECOND_DEFAULT["right_read_min"], 1, 100)
         self.noise = spin(SECOND_DEFAULT["noise_max"], 0, 100)
         self.filter_p = spin(SECOND_DEFAULT["filter_p"], 0, 100)
-        form.addRow("塩基・アミノ酸の電流値 (BC)", self.bc_box)
+        form.addRow("解析対象", self.kind_box)
+        form.addRow("電流値 (BC)", self.bc_box)
         form.addRow("Right Read MIN", self.rrmin)
         form.addRow("noise MAX", self.noise)
         form.addRow("Filter P", self.filter_p)
@@ -3238,15 +3307,15 @@ class ServerBnalPage(QWidget):
         b_reset, b_new_bc, b_rename_bc, _ = buttons(
             r3, [("BC の値に戻す", self.reset_levels), ("新しい BC…", self.new_bc),
                  ("BC の名前を変更…", self.rename_bc), ("履歴…", self.open_history)])
-        b_new_bc.setToolTip("選んでいる BC（Base Table で変えた値を含む）をもとに、新しい BC ファイルを作ります")
+        b_new_bc.setToolTip("選んだ解析対象の BC を作ります。BC を選んでいる場合は、その内容を元に作ります")
         b_rename_bc.setToolTip("選んでいる BC ファイルの名前を変えます（条件セットの参照も新しい名前にします）")
         r3.addStretch()
         l3.addLayout(r3)
         top.addWidget(g3)
-        # default widths of the three panels (user's layout); a dragged layout is remembered
-        saved = settings().value("bnal_splitter")
-        top.setSizes([int(v) for v in saved] if saved else [655, 511, 458])
-        top.splitterMoved.connect(lambda *_: settings().setValue("bnal_splitter", top.sizes()))
+        top.addWidget(g2)
+        saved = settings().value("bnal_splitter_conditions_first")
+        top.setSizes([int(v) for v in saved] if saved else [520, 420, 685])
+        top.splitterMoved.connect(lambda *_: settings().setValue("bnal_splitter_conditions_first", top.sizes()))
         lay.addWidget(top, 3)
 
         # (4) combinations to analyse, and the current state of the checked samples
@@ -3287,7 +3356,7 @@ class ServerBnalPage(QWidget):
         self.count_timer.setInterval(1500)
         self.count_timer.timeout.connect(self.show_run_counts)
         self.run_count.connect(self.got_run_count)
-        self.fill_dirs()
+        self.fill_dirs(category=s.value("seq_kind", "Nucleotide"))
         self.apply_condition(conditions.current("bnal")["values"])
         self.show_condition()
         self.reload()
@@ -3329,24 +3398,64 @@ class ServerBnalPage(QWidget):
     def bc_folder(self):
         return server_bnal.bc_dir()
 
-    def fill_dirs(self, select=None):
-        kind = self.kind_box.currentText()
+    def fill_dirs(self, select=None, *, category=None):
+        kind = category or self.kind_box.currentText()
         folder, bc_folder = self.seq_folder(), self.bc_folder()
+        files = server_bnal.seq_file_kinds(folder)
+        bc_categories = server_bnal.bc_categories(bc_folder)
+        custom = (set(files.values()) | set(bc_categories.values())) - {None, *server_bnal.ANALYSIS_KINDS,
+                                                                      *server_bnal.SEQ_KINDS.values()}
+        kinds = [*server_bnal.ANALYSIS_KINDS, *sorted(custom, key=str.casefold)]
+        if kind not in kinds:
+            kind = kinds[0]
+        if [self.kind_box.itemText(i) for i in range(self.kind_box.count())] != kinds or kind != self.kind_box.currentText():
+            self.kind_box.blockSignals(True)
+            self.kind_box.clear()
+            self.kind_box.addItems(kinds)
+            self.kind_box.setCurrentText(kind)
+            self.kind_box.blockSignals(False)
+            self.overrides.clear()
+            self.apply_kind_rr()
         current = select or settings().value(f"bnal_csv/{kind}", "")
         self.csv_box.blockSignals(True)
         self.csv_box.clear()
-        if folder.is_dir():
-            self.csv_box.addItems(server_bnal.seq_files(kind, folder))
+        self.csv_box.addItems([name for name, file_kind in files.items() if file_kind == kind])
         self.csv_box.setCurrentText(current)
         self.csv_box.blockSignals(False)
         self.bc_box.blockSignals(True)
         self.bc_box.clear()
-        if bc_folder.is_dir():
-            self.bc_box.addItems(server_bnal.bc_files(kind, bc_folder))
-        self.bc_box.setCurrentText(settings().value(f"bc_file/{kind}", ""))
+        bc_kind = server_bnal.SEQ_KINDS.get(kind, kind)
+        self.bc_box.addItems([name for name, category in bc_categories.items() if category == bc_kind])
+        selected_bc = settings().value(f"bc_file/{kind}", "")
+        if self.bc_box.findText(selected_bc) < 0:
+            selected_bc = conditions.current("bnal")["values"].get("bc_files", {}).get(kind, "")
+        if kind in server_bnal.SEQ_KINDS:
+            self.bc_box.setCurrentText(selected_bc)
+        else:
+            index = self.bc_box.findText(selected_bc)
+            self.bc_box.setCurrentIndex(index if index >= 0 else (0 if self.bc_box.count() else -1))
         self.bc_box.blockSignals(False)
         self.load_targets(self.csv_box.currentText())
         self.show_bases()
+
+    def refresh_csv_list(self):
+        """Re-read the SEQlist folder when the list opens; the chosen CSV (and its checks) stay as they are."""
+        kind = self.kind_box.currentText()
+        try:
+            files = server_bnal.seq_file_kinds(self.seq_folder())
+        except OSError:
+            return
+        names = [name for name, file_kind in files.items() if file_kind == kind]
+        if names == [self.csv_box.itemText(i) for i in range(self.csv_box.count())]:
+            return
+        current = self.csv_box.currentText()
+        self.csv_box.blockSignals(True)
+        self.csv_box.clear()
+        self.csv_box.addItems(names)
+        self.csv_box.setCurrentText(current)
+        self.csv_box.blockSignals(False)
+        if self.csv_box.currentText() != current:  # the chosen CSV was deleted or moved to another group
+            self.load_targets(self.csv_box.currentText())
 
     def choose_seq_dir(self):
         d = QFileDialog.getExistingDirectory(self, "SEQlist フォルダ", self.seq_dir.text())
@@ -3386,7 +3495,7 @@ class ServerBnalPage(QWidget):
             return []
 
     def colors(self):
-        return server_bnal.species(self.bc())
+        return server_bnal.species(self.bc(), self.kind_box.currentText())
 
     def bc_changed(self, *_):
         settings().setValue(f"bc_file/{self.kind_box.currentText()}", self.bc_box.currentText())
@@ -3483,14 +3592,14 @@ class ServerBnalPage(QWidget):
         self.fill_targets()
         self.show_bases()
 
-    def edit_targets(self, *, new_list):
+    def edit_targets(self, *, new_list, from_existing=False):
         filename = self.csv_box.currentText()
         if not new_list and not filename:
             return
         row = self.target_table.currentRow()
         base = self.targets[row] if not new_list and 0 <= row < len(self.targets) else None
         dlg = TargetDialog(self, self.seq_folder(), filename, self.kind_box.currentText(), self.bc_for_kind,
-                           new_list=new_list, base=base)
+                           new_list=new_list, from_existing=from_existing, base=base)
         if dlg.exec() and dlg.saved:
             checked = self.checked_targets
             self.select_target_csv(dlg.saved_kind, dlg.saved)
@@ -3507,7 +3616,7 @@ class ServerBnalPage(QWidget):
         filename = self.csv_box.currentText()
         if not filename:
             return
-        kinds = list(server_bnal.SEQ_KINDS)
+        kinds = [self.kind_box.itemText(i) for i in range(self.kind_box.count())]
         kind, ok = QInputDialog.getItem(self, "target CSV の分類", filename, kinds,
                                         kinds.index(self.kind_box.currentText()), False)
         if not ok:
@@ -3520,14 +3629,8 @@ class ServerBnalPage(QWidget):
         self.select_target_csv(kind, filename)
 
     def select_target_csv(self, kind, filename):
-        if kind != self.kind_box.currentText():
-            self.kind_box.blockSignals(True)
-            self.kind_box.setCurrentText(kind)
-            self.kind_box.blockSignals(False)
-            settings().setValue("seq_kind", kind)
-            self.overrides.clear()
-            self.apply_kind_rr()
-        self.fill_dirs(select=filename)
+        settings().setValue("seq_kind", kind)
+        self.fill_dirs(select=filename, category=kind)
 
     # -- base table -----------------------------------------------------------------
     def bases_for(self, seq, bc=None):
@@ -3542,12 +3645,13 @@ class ServerBnalPage(QWidget):
             name, seq = self.targets[row]
             bc = self.bc()
             bases, _, missing = self.bases_for(seq, bc)
-            names, colors = {b: n for b, n, *_ in bc}, server_bnal.species(bc)
+            kind = self.kind_box.currentText()
+            names, colors = {b: n for b, n, *_ in bc}, server_bnal.species(bc, kind)
             if not bc:
                 self.base_label.setText(f"Base Table（{name}）　⚠ BC ファイル「{self.bc_box.currentText()}」を"
-                                        "読めません。塩基・アミノ酸の電流値 (BC) を選び直してください")
+                                        "読めません。③でこの解析対象の BC を選択または作成してください")
             else:
-                unit = "アミノ酸" if server_bnal.is_amino(bc) else "塩基"
+                unit = {"Peptide": "アミノ酸", "Nucleotide": "塩基"}.get(kind, "文字")
                 self.base_label.setText(f"Base Table（{name}）　{unit} {len(bases) - ('B' in bases)} 種 + B"
                                         + (f"　⚠ BC に無い文字: {''.join(missing)}" if missing else ""))
             for b, v in bases.items():
@@ -3594,7 +3698,9 @@ class ServerBnalPage(QWidget):
         self.show_bases()
 
     def new_bc(self):
-        dlg = BcDialog(self, self.bc_folder(), self.bc_box.currentText(), dict(self.overrides))
+        kind = self.kind_box.currentText()
+        dlg = BcDialog(self, self.bc_folder(), self.bc_box.currentText(), dict(self.overrides),
+                       kind=kind if kind not in server_bnal.SEQ_KINDS else None)
         if dlg.exec() and dlg.saved:
             self.select_bc(dlg.saved)
 
@@ -3638,7 +3744,8 @@ class ServerBnalPage(QWidget):
             return
         changed = conditions.rename_bc_file(old, new)
         s = settings()
-        for kind in server_bnal.SEQ_KINDS:
+        for index in range(self.kind_box.count()):
+            kind = self.kind_box.itemText(index)
             if s.value(f"bc_file/{kind}") == old:
                 s.setValue(f"bc_file/{kind}", new)
         self.select_bc(new)
@@ -3655,6 +3762,8 @@ class ServerBnalPage(QWidget):
         c = e.get("conditions", {})
         kind = c.get("list_kind") or next((k for k in server_bnal.SEQ_KINDS
                                            if c.get("bc_file", "") in server_bnal.bc_files(k)), None)
+        if what == "all" and not self.check_combo_kind(kind):
+            return
         if kind:
             self.kind_box.setCurrentText(kind)
         if c.get("bc_file"):
@@ -3678,11 +3787,23 @@ class ServerBnalPage(QWidget):
                 QMessageBox.information(self, "履歴", f"DB に見つからないサンプルの組み合わせ {missing} 件は読み込みませんでした。")
 
     # -- combinations -----------------------------------------------------------------
+    def check_combo_kind(self, kind=None):
+        kind = kind or self.kind_box.currentText()
+        if self.kind_box.findText(kind) >= 0 and (not self.combos or kind == self.combo_kind):
+            return True
+        QMessageBox.warning(self, "BNAL（サーバー）",
+                            f"④ の組み合わせと同じ解析対象を選んでください（{self.combo_kind or kind}）。")
+        return False
+
     def add_combo(self, r, name, seq):
         if (self.key(r), name) not in {(self.key(x), n) for x, n, _ in self.combos}:
+            if not self.combos:
+                self.combo_kind = self.kind_box.currentText()
             self.combos.append((r, name, seq))
 
     def add_combos(self):
+        if not self.check_combo_kind():
+            return
         samples = [r for r in self.samples if self.key(r) in self.checked]
         targets = [(n, s) for n, s in self.targets if n in self.checked_targets]
         if not samples or not targets:
@@ -3702,7 +3823,7 @@ class ServerBnalPage(QWidget):
     def hand_to_run(self, new):
         """Combinations added while (4) is being analysed join that run (after its current ones)."""
         ctx = getattr(self, "active_run", None)
-        if not new or not ctx:
+        if not new or not ctx or ctx["kind"] != self.combo_kind:
             return
         with ctx["lock"]:
             if not ctx["open"]:
@@ -3772,6 +3893,8 @@ class ServerBnalPage(QWidget):
     def restore_run(self, entry):
         """Put the conditions and combinations of a remembered run back into (2)-(4); False when none is left."""
         c = entry.get("conditions", {})
+        if not self.check_combo_kind(c.get("list_kind")):
+            return False
         if c.get("list_kind") and c["list_kind"] != self.kind_box.currentText():
             self.kind_box.setCurrentText(c["list_kind"])
         if c.get("target_csv") and self.csv_box.findText(c["target_csv"]) >= 0:
@@ -4154,6 +4277,7 @@ class ServerBnalPage(QWidget):
             QMessageBox.information(self, "BNAL（サーバー）", "一覧で「未解析の A@@」の行（青）にチェックを入れてください。")
             return
         known = dict(self.targets)
+        kind = self.kind_box.currentText()
 
         def job(log, progress):
             out = []
@@ -4164,6 +4288,8 @@ class ServerBnalPage(QWidget):
             return out
 
         def done(found):
+            if kind != self.kind_box.currentText() or not self.check_combo_kind(kind):
+                return
             missing = [f"{r['sample']} / {name}" for r, name, seq in found if not seq]
             for r, name, seq in found:
                 if seq:
@@ -4218,13 +4344,16 @@ class ServerBnalPage(QWidget):
         if not pairs:
             QMessageBox.information(self, "BNAL（サーバー）", "組み合わせを追加してください。")
             return None
+        if not self.check_combo_kind():
+            return None
         chosen = self.ask_condition(f"{len(pairs)} 組（サンプル × target）を、この条件で解析します。"
                                     "target ごとに Base Table で変えたレベルはそのまま使います。")
         if not chosen:
             return None
         bc = self.bc()
         if not bc:
-            QMessageBox.warning(self, "BNAL（サーバー）", "BC（電流値）ファイルを読めません。")
+            QMessageBox.warning(self, "BNAL（サーバー）",
+                                "③で選んだ解析対象の BC（電流値）ファイルを選択または作成してください。")
             return None
         conds, bad = {}, []
         kind = self.kind_box.currentText()
@@ -4275,7 +4404,7 @@ class ServerBnalPage(QWidget):
 
         # combinations added in (4) while this job runs from the page are handed over here (see hand_to_run)
         ctx = {"lock": threading.Lock(), "open": False, "extra": [], "removed": set(),
-               "conds": conds, "cond_for": cond_for,
+               "conds": conds, "cond_for": cond_for, "kind": kind,
                "redo": redo, "seen": {(self.key(r), n) for r, n, _ in pairs}, "live": bnal_live.Run()}
         live = ctx["live"]
         input_keys = {}

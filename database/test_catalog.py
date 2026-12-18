@@ -39,6 +39,22 @@ class InventoryTests(unittest.TestCase):
         file.write_bytes(content)
         return file
 
+    def test_other_writers_are_not_blocked_while_a_share_is_walked(self):
+        """The walk of a large share takes minutes: only the final replacement may hold the write lock."""
+        self.add('E/S/S_10k_Sample/T/a.tdms')
+        real = catalog.os.scandir
+        writes = []
+
+        def scandir_and_write(folder):
+            with catalog.connect(self.db, timeout=0) as other:   # fails at once if the scan holds the lock
+                other.execute("INSERT OR REPLACE INTO sources(server,root,kind) VALUES('other','elsewhere','analysis')")
+            writes.append(folder)
+            return real(folder)
+        with patch.object(catalog.os, 'scandir', side_effect=scandir_and_write):
+            self.assertEqual(catalog.scan_source(self.source, self.db), 1)
+        self.assertTrue(writes)
+        self.assertEqual(len(catalog.find_files(self.db)), 1)
+
     def test_counts_classification_and_refresh(self):
         first = self.add('E/S/S_10k_Sample/T/ANAL/a.tdms')
         self.add('E/S/S_100k_Blank/T/stocked/b.tdms', b'12345')

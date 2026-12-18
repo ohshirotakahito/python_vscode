@@ -633,8 +633,10 @@ def plan_batch(sets, progress=None):
     return jobs
 
 
-def execute_batch(jobs, log=print, progress=None):
-    """Stop on error, persist completed histories and mark remaining jobs unstarted."""
+def execute_batch(jobs, log=print, progress=None, on_state=None):
+    """Stop on error, persist completed histories and mark remaining jobs unstarted.
+
+    on_state(set_no, number, state) is told when each experiment starts ('コピー中') and how it ended."""
     if any(i.status == '競合' for _, p, _ in jobs for i in p.items):
         raise ValueError('プレビューに競合があります。セットを修正してください')
     results = []
@@ -643,6 +645,8 @@ def execute_batch(jobs, log=print, progress=None):
     for number, (set_no, p, spec) in enumerate(jobs, 1):
         state, detail = '未実行', ''
         if not stopped:
+            if on_state:
+                on_state(set_no, number, 'コピー中')
             try:
                 callback = None
                 if progress:
@@ -658,6 +662,8 @@ def execute_batch(jobs, log=print, progress=None):
                 for item in p.items:
                     if getattr(item, 'execution_status', '') in ('確認中', '処理中'):
                         item.execution_status = '停止箇所'
+        if on_state:
+            on_state(set_no, number, state)
         file_report = report_path.with_name(f'{report_path.stem}_{number}_files.csv')
         write_csv(file_report, ['source', 'destination', 'result'],
                   [(i.source, i.destination, getattr(i, 'execution_status', '未処理')) for i in p.items])

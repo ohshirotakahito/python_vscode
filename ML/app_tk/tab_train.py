@@ -26,7 +26,7 @@ from training_queue import TrainingQueue, execute as execute_training_queue
 
 DEFAULT_PARALLEL_ROUNDS = 4   # 総当たり評価で同時に学習する回数の既定値
 ALL_SOURCES = "すべて（旧形式を含む）"
-MULTI_SOURCES = "複数の実験フォルダを選ぶ…"
+MULTI_SOURCES = "複数のプロジェクトを選ぶ…"
 
 
 def source_experiments(tab):
@@ -121,13 +121,21 @@ class TrainTab(ttk.Frame):
 
         basic = ttk.LabelFrame(left, text="必須の手順", padding=6)
         basic.pack(fill="x", pady=(0, 6))
-        ttk.Label(basic, text="手順1　実験フォルダ（出どころ）を選ぶ（「複数の実験フォルダを選ぶ…」でまとめて選択可）").pack(anchor="w")
+        ttk.Label(basic, text="手順1　抽出手法に合う学習パイプラインとプロジェクトを選ぶ").pack(anchor="w")
+        self.pipeline = tk.StringVar(value=list(PIPELINES)[0])
+        combo = ttk.Combobox(basic, textvariable=self.pipeline, values=list(PIPELINES),
+                             state="readonly")
+        combo.pack(fill="x", pady=(0, 4))
+        combo.bind("<<ComboboxSelected>>", lambda _e: self._pipeline_changed())
         self.experiment = tk.StringVar()
         self.experiments = []
-        self.experiment_combo = ttk.Combobox(basic, state="readonly", height=30)
-        self.experiment_combo.pack(fill="x")
+        source_row = ttk.Frame(basic)
+        source_row.pack(fill="x")
+        self.experiment_combo = ttk.Combobox(source_row, state="readonly", height=30)
+        self.experiment_combo.pack(side="left", fill="x", expand=True)
         self.experiment_combo.bind("<<ComboboxSelected>>", self._filter_samples)
-        ttk.Button(basic, text="複数の実験フォルダを選ぶ（プロジェクトをまたいでサンプル・グループを選ぶ）",
+        ttk.Button(source_row, text="一覧を更新", command=self.refresh_samples).pack(side="left", padx=(4, 0))
+        ttk.Button(basic, text="複数のプロジェクトを選ぶ",
                    command=self._choose_multiple_sources).pack(fill="x", pady=(2, 0))
         self.source_hint = ttk.Label(basic, wraplength=400, foreground=MUTED)
         self.source_hint.pack(fill="x", pady=(2, 6))
@@ -153,13 +161,6 @@ class TrainTab(ttk.Frame):
         advanced = self._settings_window(left, "詳細設定（任意・既定のままで学習できます）")
         self.advanced_section = advanced
         column0, column1, column2 = advanced.columns
-        ttk.Label(column0, text="パイプライン").pack(anchor="w")
-        self.pipeline = tk.StringVar(value=list(PIPELINES)[0])
-        combo = ttk.Combobox(column0, textvariable=self.pipeline, values=list(PIPELINES),
-                             state="readonly")
-        combo.pack(fill="x", pady=(0, 6))
-        combo.bind("<<ComboboxSelected>>", lambda _e: self._pipeline_changed())
-
         version_frame = ttk.LabelFrame(column0, text="使用する抽出結果の版", padding=6)
         version_frame.pack(fill="x", pady=(0, 6))
         ttk.Button(version_frame, text="抽出結果の日時・条件を確認 / 使用する版を選択",
@@ -762,8 +763,6 @@ class TrainTab(ttk.Frame):
         self._apply_sources(chosen, previous)
 
     def _choose_multiple_sources(self):
-        if self.runner.busy:
-            return
         previous = source_experiments(self)
         chosen = self._ask_experiments(previous)
         if chosen is not None:
@@ -789,10 +788,13 @@ class TrainTab(ttk.Frame):
         self.version_summary.configure(text=f'版を指定: {len(self.feature_versions)} サンプル / '
                                        'その他は選択した出どころの最新完了版')
         self.samples.set_items(names)
-        if not chosen:
-            hint = 'すべての出どころを表示。旧形式は出どころ不明です。'
+        if not self._sample_names:
+            hint = 'このパイプラインで使える抽出結果がありません。特徴量抽出の履歴を確認してください。'
+        elif not chosen:
+            hint = f'{len(names)} サンプル（プロジェクト情報のない旧形式を含む）'
         elif len(chosen) == 1:
-            hint = f'{len(names)} サンプル：組み合わせも選択した実験の抽出結果で学習します'
+            hint = (f'{len(names)} サンプル。旧形式の結果を探すには'
+                    f'「{ALL_SOURCES}」を選んでください。')
         else:
             counts = '・'.join(f'{e} {sum(any(v.get("ex") == e for v in self._source_versions[n]) for n in names)}'
                               for e in chosen)

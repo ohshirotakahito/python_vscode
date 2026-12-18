@@ -7,8 +7,8 @@ from widgets import CheckList, ProgressPanel, DataTable, ImageGallery, Scrollabl
 
 
 class ClusterTab(ReviewTab):
-    def __init__(self, master, runner):
-        super().__init__(master, runner, workspace_tabs=True)
+    def __init__(self, master, runner, *, on_features_changed=None):
+        super().__init__(master, runner, workspace_tabs=True, on_features_changed=on_features_changed)
         self.train_button.configure(text='この条件で教師なし学習・可視化', command=self._open_training)
         self.cluster_window = None
         ttk.Label(self.learning_page, text='「データ精査・絞り込み」でデータを読み込んでから、'

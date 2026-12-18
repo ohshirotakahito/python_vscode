@@ -48,7 +48,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 from tsfresh import extract_features, select_features
-from tsfresh.utilities.dataframe_functions import impute
 
 import common.paths as paths
 from common.feature_store import sample_directory
@@ -123,7 +122,8 @@ def _read_table(path: Path):
 
 def _sample_cache_key(smn, n_events, tsfresh_fingerprint, fc_parameters):
     settings = json.dumps(fc_parameters, sort_keys=True, default=str)
-    key_src = f"v2|{smn}|{n_events}|{tsfresh_fingerprint}|{settings}"
+    # v2 cached sample/batch-specific medians, including for unavailable FFT bins.
+    key_src = f"v3-raw|{smn}|{n_events}|{tsfresh_fingerprint}|{settings}"
     return hashlib.md5(key_src.encode('utf-8')).hexdigest()[:12]
 
 
@@ -238,8 +238,9 @@ def _run_extract_features(sub_df, fc_parameters, n_jobs, chunksize):
         n_jobs=n_jobs,
         chunksize=chunksize,
         disable_progressbar=False,
+        impute_function=None,
     )
-    return impute(feats)
+    return feats.replace([np.inf, -np.inf], np.nan)
 
 
 def extract_features_for_sample(smn, long_df, n_events, use_cache=True,
@@ -327,8 +328,6 @@ def extract_features_for_sample(smn, long_df, n_events, use_cache=True,
                 progress_callback(b + 1, n_batches, f"{smn}: バッチ {b + 1}/{n_batches} 完了")
 
         feats = pd.concat(feats_list, axis=0, sort=False)
-        if feats.isna().any().any():
-            feats = impute(feats)
         del feats_list
         gc.collect()
 
@@ -444,7 +443,10 @@ def build_combined_dataset(smns, data_root=None, use_cache=True,
             f"{mismatched_smns}。'{cache_dir}' 以下の古いキャッシュを削除してから再実行してください。"
         )
 
-    tsfresh_features = pd.concat(per_sample_features, axis=0, sort=False)
+    # select_features and downstream analyses require finite values. A fixed
+    # constant works identically for training and prediction without fitting
+    # any statistic on the evaluation rows, sample labels or extraction batches.
+    tsfresh_features = pd.concat(per_sample_features, axis=0, sort=False).fillna(0.0)
 
     combined = meta_all.join(tsfresh_features, how='inner')
     tsfresh_feature_cols = list(tsfresh_features.columns)

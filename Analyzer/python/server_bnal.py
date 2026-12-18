@@ -26,6 +26,8 @@ from shared import bnal_lists, machinedb, sample_plan  # noqa: E402
 # nucleotide / peptide is told from their contents (shared.bnal_lists)
 SEQ_DIR, BC_DIR = machinedb.SEQLIST, machinedb.BC
 SEQ_KINDS, AMINO_ONLY = bnal_lists.SEQ_KINDS, bnal_lists.AMINO_ONLY
+ANALYSIS_KINDS = bnal_lists.ANALYSIS_KINDS
+valid_seq_kind = bnal_lists.valid_seq_kind
 _decode, read_targets, read_bc = bnal_lists.decode, bnal_lists.read_targets, bnal_lists.read_bc
 is_amino, seq_kind, bc_kind = bnal_lists.is_amino, bnal_lists.seq_kind, bnal_lists.bc_kind
 VARIANT = re.compile(r"_[NM]_\d+$")  # modified variants such as hsa-miR-3613-5p_M_8 (as the database app)
@@ -180,10 +182,14 @@ CLASS_NAMES = {"hydrophobic": "疎水性", "aromatic": "芳香族", "basic": "�
                "cys": "Cys", "gly": "Gly", "pro": "Pro", "modified": "修飾"}
 
 
-def species(bc):
+def species(bc, kind=None):
     """{letter: (colour, class label)} for one BC table: nucleobases by base (modified ones in their own
     colours), amino acids by side-chain class (phospho / methyl forms as modified)."""
     out = {"B": (NUCLEIC_COLORS["B"], "Baseline")}
+    if kind and kind not in SEQ_KINDS:
+        out.update({letter: (MODIFIED_COLORS[i % len(MODIFIED_COLORS)], kind)
+                    for i, (letter, *_) in enumerate(bc) if letter != "B"})
+        return out
     if is_amino(bc):
         for letter, name, *_ in bc:
             if letter == "B":
@@ -209,10 +215,16 @@ def read_bc_rows(path):
     return list(csv.reader(_decode(path).splitlines()))
 
 
-def write_bc_rows(path, rows):
+def write_bc_rows(path, rows, *, kind=None):
     """A new BC csv (never overwrites: FileExistsError), in the cp932 / CRLF form LabVIEW reads."""
     with open(path, "x", newline="", encoding="cp932", errors="replace") as f:
         csv.writer(f, lineterminator="\r\n").writerows(rows)
+    if kind:
+        try:
+            bnal_lists.set_list_kind(path, kind)
+        except (OSError, ValueError):
+            Path(path).unlink()
+            raise
 
 
 def next_bc_name(folder):
@@ -230,6 +242,13 @@ def rename_bc(folder, old, new):
     if dst.exists():
         raise FileExistsError(new)
     os.rename(src, dst)
+    try:
+        bnal_lists.kind_path(src).rename(bnal_lists.kind_path(dst))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        os.rename(dst, src)
+        raise
 
 
 def write_targets(path, targets, append=False, *, exclusive=False):
@@ -332,7 +351,7 @@ def bc_dir(seq_kind_name=None, root=None):
 
 def seq_files(kind, root=None):
     """SEQlist csv names of one kind ('Nucleotide' | 'Peptide') in the folder."""
-    return list(bnal_lists.seq_files(seq_dir(kind, root), kind))
+    return list(bnal_lists.seq_files(seq_dir(kind, root), kind, include_custom=True))
 
 
 def set_seq_kind(path, kind):
@@ -340,12 +359,16 @@ def set_seq_kind(path, kind):
 
 
 def seq_file_kinds(root):
-    return bnal_lists.seq_files(root)
+    return bnal_lists.seq_files(root, include_custom=True)
 
 
 def bc_files(seq_kind_name, root=None):
     """BC csv names used with one SEQlist kind (Base for Nucleotide, Amino acid for Peptide)."""
     return list(bnal_lists.bc_files(bc_dir(seq_kind_name, root), seq_kind_name))
+
+
+def bc_categories(root):
+    return bnal_lists.bc_files(root)
 
 
 # ---------------------------------------------------------------------------

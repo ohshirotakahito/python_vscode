@@ -16,6 +16,7 @@ import pandas as pd
 from common import paths
 from common.feature_store import JST, MANIFEST, _artifacts, _component, _write, fingerprint, list_versions
 from common.tdms_io import META_COLUMNS
+from common.file_review import region_numbers
 
 _SUFFIX = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_\-]*$')
 
@@ -28,13 +29,39 @@ def group_name(source, suffix):
     return _component(f'{source}_{suffix}')
 
 
+def group_base(source, version):
+    """Strip repeated automatic suffixes only from a known derived sample."""
+    if version and version.get('derived_from'):
+        return re.sub(r'(?:_r[0-9]+)+$', '', source) or source
+    return source
+
+
 def next_suffix(feature_set, source, root=None):
-    """First free r1, r2, ... for this source sample."""
+    """Continue after the largest existing automatic number."""
     root = Path(root) if root is not None else paths.feature_dir(feature_set)
-    number = 1
-    while (root / f'{source}_r{number}').exists():
-        number += 1
+    pattern = re.compile(re.escape(source) + r'_r([0-9]+)', re.I)
+    entries = root.iterdir() if root.exists() else ()
+    number = 1 + max((int(m[1]) for p in entries if (m := pattern.fullmatch(p.name))), default=0)
     return f'r{number}'
+
+
+def composition_keys(version, source, experiment, frame):
+    """Match the complete membership without transferring features or filter rules."""
+    origin = version.get('derived_from') or {}
+    if origin.get('sample') != source or (version.get('ex') or '') != (experiment or ''):
+        raise ValueError('元のサンプルまたは実験フォルダが一致しません。')
+    seconds = origin.get('region_seconds')
+    columns = ['sample_name', 'ex_id'] + (['region'] if seconds else [])
+    wanted = {tuple(key) for key in origin.get('regions' if seconds else 'files', [])}
+    if not wanted or frame.empty:
+        raise ValueError('取り込めるファイル・区間がありません。')
+    available = frame[columns].copy()
+    available['sample_name'] = available['sample_name'].astype(str)
+    available['ex_id'] = available['ex_id'].astype(str)
+    missing = wanted.difference(available.itertuples(index=False, name=None))
+    if missing:
+        raise ValueError(f'一致しないファイル・区間が {len(missing)} 件あります。選択は変更していません。')
+    return wanted
 
 
 def _text(values):
@@ -55,19 +82,48 @@ def _save(frame, path):
         frame.to_csv(path, index=False)
 
 
-def create_group(feature_set, source_version, name, files, *, rules=None, root=None, progress=None):
+def create_group(feature_set, source_version, name, files, *, rules=None, root=None, progress=None,
+                 edit_run_id=None, region_seconds=None, regions=None):
     """Copy the rows of ``files`` ([(sample_name, ex_id), ...]) into a new sample ``name``.
 
-    Returns the new version record. Refuses an existing name so groups are never overwritten.
+    An edit appends a version only for the same source and expected current group.
     """
     progress = progress or (lambda *args: None)
     root = Path(root) if root is not None else paths.feature_dir(feature_set)
     name = _component(name)
-    if (root / name).exists() or list_versions(feature_set, name, root=root):
+    versions = list_versions(feature_set, name, root=root)
+    editing_loaded = False
+    if edit_run_id is not None:
+        _, records = _group_manifests(feature_set, name, root)
+        if (not versions or versions[0]['run_id'] != edit_run_id
+                or not all(isinstance(r.get('derived_from'), dict) for r in records + versions)):
+            raise ValueError(f'{name} を編集できません。グループ一覧を更新してください。')
+        origin = versions[0]['derived_from']
+        editing_loaded = (name, edit_run_id) == (source_version['sample'], source_version['run_id'])
+        if not editing_loaded and (origin.get('sample'), origin.get('run_id')) != (
+                source_version['sample'], source_version['run_id']):
+            raise ValueError('作成時と同じ版の元のサンプルを読み込んでください。')
+        if models_using(feature_set, name):
+            raise ValueError(f'{name} は学習に使用済みです。新規作成を選んでください。')
+    elif (root / name).exists() or versions:
         raise ValueError(f'{name} は既にあります。別の名前にしてください。')
     wanted = {(str(a), str(b)) for a, b in files}
     if not wanted:
         raise ValueError('ファイルを1つ以上選んでください。')
+    selected = set(regions or [])
+    if region_seconds is not None:
+        if {(a, b) for a, b, _ in selected} != wanted:
+            raise ValueError('選択した区間とファイルが一致しません。')
+    elif selected:
+        raise ValueError('区間幅を指定してください。')
+
+    def selection_mask(names, experiments, starts):
+        keys = zip(_text(names), _text(experiments))
+        if region_seconds is None:
+            return np.fromiter((key in wanted for key in keys), dtype=bool, count=len(names))
+        bins = region_numbers(starts, region_seconds)
+        return np.fromiter(((a, b, n) in selected for (a, b), n in zip(keys, bins)),
+                           dtype=bool, count=len(names))
     source = source_version['sample']
     source_dir = Path(source_version['directory'])
     artifacts = _artifacts(source_dir, source, feature_set)
@@ -88,6 +144,11 @@ def create_group(feature_set, source_version, name, files, *, rules=None, root=N
                   derived_from={'sample': source, 'run_id': source_version['run_id'],
                                 'directory': str(source_dir), 'files': sorted(map(list, wanted)),
                                 'rules': [list(rule) for rule in (rules or [])]})
+    if editing_loaded and not origin.get('region_seconds'):
+        # Whole-file subsets can still be edited from the original extraction.
+        record['derived_from'].update({key: origin[key] for key in ('sample', 'run_id', 'directory') if key in origin})
+    if region_seconds is not None:
+        record['derived_from'].update(region_seconds=region_seconds, regions=sorted(map(list, selected)))
     if not isinstance(record.get('extracted_at'), str):
         record['extracted_at'] = record['derived_at']
     _write(directory / MANIFEST, record)
@@ -96,8 +157,8 @@ def create_group(feature_set, source_version, name, files, *, rules=None, root=N
             progress(0, 1, f'{name}: 波形特徴量を抽出')
             array = np.load(artifacts[0], allow_pickle=True)
             columns = META_COLUMNS[1:] if array.shape[1] == len(META_COLUMNS) - 1 else META_COLUMNS
-            keys = zip(_text(array[:, columns.index('sample_name')]), _text(array[:, columns.index('ex_id')]))
-            mask = np.fromiter((key in wanted for key in keys), dtype=bool, count=len(array))
+            mask = selection_mask(array[:, columns.index('sample_name')], array[:, columns.index('ex_id')],
+                                  array[:, columns.index('start')])
             subset = array[mask].copy()
             subset[:, columns.index('sample')] = name
             np.save(target[artifacts[0]], subset, allow_pickle=True)
@@ -106,7 +167,7 @@ def create_group(feature_set, source_version, name, files, *, rules=None, root=N
             meta_path, *others = artifacts
             progress(0, len(artifacts), f'{name}: meta を抽出')
             meta = _read(meta_path)
-            mask = [key in wanted for key in zip(_text(meta['sample_name']), _text(meta['ex_id']))]
+            mask = selection_mask(meta['sample_name'], meta['ex_id'], meta.get('start'))
             meta = meta.loc[mask].copy()
             if 'sample' in meta:
                 meta['sample'] = name
@@ -155,7 +216,7 @@ def list_groups(feature_set, root=None):
             continue
         if not records or not all(isinstance(r.get('derived_from'), dict) for r in records):
             continue
-        latest = max(records, key=lambda r: str(r.get('derived_at', '')))
+        latest = max(records, key=lambda r: (r.get('status') == 'complete', str(r.get('derived_at', ''))))
         groups.append({'name': folder.name, 'source': latest['derived_from'].get('sample', ''),
                        'files': len(latest['derived_from'].get('files', [])),
                        'event_count': latest.get('event_count'), 'derived_at': latest.get('derived_at', ''),
@@ -166,7 +227,9 @@ def list_groups(feature_set, root=None):
 def models_using(feature_set, name):
     """Saved models trained with this sample (they can no longer be re-run once it is deleted)."""
     from common.trained_models import list_models
-    return [m for m in list_models(feature_set) if name in (m.get('smns') or m.get('class_names') or [])]
+    return [m for m in list_models(feature_set)
+            if name in (m.get('smns') or m.get('class_names') or [])
+            or any(name in members for members in (m.get('sample_groups') or {}).values())]
 
 
 def delete_group(feature_set, name, root=None):
