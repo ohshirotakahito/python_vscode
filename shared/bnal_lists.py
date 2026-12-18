@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from shared import machinedb
 
 SEQ_KINDS = {'Nucleotide': 'Base', 'Peptide': 'Amino acid'}  # SEQlist の種類 -> 一緒に使う BC の種類
+ANALYSIS_KINDS = (*SEQ_KINDS, 'Glycans', 'Polymer')
 KIND_LABELS = {'Nucleotide': '核酸', 'Peptide': 'アミノ酸'}
 AMINO_ONLY = set('DEIKLPQV')  # letters no nucleobase BC table uses
 AMINO_NAMES = {'Ala', 'Val', 'Leu', 'Ile', 'Met', 'Phe', 'Trp', 'Tyr', 'Lys', 'Arg', 'His', 'Asp', 'Glu',
@@ -74,16 +75,20 @@ def bc_kind(bc):
     return 'Amino acid' if is_amino(bc) else 'Base'
 
 
-def _seq_kind_path(path):
+def kind_path(path):
     return Path(path).with_suffix('.csv.kind')
 
 
-def set_seq_kind(path, kind):
+def valid_seq_kind(kind):
+    return bool(kind and kind == kind.strip() and re.fullmatch(r'[^/\\\x00-\x1f\x7f]+', kind))
+
+
+def set_list_kind(path, kind):
     """Save the explicit group beside the CSV so all clients see the same group."""
-    if kind not in SEQ_KINDS:
+    if not valid_seq_kind(kind):
         raise ValueError(kind)
-    destination = _seq_kind_path(path)
-    f = NamedTemporaryFile(mode='w', encoding='ascii', dir=destination.parent, delete=False)
+    destination = kind_path(path)
+    f = NamedTemporaryFile(mode='w', encoding='utf-8', dir=destination.parent, delete=False)
     temporary = Path(f.name)
     try:
         with f:
@@ -93,12 +98,20 @@ def set_seq_kind(path, kind):
         temporary.unlink(missing_ok=True)
 
 
-def seq_file_kind(path):
+set_seq_kind = set_list_kind
+
+
+def explicit_kind(path):
     try:
-        kind = _seq_kind_path(path).read_text(encoding='ascii').strip()
+        kind = kind_path(path).read_text(encoding='utf-8').strip()
     except (FileNotFoundError, UnicodeDecodeError):
-        kind = None
-    if kind in SEQ_KINDS:
+        return None
+    return kind if valid_seq_kind(kind) else None
+
+
+def seq_file_kind(path, *, include_custom=False):
+    kind = explicit_kind(path)
+    if kind in SEQ_KINDS or (include_custom and kind):
         return kind
     return seq_kind(read_targets(path))
 
@@ -113,14 +126,20 @@ def _files(folder, kind_of):
     return out
 
 
-def seq_files(folder=None, kind=None):
-    """{csv name: 'Nucleotide' | 'Peptide' | None} in the SEQlist folder; with kind, only that kind."""
-    files = _files(folder or machinedb.SEQLIST, seq_file_kind)
+def seq_files(folder=None, kind=None, *, include_custom=False):
+    """Map CSV names to types, or to list categories when include_custom is set."""
+    files = _files(folder or machinedb.SEQLIST, lambda p: seq_file_kind(p, include_custom=include_custom))
     return {n: k for n, k in files.items() if kind is None or k == kind}
 
 
 def bc_files(folder=None, seq_kind_name=None):
-    """{csv name: 'Base' | 'Amino acid' | None} in the BC folder; with a SEQlist kind, only the BC used with it."""
-    files = _files(folder or machinedb.BC, lambda p: bc_kind(read_bc(p)))
-    want = SEQ_KINDS.get(seq_kind_name)
+    """List BC files, filtered by the corresponding analysis category when supplied."""
+    def category(path):
+        explicit = explicit_kind(path)
+        if explicit:
+            return SEQ_KINDS.get(explicit, explicit)
+        return bc_kind(read_bc(path))
+
+    files = _files(folder or machinedb.BC, category)
+    want = SEQ_KINDS.get(seq_kind_name, seq_kind_name)
     return {n: k for n, k in files.items() if want is None or k == want}

@@ -72,11 +72,21 @@ class ExtractTab(ttk.Frame):
         # 確認中のジョブ（確認中に追加したサンプルを同じ確認処理へ流し込むため）
         self._scan_job = None
 
+        ttk.Label(self, text="計測サーバー上のANAL済みtdmsファイルから特徴量を計算し、"
+                             "data/features/ 以下に保存します。").pack(anchor="w")
+        # 左：設定と操作ボタン／右：ファイル一覧・履歴・ログ（横に並べて一覧の行数を確保する）
+        body = ttk.PanedWindow(self, orient="horizontal")
+        body.pack(fill="both", expand=True, pady=(6, 0))
+        self._left = ttk.Frame(body)
+        right = ttk.Frame(body)
+        body.add(self._left, weight=0)
+        body.add(right, weight=1)
+
         self._build_form()
         self._build_actions()
 
-        self.sub = ttk.Notebook(self)
-        self.sub.pack(fill="both", expand=True, pady=(6, 0))
+        self.sub = ttk.Notebook(right)
+        self.sub.pack(fill="both", expand=True, padx=(8, 0))
         self._build_file_tab()
         self._build_history_tab()
         self.progress = ProgressPanel(self.sub, log_height=16)
@@ -89,10 +99,8 @@ class ExtractTab(ttk.Frame):
     # 設定欄
     # =====================
     def _build_form(self):
-        ttk.Label(self, text="計測サーバー上のANAL済みtdmsファイルから特徴量を計算し、"
-                             "data/features/ 以下に保存します。").pack(anchor="w")
-        form = ttk.LabelFrame(self, text="設定", padding=8)
-        form.pack(fill="x", pady=(6, 0))
+        form = ttk.LabelFrame(self._left, text="設定", padding=8)
+        form.pack(fill="x")
         form.columnconfigure(1, weight=1)
 
         self.method = tk.StringVar(value=next(
@@ -102,7 +110,7 @@ class ExtractTab(ttk.Frame):
         method_box.grid(row=0, column=1, sticky="w", pady=3)
         for label in METHODS:
             ttk.Radiobutton(method_box, text=label, value=label, variable=self.method).pack(
-                side="left", padx=(0, 16))
+                anchor="w", pady=1)
 
         self.server = tk.StringVar(value=SERVERS[0])
         self.share = tk.StringVar(value="analysis")
@@ -119,10 +127,10 @@ class ExtractTab(ttk.Frame):
         # 確認中に手入力で追加した分は、入力を終えた時点（Enter／欄から離れる）で確認に加える
         samples_entry.bind("<Return>", lambda _e: self._queue_added_samples())
         samples_entry.bind("<FocusOut>", lambda _e: self._queue_added_samples())
-        self.path_label = ttk.Label(form, text="", foreground=MUTED)
+        self.path_label = ttk.Label(form, text="", foreground=MUTED, wraplength=320)
         self.path_label.grid(row=5, column=1, columnspan=2, sticky="w")
         self.condition_note = tk.StringVar()
-        self._row(form, 6, "条件メモ（処理設定は変更しません）", ttk.Entry(form, textvariable=self.condition_note))
+        self._row(form, 6, "条件メモ\n（処理設定は変更しません）", ttk.Entry(form, textvariable=self.condition_note))
         # rme だけで使う設定（イベントの前後に足す幅）
         from common.baseline_window import DEFAULT_WINDOW_MS
         self.window_ms = tk.StringVar(value=str(DEFAULT_WINDOW_MS))
@@ -131,7 +139,8 @@ class ExtractTab(ttk.Frame):
         ttk.Spinbox(self.window_box, from_=0.1, to=100, increment=0.1, textvariable=self.window_ms,
                     width=6).pack(side="left")
         ttk.Label(self.window_box, text="イベントの前後それぞれに足す時間（0.5 ms = 5点）。隣のイベントとは重ねず、"
-                  "足りない点は取れた点の平均で埋めます。", foreground=MUTED).pack(side="left", padx=6)
+                  "足りない点は取れた点の平均で埋めます。", foreground=MUTED, wraplength=260,
+                  justify="left").pack(side="left", padx=6)
         for var in (self.method, self.server, self.share, self.ex, self.samples):
             var.trace_add("write", lambda *_: self._settings_changed())
         self.method.trace_add("write", lambda *_: self._update_method_options())
@@ -188,19 +197,21 @@ class ExtractTab(ttk.Frame):
                 text="設定が変わりました。「ファイルを確認」を押し直してください。", foreground=WARNING)
 
     def _build_actions(self):
-        bar = ttk.Frame(self)
+        bar = ttk.Frame(self._left)
         bar.pack(fill="x", pady=(6, 0))
-        self.scan_button = ttk.Button(bar, text="① ファイルを確認", command=self._scan)
+        buttons = ttk.Frame(bar)
+        buttons.pack(side="top", anchor="w")
+        self.scan_button = ttk.Button(buttons, text="① ファイルを確認", command=self._scan)
         self.scan_button.pack(side="left")
-        self.run_button = ttk.Button(bar, text="② 抽出を実行", command=self._run)
+        self.run_button = ttk.Button(buttons, text="② 抽出を実行", command=self._run)
         self.run_button.pack(side="left", padx=6)
-        self.open_button = ttk.Button(bar, text="保存先フォルダを開く",
+        self.open_button = ttk.Button(buttons, text="保存先フォルダを開く",
                                       command=lambda: open_path(self._feature_dir()))
         self.open_button.pack(side="left")
         self.scan_status = ttk.Label(bar, text="サンプルを選んで「ファイルを確認」を押すと、"
                                                "抽出できるファイルと抽出済みかどうかを一覧表示します。",
-                                     foreground=MUTED)
-        self.scan_status.pack(side="left", padx=12)
+                                     foreground=MUTED, wraplength=420, justify="left")
+        self.scan_status.pack(side="top", anchor="w", pady=(6, 0))
 
     def _on_busy(self, busy):
         if not busy:
@@ -335,7 +346,7 @@ class ExtractTab(ttk.Frame):
 
         ttk.Label(frame, text="行をクリックすると抽出する／しないが切り替わります（Shift/Ctrlで複数行を選んで"
                               "Spaceキーでまとめて切り替え）。ANALが無いファイルは選べません（測定ファイルが無くてもANALがあれば抽出できます）。",
-                  foreground=MUTED).pack(anchor="w")
+                  foreground=MUTED, wraplength=900, justify="left").pack(anchor="w")
 
         table = ttk.Frame(frame)
         table.pack(fill="both", expand=True, pady=(4, 0))
@@ -668,7 +679,7 @@ class ExtractTab(ttk.Frame):
         ttk.Label(frame, text="抽出を実行するたびに data/features/<rmb|rmc|rme>/extraction_runs.csv・"
                               "extraction_files.csv に記録されます（この機能を入れる前の抽出は記録されていません。"
                               "過去分の有無は「ファイル確認・選択」の抽出済み件数で確認できます）。",
-                  foreground=MUTED, wraplength=1200).pack(anchor="w", pady=(4, 4))
+                  foreground=MUTED, wraplength=900, justify="left").pack(anchor="w", pady=(4, 4))
 
         paned = ttk.PanedWindow(frame, orient="vertical")
         paned.pack(fill="both", expand=True)

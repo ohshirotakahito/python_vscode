@@ -5,6 +5,7 @@ from tkinter import filedialog, messagebox, ttk
 import pandas as pd
 import numpy as np
 from matplotlib.figure import Figure
+from matplotlib.transforms import offset_copy
 from matplotlib.widgets import SpanSelector
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
@@ -15,51 +16,11 @@ from lib.catalog import list_available_samples
 from lib.file_review import (comparison, event_histogram, file_histograms, histogram_markers, file_statistics, filter_files,
                              load_events, numeric_features, selected_events)
 from theme import INFO, MUTED, SELECTED, SURFACE, TEXT
-from widgets import CheckList, DataTable, ProgressPanel
+from widgets import CheckList, DataTable, ProgressPanel, ScrollableFrame
 
 SAMPLE_PALETTE = [('青', '#1f77b4'), ('橙', '#e66b00'), ('緑', '#228b22'),
                   ('赤', '#d62728'), ('紫', '#8045ad'), ('茶', '#8c564b'),
                   ('桃', '#c52f89'), ('黒', '#222222')]
-
-
-def stack_info_boxes(info_ax, boxes, renderer, sizes=(9, 8, 7, 6)):
-    """Place statistics boxes below the legend of ``info_ax`` so nothing overlaps.
-
-    Boxes are chained top-down under the legend; when the next one would run past the bottom
-    of the panel a new column starts to the right of the widest box so far. If the columns do
-    not fit the figure width the font is made smaller and the boxes are laid out again.
-    """
-    legend = info_ax.get_legend()
-    # Top edge every column starts from: just below the legend, or the top of the panel.
-    top_anchor, top_y, top_gap = (legend, 0, -10) if legend is not None else (info_ax.transAxes, 1, -6)
-    panel_bottom = info_ax.get_window_extent(renderer).y0
-    figure_right = info_ax.figure.bbox.x1
-    placed = []
-    for size in sizes:
-        for artist in placed:
-            artist.remove()
-        placed, column = [], []
-        style = dict(textcoords='offset points', va='top', ha='left', fontsize=size, color='#111111',
-                     annotation_clip=False)
-        for text, color in boxes:
-            frame = dict(facecolor='white', edgecolor=color, linewidth=1.5, alpha=1, pad=4)
-            if column:   # directly below the previous box (the gap covers both boxes' padding)
-                box = info_ax.annotate(text, xy=(0, 0), xycoords=column[-1], xytext=(0, -12), bbox=frame, **style)
-            else:
-                box = info_ax.annotate(text, xy=(0, top_y), xycoords=top_anchor, xytext=(4, top_gap),
-                                       bbox=frame, **style)
-            if column and box.get_window_extent(renderer).y0 - 6 < panel_bottom:
-                box.remove()   # start a new column right of the widest box so far
-                widest = max(column, key=lambda t: t.get_window_extent(renderer).x1)
-                box = info_ax.annotate(text, xy=(1, top_y), xycoords=(widest, top_anchor),
-                                       xytext=(14, top_gap), bbox=frame, **style)
-                column = []
-            box.set_in_layout(False)
-            column.append(box)
-            placed.append(box)
-        if not placed or max(b.get_window_extent(renderer).x1 for b in placed) + 6 <= figure_right:
-            break
-    return placed
 
 
 # Initial histogram x-range (lower, upper); 「自動範囲に戻す」 still switches to auto.
@@ -67,10 +28,11 @@ DEFAULT_HIST_RANGE = (0.0, 100.0)
 
 
 class ReviewTab(InspectionVersions, ttk.Frame):
-    def __init__(self, master, runner, on_train=None, *, workspace_tabs=False):
+    def __init__(self, master, runner, on_train=None, *, workspace_tabs=False, on_features_changed=None):
         super().__init__(master, padding=10)
         self.runner = runner
         self.on_train = on_train
+        self.on_features_changed = on_features_changed or self.refresh_samples
         self.loaded_selection = None
         self.events = pd.DataFrame()
         self.files = pd.DataFrame()
@@ -98,6 +60,13 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         right = ttk.Frame(pane)
         pane.add(left, weight=1)
         pane.add(right, weight=4)
+        if not workspace_tabs:
+            # 初回のみ、横幅1900pxでサンプル欄を約525pxにする。以後は手動調整を維持。
+            def initial_split(event):
+                if event.width > 1:
+                    pane.unbind('<Configure>', binding)
+                    pane.sashpos(0, round(event.width * .28))
+            binding = pane.bind('<Configure>', initial_split, add='+')
         ttk.Label(left, text='特徴量セット / サンプル').pack(anchor='w')
         self.feature_set = tk.StringVar(value='rmc')
         combo = ttk.Combobox(left, textvariable=self.feature_set, values=['rmb', 'rmc', 'rmd', 'rme'], state='readonly')
@@ -146,32 +115,41 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.summary = ttk.Label(right, text='サンプルを選んで読み込んでください')
         self.summary.pack(anchor='w')
         ttk.Label(right, text='全ファイル = 読み込んだサンプルの全イベント。欠損値は特徴量ごとに除外。標準偏差は標本標準偏差。').pack(anchor='w')
-        plot_bar = ttk.Frame(right)
+        actions = ttk.Frame(right)
+        actions.pack(fill='x')
+        body = ttk.Frame(right)
+        body.pack(fill='both', expand=True)
+        settings = ScrollableFrame(body)
+        settings.canvas.configure(width=330)
+        settings.pack(side='left', fill='y', padx=(0, 8))
+        conditions = settings.inner
+        plot = ttk.Frame(body)
+        plot.pack(side='left', fill='both', expand=True)
+        plot_bar = ttk.Frame(conditions)
         plot_bar.pack(fill='x', pady=6)
-        ttk.Label(plot_bar, text='表示する指標').pack(side='left')
+        ttk.Label(plot_bar, text='表示する指標').pack(anchor='w')
         self.metric = tk.StringVar()
         self.metrics = ttk.Combobox(plot_bar, textvariable=self.metric, state='readonly', width=30)
-        self.metrics.pack(side='left', padx=6)
+        self.metrics.pack(fill='x', pady=2)
         self.metrics.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
         ttk.Button(plot_bar, text='この指標で絞り込む', command=self._use_metric).pack(side='left')
-        ttk.Button(plot_bar, text='統計表を表示', command=self._show_tables).pack(side='right')
-        # Kept in this always-visible bar: the left column is cut off on short screens.
-        self.group_button = ttk.Button(plot_bar, text='選んだファイルで新しいグループを作成',
+        ttk.Button(actions, text='統計表を表示', command=self._show_tables).pack(side='left')
+        self.group_button = ttk.Button(actions, text='グループを作成・編集',
                                        command=lambda: open_group_dialog(self))
-        self.group_button.pack(side='right', padx=6)
-        self.group_delete_button = ttk.Button(plot_bar, text='グループを削除',
+        self.group_button.pack(side='left', padx=6)
+        self.group_delete_button = ttk.Button(actions, text='グループを削除',
                                               command=lambda: open_group_delete_dialog(self))
-        self.group_delete_button.pack(side='right')
-        hist_bar = ttk.Frame(right)
+        self.group_delete_button.pack(side='left')
+        hist_bar = ttk.Frame(conditions)
         hist_bar.pack(fill='x', pady=4)
         self.plot_mode = tk.StringVar(value='全イベントのヒストグラム')
         mode = ttk.Combobox(hist_bar, textvariable=self.plot_mode,
                            values=['ファイル別指標', '全イベントのヒストグラム'], state='readonly', width=25)
-        mode.pack(side='left')
+        mode.pack(fill='x', pady=(0, 4))
         mode.bind('<<ComboboxSelected>>', lambda _: self._mode_changed())
         ttk.Label(hist_bar, text='イベント指標').pack(side='left', padx=5)
         self.hist_feature = tk.StringVar()
-        self.hist_features = ttk.Combobox(hist_bar, textvariable=self.hist_feature, state='readonly', width=18)
+        self.hist_features = ttk.Combobox(hist_bar, textvariable=self.hist_feature, state='readonly', width=12)
         self.hist_features.pack(side='left')
         self.hist_features.bind('<<ComboboxSelected>>', lambda _: self._reset_hist_range())
         ttk.Label(hist_bar, text='ビン数').pack(side='left', padx=5)
@@ -180,82 +158,90 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         bins.pack(side='left')
         bins.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
         self.hist_percent = tk.BooleanVar(value=False)
-        ttk.Checkbutton(hist_bar, text='各集団内の割合（%）', variable=self.hist_percent,
-                        command=lambda: self._normalization_changed('percent')).pack(side='left', padx=6)
+        ttk.Checkbutton(conditions, text='各集団内の割合（%）', variable=self.hist_percent,
+                        command=lambda: self._normalization_changed('percent')).pack(anchor='w')
         self.hist_normalized = tk.BooleanVar(value=False)
-        layout_bar = ttk.Frame(right)
+        layout_bar = ttk.Frame(conditions)
         layout_bar.pack(fill='x', pady=2)
         ttk.Checkbutton(layout_bar, text='総カウントを10,000に正規化', variable=self.hist_normalized,
-                        command=lambda: self._normalization_changed('normalized')).pack(side='left', padx=5)
-        ttk.Label(layout_bar, text='ヒストグラム配置').pack(side='left')
+                        command=lambda: self._normalization_changed('normalized')).pack(anchor='w')
+        ttk.Label(layout_bar, text='ヒストグラム配置').pack(anchor='w')
         self.hist_layout = tk.StringVar(value='同じ図に重ねる')
         layout = ttk.Combobox(layout_bar, textvariable=self.hist_layout,
                               values=['サンプル別', '同じ図に重ねる', 'ファイル別に重ねる', 'ファイル別に並べる'],
                               state='readonly', width=20)
-        layout.pack(side='left', padx=5)
+        layout.pack(fill='x', pady=2)
         layout.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
         self.show_markers = tk.BooleanVar(value=True)
         ttk.Checkbutton(layout_bar, text='統計の縦線・数値を表示', variable=self.show_markers,
-                        command=self._draw_plot).pack(side='left')
-        marker_bar = ttk.Frame(right)
+                        command=self._draw_plot).pack(anchor='w')
+        marker_bar = ttk.Frame(conditions)
         marker_bar.pack(fill='x', pady=2)
-        ttk.Label(marker_bar, text='表示する統計').pack(side='left', padx=5)
+        ttk.Label(marker_bar, text='表示する統計').grid(row=0, column=0, columnspan=2, sticky='w')
         self.marker_selection = {}
-        for name, label in [('Mean', 'Mean（平均）'), ('Mode*', 'Mode（最頻ビン）'),
-                            ('Q1', 'Q1（25%）'), ('Median', 'Median / Q2（50%）'), ('Q3', 'Q3（75%）')]:
-            variable = self.marker_selection[name] = tk.BooleanVar(value=True)
+        for index, (name, label) in enumerate([
+            ('Mean', 'Mean（平均）'), ('Mode*', 'Mode（最頻ビン）'),
+            ('Q1', 'Q1（25%）'), ('Median', 'Median / Q2（50%）'), ('Q3', 'Q3（75%）'),
+        ]):
+            variable = self.marker_selection[name] = tk.BooleanVar(value=(name == 'Mean'))
             ttk.Checkbutton(marker_bar, text=label, variable=variable,
-                            command=self._draw_plot).pack(side='left', padx=3)
-        visibility_bar = ttk.Frame(right)
+                            command=self._draw_plot).grid(row=1 + index // 2, column=index % 2, sticky='w')
+        visibility_bar = ttk.Frame(conditions)
         visibility_bar.pack(fill='x', pady=2)
-        ttk.Label(visibility_bar, text='ヒストグラムの表示対象').pack(side='left', padx=5)
+        ttk.Label(visibility_bar, text='ヒストグラムの表示対象').pack(anchor='w')
         self.hist_population = tk.StringVar(value='All と Selected')
         population = ttk.Combobox(visibility_bar, textvariable=self.hist_population,
                                   values=['All と Selected', 'All のみ', 'Selected のみ'],
                                   state='readonly', width=20)
-        population.pack(side='left', padx=5)
+        population.pack(fill='x', pady=2)
         population.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
-        color_bar = ttk.Frame(right)
+        color_bar = ttk.Frame(conditions)
         color_bar.pack(fill='x', pady=3)
-        ttk.Label(color_bar, text='色を変更するサンプル').pack(side='left')
+        ttk.Label(color_bar, text='色を変更するサンプル').pack(anchor='w')
         self.color_sample = tk.StringVar()
         self.color_samples = ttk.Combobox(color_bar, textvariable=self.color_sample,
                                           state='readonly', width=22)
-        self.color_samples.pack(side='left', padx=5)
+        self.color_samples.pack(fill='x', pady=2)
         self.color_samples.bind('<<ComboboxSelected>>', lambda _: self._update_color_buttons())
         self.color_buttons = {}
+        palette = ttk.Frame(color_bar)
+        palette.pack(anchor='w')
         for name, color in SAMPLE_PALETTE:
-            button = tk.Button(color_bar, text=name, background=color, foreground='white',
+            button = tk.Button(palette, text=name, background=color, foreground='white',
                                activebackground=color, activeforeground='white', width=3,
                                command=lambda c=color: self._set_sample_color(c))
             button.pack(side='left', padx=2)
             self.color_buttons[color] = button
-        ttk.Button(color_bar, text='標準色に戻す', command=self._reset_sample_color).pack(side='left', padx=5)
-        range_bar = ttk.Frame(right)
+        ttk.Button(color_bar, text='標準色に戻す', command=self._reset_sample_color).pack(anchor='w', pady=2)
+        range_bar = ttk.Frame(conditions)
         range_bar.pack(fill='x', pady=4)
         ttk.Label(range_bar, text='横軸範囲　下限').pack(side='left')
         self.range_min = tk.StringVar(value='0')
         self.range_max = tk.StringVar(value=f'{DEFAULT_HIST_RANGE[1]:g}')
-        ttk.Entry(range_bar, textvariable=self.range_min, width=12).pack(side='left', padx=4)
+        ttk.Entry(range_bar, textvariable=self.range_min, width=9).pack(side='left', padx=4)
         ttk.Label(range_bar, text='上限').pack(side='left')
-        ttk.Entry(range_bar, textvariable=self.range_max, width=12).pack(side='left', padx=4)
-        ttk.Button(range_bar, text='範囲を適用', command=self._apply_hist_range).pack(side='left')
-        ttk.Button(range_bar, text='自動範囲に戻す', command=self._reset_hist_range).pack(side='left', padx=4)
+        ttk.Entry(range_bar, textvariable=self.range_max, width=9).pack(side='left', padx=4)
+        range_actions = ttk.Frame(conditions)
+        range_actions.pack(fill='x')
+        ttk.Button(range_actions, text='範囲を適用', command=self._apply_hist_range).pack(side='left')
+        ttk.Button(range_actions, text='自動範囲に戻す', command=self._reset_hist_range).pack(side='left', padx=4)
         self.drag_range = tk.BooleanVar(value=False)
-        ttk.Checkbutton(range_bar, text='ドラッグで範囲指定', variable=self.drag_range,
-                        command=self._draw_plot).pack(side='left')
-        ttk.Label(right, text='色：サンプル　散布図の塗りつぶし：選択／白抜き：対象外　ヒストグラムの実線：選択／破線：全体').pack(anchor='w')
-        self.figure = Figure(figsize=(8, 5), dpi=100)
+        ttk.Checkbutton(conditions, text='ドラッグで範囲指定', variable=self.drag_range,
+                        command=self._draw_plot).pack(anchor='w')
+        ttk.Label(conditions, wraplength=300, text='色：サンプル　散布図の塗りつぶし：選択／白抜き：対象外　ヒストグラムの実線：選択／破線：全体').pack(anchor='w')
+        self.figure = Figure(figsize=(6, 5), dpi=100)
         self.axes = self.figure.add_subplot(111)
-        self.canvas = FigureCanvasTkAgg(self.figure, master=right)
-        self.canvas.get_tk_widget().pack(fill='both', expand=True)
-        self.toolbar = NavigationToolbar2Tk(self.canvas, right)
+        self.canvas = FigureCanvasTkAgg(self.figure, master=plot)
+        self.toolbar = NavigationToolbar2Tk(self.canvas, plot, pack_toolbar=False)
         self.toolbar.update()
         self.canvas.mpl_connect('pick_event', self._pick_file)
-        self.point_info = ttk.Label(right, text='', wraplength=850)
-        self.point_info.pack(anchor='w')
-        bar = ttk.Frame(right)
-        bar.pack(fill='x')
+        self.point_info = ttk.Label(plot, text='', wraplength=600)
+        plot.bind('<Configure>', lambda event: self.point_info.configure(wraplength=max(1, event.width)))
+        bar = ttk.Frame(plot)
+        bar.pack(side='bottom', fill='x')
+        self.point_info.pack(side='bottom', anchor='w')
+        self.toolbar.pack(side='bottom', fill='x')
+        self.canvas.get_tk_widget().pack(fill='both', expand=True)
         ttk.Button(bar, text='ファイル一覧をCSV保存', command=lambda: self._export(self.filtered)).pack(side='left')
         ttk.Button(bar, text='比較統計をCSV保存', command=lambda: self._export(self.result)).pack(side='left', padx=4)
         runner.add_busy_listener(lambda busy: self.load_button.configure(state='disabled' if busy else 'normal'))
@@ -492,6 +478,7 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         for selector in self.range_selectors:
             selector.disconnect_events()
         self.range_selectors.clear()
+        self.figure.set_layout_engine('none')
         self.figure.clear()
         self.axes = self.figure.add_subplot(111)
         self.point_info.configure(text='')
@@ -576,8 +563,10 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 self.events, self.subset, feature, bins=int(self.hist_bins.get()), value_range=value_range)
             self.figure.clear()
             if self.hist_layout.get().startswith('ファイル別'):
-                self._draw_file_histograms(feature, edges)
+                fit_legend = self._draw_file_histograms(feature, edges)
                 self.figure.tight_layout()
+                if fit_legend:
+                    fit_legend()
                 self.canvas.draw_idle()
                 return
             samples = list(self.events['sample'].unique())
@@ -587,13 +576,9 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             show_selected = self.hist_population.get() != 'All のみ'
             columns = min(2, len(samples))
             rows = int(np.ceil(len(samples) / columns))
-            grid = self.figure.add_gridspec(1 if overlay else rows, 2 if overlay else columns * 2,
-                                           width_ratios=[3, 2] if overlay else [3, 2] * columns)
+            grid = self.figure.add_gridspec(1 if overlay else rows, 1 if overlay else columns)
             shared_ax = self.figure.add_subplot(grid[0, 0]) if overlay else None
-            shared_info = self.figure.add_subplot(grid[0, 1]) if overlay else None
-            if shared_info is not None:
-                shared_info.axis('off')
-            info_boxes = {}
+            legends = {}
             for index, sample in enumerate(samples):
                 all_events = self.events.loc[self.events['sample'].eq(sample)]
                 subset = self.subset.loc[self.subset['sample'].eq(sample)]
@@ -601,31 +586,23 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                     all_events, subset, feature, bins=edges, percent=self.hist_percent.get(),
                     normalize_to=10000 if self.hist_normalized.get() else None)
                 color = colors[sample]
-                ax = shared_ax if overlay else self.figure.add_subplot(grid[index // columns, (index % columns) * 2])
-                info_ax = shared_info if overlay else self.figure.add_subplot(grid[index // columns, (index % columns) * 2 + 1])
-                info_ax.axis('off')
+                ax = shared_ax if overlay else self.figure.add_subplot(grid[index // columns, index % columns])
                 ax.set_title('Samples' if overlay else f'Sample {sample}')
+                groups = []
                 if show_all:
-                    ax.stairs(all_counts, edges, color=color, linestyle='--', linewidth=2,
-                              label=f'{sample}: All (n={n_all:,})')
+                    handle = ax.stairs(all_counts, edges, color=color, linestyle='--', linewidth=2)
+                    groups.append(('All', all_events, n_all, handle))
                 if show_selected:
-                    ax.stairs(chosen_counts, edges, color=color, linewidth=2.5,
-                              label=f'{sample}: Selected (n={n_chosen:,})')
+                    handle = ax.stairs(chosen_counts, edges, color=color, linewidth=2.5)
+                    groups.append(('Selected', subset, n_chosen, handle))
                 ax.set_xlim(edges[0], edges[-1])
                 ax.set_xlabel(feature)
                 ax.set_ylabel('Events (normalized to 10,000)' if self.hist_normalized.get()
                               else 'Events (%)' if self.hist_percent.get() else 'Event count')
                 ax.grid(alpha=.25)
-                info_ax.legend(*ax.get_legend_handles_labels(), fontsize=10, loc='upper left', framealpha=1)
-                boxes = info_boxes.setdefault(info_ax, [])
-                groups = []
-                if self.show_markers.get():
-                    if show_all:
-                        groups.append(('All', all_events))
-                    if show_selected:
-                        groups.append(('Selected', subset))
-                for group, frame in groups:
-                    markers = histogram_markers(frame, feature, edges)
+                entries = legends.setdefault(ax, [])
+                for group, frame, count, handle in groups:
+                    markers = histogram_markers(frame, feature, edges) if self.show_markers.get() else {}
                     lines = []
                     styles = {'Mean': '-', 'Mode*': ':', 'Q1': '--', 'Median': '-.', 'Q3': '--'}
                     for name, value in markers.items():
@@ -636,15 +613,18 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                             ax.axvline(value, color=color, linestyle=styles[name], linewidth=1.5,
                                        alpha=1)
                         lines.append(f'{name}={value:.5g}' + (' (outside)' if np.isfinite(value) and not visible else ''))
-                    if lines:
-                        boxes.append((f'{sample} {group}\n' + '\n'.join(lines), color))
+                    details = ['  '.join(lines[i:i + 2]) for i in range(0, len(lines), 2)]
+                    entries.append((handle, '\n'.join([f'{sample}: {group} (n={count:,})', *details])))
                 if self.drag_range.get() and (not overlay or index == 0):
                     selector = SpanSelector(ax, self._drag_hist_range, 'horizontal',
                                             useblit=True, props=dict(alpha=.25, facecolor='#2563eb'))
                     self.range_selectors.append(selector)
-            self.figure.tight_layout()
-            for info_ax, boxes in info_boxes.items():
-                stack_info_boxes(info_ax, boxes, self.figure.canvas.get_renderer())
+            for ax, entries in legends.items():
+                handles, labels = zip(*entries)
+                ax.legend(handles, labels, loc='upper center', bbox_to_anchor=(.5, 0),
+                          bbox_transform=offset_copy(ax.transAxes, fig=self.figure, y=-31, units='points'),
+                          ncols=2 if overlay else 1, fontsize=8, framealpha=1)
+            self.figure.set_layout_engine('tight')
             self.point_info.configure(text=(
                 f'全ファイル：{total:,} 件 / 選択ファイル：{chosen:,} 件（有限のイベント値のみ）。'
                 'サンプル別に共通のビン境界で比較。範囲外の値は表示しません。'
@@ -652,7 +632,6 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 + (' 割合の分母は各サンプル・各集団の全有効イベント数です。' if self.hist_percent.get() else '')))
             if self.hist_normalized.get():
                 self.point_info.configure(text='各サンプル・全体／選択それぞれの全有効イベント数を10,000に正規化。範囲外も分母に含むため、表示範囲内の合計は10,000未満になる場合があります。')
-        self.figure.tight_layout()
         self.canvas.draw_idle()
 
     def _draw_file_histograms(self, feature, edges):
@@ -708,14 +687,15 @@ class ReviewTab(InspectionVersions, ttk.Frame):
             header_lines = 1 + len(chosen_markers)
             panel_height = self.figure.get_figheight() * 72 * .82 / rows
             per_column = max(1, int((panel_height - header_lines * (size + 1) * 1.25) / (size * 1.2 + 2)))
-            text_columns = max(int(np.ceil(sum(f['sample'] == s for f in files) / per_column)) for s in samples)
-            grid = self.figure.add_gridspec(rows, columns * 2, width_ratios=[3, 1.3 * text_columns] * columns)
+            grid = self.figure.add_gridspec(rows, columns * 2, width_ratios=[3, 1] * columns)
+            legends = []
             renderer = self.figure.canvas.get_renderer()
             cmap = colormaps['viridis']
             for index, sample in enumerate(samples):
                 ax = self.figure.add_subplot(grid[index // columns, (index % columns) * 2])
                 info = self.figure.add_subplot(grid[index // columns, (index % columns) * 2 + 1])
                 info.axis('off')
+                legends.append(info)
                 group = [f for f in files if f['sample'] == sample]
                 norm = Normalize(0, max(len(group) - 1, 1))
                 lines = []
@@ -765,6 +745,22 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 bar.set_ticks(ticks, labels=[group[t]['label'] for t in ticks])
                 bar.set_label('File (order of #)')
                 axes.append(ax)
+                for label in info.texts:
+                    label.set_in_layout(False)  # 凡例幅は下で実測して確保する
+
+            def fit_legend():
+                # クリック時の太字と複数列も含め、実際の文字幅に合わせる。
+                widths = [0.] * columns
+                for i, legend in enumerate(legends):
+                    right = max(t.get_window_extent(renderer).x1 for t in legend.texts)
+                    widths[i % columns] = max(widths[i % columns], right - legend.bbox.x0)
+                usable = legends[0].bbox.width * 4
+                ratios = []
+                for width in widths:
+                    reserve = min(usable * .6, width * 1.12 + renderer.points_to_pixels(4))
+                    ratios.extend([usable - reserve, reserve])
+                grid.set_width_ratios(ratios)
+                self.figure.subplots_adjust()
             for key, artists in self._file_artists.items():
                 for artist in artists:
                     artist.base_style = (artist.get_alpha(), artist.get_linewidth(), artist.get_zorder())
@@ -814,6 +810,8 @@ class ReviewTab(InspectionVersions, ttk.Frame):
                 self.range_selectors.append(SpanSelector(ax, self._drag_hist_range, 'horizontal', useblit=True,
                                                          props=dict(alpha=.25, facecolor='#2563eb')))
         self.point_info.configure(text=text + style_note + note + '範囲外の値は表示しません。')
+        if self.hist_layout.get() == 'ファイル別に重ねる':
+            return fit_legend
 
     def _apply_hist_range(self):
         try:

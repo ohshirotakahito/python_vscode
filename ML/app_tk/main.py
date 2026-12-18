@@ -9,6 +9,7 @@ Streamlit版（ML/app/）と同じ処理（各スクリプトの run_*() と ML/
 デスクトップアプリの画面から呼び出す。ブラウザ・サーバーは使わない。
 """
 
+from importlib import import_module
 import multiprocessing
 import os
 import sys
@@ -68,52 +69,67 @@ def main():
             foreground=ACCENT if busy else MUTED)
     runner.add_status_listener(show_activity)
 
-    # 各タブの import は Tk 作成後に行う（重いライブラリの読み込み中もウィンドウを出すため）
-    from tab_browser import BrowserTab
-    from tab_extract import ExtractTab
-    from tab_predict import PredictTab
-    from tab_stat import StatTab
-    from tab_review import ReviewTab
-    from tab_cluster import ClusterTab
-    from tab_train import TrainTab
-
     notebook = ttk.Notebook(root)
     notebook.pack(fill="both", expand=True, padx=6, pady=6)
-
-    browser = BrowserTab(notebook)
-    stat = StatTab(notebook, runner)
+    pages = {}
     tabs = {}
 
     def open_review_training(feature_set, samples, versions, rules):
-        if tabs['train'].apply_review_selection(feature_set, samples, versions, rules):
-            notebook.select(tabs['train'])
-
-    review = ReviewTab(notebook, runner, on_train=open_review_training)
-    cluster = ClusterTab(notebook, runner)
+        train = load_tab('train')
+        if train.apply_review_selection(feature_set, samples, versions, rules):
+            notebook.select(pages['train'])
 
     def features_changed():
-        # 抽出が終わったら、各タブのサンプル一覧を最新にする
-        for tab in (stat, review, cluster, tabs["train"], tabs["predict"]):
-            tab.refresh_samples()
+        for key in ('stat', 'review', 'cluster', 'train', 'predict'):
+            if key in tabs:
+                tabs[key].refresh_samples()
 
     def runs_changed():
-        browser.refresh()
-        # 学習が終わったら、混合予測タブの学習器一覧も最新にする
-        if "predict" in tabs:
-            tabs["predict"].refresh_models()
+        if 'browser' in tabs:
+            tabs['browser'].refresh()
+        if 'predict' in tabs:
+            tabs['predict'].refresh_models()
 
-    extract = ExtractTab(notebook, runner, on_features_changed=features_changed)
-    tabs["train"] = TrainTab(notebook, runner, on_runs_changed=runs_changed)
-    tabs["predict"] = PredictTab(notebook, runner, on_runs_changed=runs_changed,
-                                 on_open_train=lambda: notebook.select(tabs["train"]))
+    definitions = {
+        'extract': ('① 特徴量抽出', 'ExtractTab', (runner,), dict(on_features_changed=features_changed)),
+        'stat': ('② 統計ヒストグラム', 'StatTab', (runner,), {}),
+        'review': ('抽出ファイル精査', 'ReviewTab', (runner,),
+                   dict(on_train=open_review_training, on_features_changed=features_changed)),
+        'cluster': ('教師なし学習', 'ClusterTab', (runner,), dict(on_features_changed=features_changed)),
+        'train': ('③ 学習・評価', 'TrainTab', (runner,), dict(on_runs_changed=runs_changed)),
+        'browser': ('④ 結果ブラウザ', 'BrowserTab', (), {}),
+        'predict': ('⑤ 混合予測', 'PredictTab', (runner,),
+                    dict(on_runs_changed=runs_changed, on_open_train=lambda: notebook.select(pages['train']))),
+    }
+    loading = {}
+    page_keys = {}
+    for key, (title, _, _, _) in definitions.items():
+        page = pages[key] = ttk.Frame(notebook)
+        loading[key] = ttk.Label(page, text='読み込み中…', padding=12)
+        loading[key].pack(anchor='w')
+        page_keys[str(page)] = key
+        notebook.add(page, text=title)
 
-    notebook.add(extract, text="① 特徴量抽出")
-    notebook.add(stat, text="② 統計ヒストグラム")
-    notebook.add(review, text="抽出ファイル精査")
-    notebook.add(cluster, text="教師なし学習")
-    notebook.add(tabs["train"], text="③ 学習・評価")
-    notebook.add(browser, text="④ 結果ブラウザ")
-    notebook.add(tabs["predict"], text="⑤ 混合予測")
+    def load_tab(key):
+        if key not in tabs:
+            _, class_name, args, kwargs = definitions[key]
+            tab_class = getattr(import_module(f'tab_{key}'), class_name)
+            tab = tab_class(pages[key], *args, **kwargs)
+            loading[key].destroy()
+            tab.pack(fill='both', expand=True)
+            tabs[key] = tab
+        return tabs[key]
+
+    def load_selected():
+        key = page_keys[notebook.select()]
+        root.update_idletasks()
+        try:
+            load_tab(key)
+        except Exception:
+            loading[key].configure(text='読み込みに失敗しました。')
+            raise
+
+    notebook.bind('<<NotebookTabChanged>>', lambda _event: load_selected())
 
     def on_close():
         busy = runner.busy

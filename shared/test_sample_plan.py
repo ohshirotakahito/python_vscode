@@ -68,6 +68,28 @@ class SamplePlanTests(TestCase):
 
 
 class BnalListsTests(TestCase):
+    def test_bc_category_is_explicit_for_glycans_and_polymer(self):
+        with TemporaryDirectory() as tmp:
+            for name in ('legacy', 'Glycans', 'Polymer'):
+                path = Path(tmp, name + '.csv')
+                path.write_text('0,B,Baseline,0,0,2\n', encoding='ascii')
+                if name != 'legacy':
+                    bnal_lists.set_list_kind(path, name)
+            self.assertEqual(bnal_lists.bc_files(tmp, 'Nucleotide'), {'legacy.csv': 'Base'})
+            self.assertEqual(bnal_lists.bc_files(tmp, 'Glycans'), {'Glycans.csv': 'Glycans'})
+            self.assertEqual(bnal_lists.bc_files(tmp, 'Polymer'), {'Polymer.csv': 'Polymer'})
+
+    def test_custom_category_is_saved_without_changing_sample_type_detection(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp, 'example.csv')
+            original = b'example,ACGT,4\r\n'
+            path.write_bytes(original)
+            bnal_lists.set_seq_kind(path, '追加分類')
+            self.assertEqual(bnal_lists.seq_files(tmp, '追加分類', include_custom=True),
+                             {'example.csv': '追加分類'})
+            self.assertEqual(bnal_lists.seq_files(tmp), {'example.csv': 'Nucleotide'})
+            self.assertEqual(path.read_bytes(), original)
+
     def test_explicit_csv_kind_can_override_detection_and_be_changed(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp, 'xx.csv')

@@ -222,8 +222,10 @@ class CopyTest(unittest.TestCase):
                 jobs = core.plan_batch(specs)
             self.assertEqual([p.numbers['10k'] for _,p,_ in jobs], [[1],[2]])
             self.assertFalse(local.exists())
-            results = core.execute_batch(jobs, lambda s: None)
+            states = []
+            results = core.execute_batch(jobs, lambda s: None, on_state=lambda *s: states.append(s))
             self.assertEqual([r[3] for r in results], ['完了','完了'])
+            self.assertEqual(states, [(1, 1, 'コピー中'), (1, 1, '完了'), (2, 2, 'コピー中'), (2, 2, '完了')])
             self.assertEqual(len(core.history(legacy, local)), 2)
             for row in core.history(legacy, local):
                 self.assertEqual((row[1], row[5]), ('SS', 'SS'))
@@ -238,8 +240,10 @@ class CopyTest(unittest.TestCase):
             saved.write_text('BAD')
             jobs = core.plan_batch(specs)
             self.assertFalse(any(i.status=='競合' for _,p,_ in jobs for i in p.items))
-            results = core.execute_batch(jobs, lambda s: None)
+            states = []
+            results = core.execute_batch(jobs, lambda s: None, on_state=lambda *s: states.append(s))
             self.assertEqual([r[3] for r in results], ['失敗（以降停止）','未実行'])
+            self.assertEqual(states, [(1, 1, 'コピー中'), (1, 1, '失敗（以降停止）'), (2, 2, '未実行')])
             self.assertEqual(saved.read_text(), 'BAD')
             other = root/'other'/'OXT'
             for sub in ('OXT_10k_Sample/T', 'OXT_100k_Sample'):

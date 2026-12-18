@@ -42,6 +42,27 @@ def plan_summary(entry):
             f"{'BNAL' + bnal if bnal != PLAN_BNAL[0] else 'BNAL未分類'}")
 
 
+# 一括コピー中のセットの行の色: (タグ, ui_theme.row の色, 濃さ)。後ろほど優先（名前の不一致の橙より上）
+SET_STATE_COLORS = [('set_waiting', 'neutral', 0.18), ('set_unstarted', 'neutral', 0.10),
+                    ('set_running', 'info', 0.40), ('set_done', 'success', 0.32),
+                    ('set_warning', 'warning', 0.36), ('set_failed', 'danger', 0.40)]
+
+
+def set_progress(states):
+    """One set's experiment states (core.execute_batch) -> (進捗 text, row tag)."""
+    total = len(states)
+    done = sum(s in ('完了', '警告あり') for s in states)
+    if any(s == '失敗（以降停止）' for s in states):
+        return '失敗', 'set_failed'
+    if 'コピー中' in states or 0 < done < total and '待機' in states:
+        return f'コピー中 {done}/{total}', 'set_running'
+    if total and done == total:
+        return ('完了（警告あり）', 'set_warning') if '警告あり' in states else ('完了', 'set_done')
+    if '未実行' in states:
+        return '未実行（停止）', 'set_unstarted'
+    return '待機', 'set_waiting'
+
+
 def experiment_data_counts(folder):
     """Count only TDMS files directly inside each acquisition folder."""
     counts = []
@@ -121,6 +142,7 @@ class App(tk.Tk):
         self.geometry(f'{min(1180, self.winfo_screenwidth() - 80)}x{min(960, self.winfo_screenheight() - 100)}')
         self.events = queue.Queue()
         self.busy = False
+        self.job_states = {}   # 一括コピー中: 実験IDの番号 -> (セット番号, 状態)
         self.current = None
         self.sets = []
         self.plans = {}     # 測定フォルダ名 → ex_info_links.Planned（コピー元一覧を出すたびに読み直す）
@@ -319,10 +341,14 @@ class App(tk.Tk):
         batch_frame.pack(fill='both', expand=True)
         batch_frame.rowconfigure(0, weight=1)
         batch_frame.columnconfigure(0, weight=1)
-        self.batch_tree = ttk.Treeview(batch_frame, columns=('set','folders','source','target','ex_plan','plan','name_check','source10','target10','source100','target100','duplicates','nonduplicates','person'), show='headings', height=12, selectmode='extended')
+        self.batch_tree = ttk.Treeview(batch_frame, columns=('set','state','folders','source','target','ex_plan','plan','name_check','source10','target10','source100','target100','duplicates','nonduplicates','person'), show='headings', height=12, selectmode='extended')
         # 名前の照合が「不一致」「判定不可」のセットは行を橙にする（一致しなくても正しい場合があるので目安）
         self.batch_tree.tag_configure('name_mismatch', background=ui_theme.row('warning', 0.22), foreground=ui_theme.TEXT)
-        for key, title, width in [('set','セット',45),('folders','計測フォルダ数',95),('source','コピー元計測フォルダ（複数可）',280),('target','保存先サンプル（1か所）・計測区分',300),('ex_plan','計画との照合',120),('plan','台帳（種類・BNAL）',140),('name_check','名前の照合',150),('source10','元10kHz',75),('target10','先10kHz',75),('source100','元100kHz',80),('target100','先100kHz',80),('duplicates','内容重複確認',140),('nonduplicates','重複なし（TDMS）',150),('person','転送者',140)]:
+        # 一括コピー中はセットの進み具合で行の色を変える（後で作ったタグほど優先される）
+        for tag, kind, strength in SET_STATE_COLORS:
+            self.batch_tree.tag_configure(tag, background=ui_theme.row(kind, strength),
+                                          foreground=ui_theme.MUTED if tag == 'set_unstarted' else ui_theme.TEXT)
+        for key, title, width in [('set','セット',45),('state','進捗',110),('folders','計測フォルダ数',95),('source','コピー元計測フォルダ（複数可）',280),('target','保存先サンプル（1か所）・計測区分',300),('ex_plan','計画との照合',120),('plan','台帳（種類・BNAL）',140),('name_check','名前の照合',150),('source10','元10kHz',75),('target10','先10kHz',75),('source100','元100kHz',80),('target100','先100kHz',80),('duplicates','内容重複確認',140),('nonduplicates','重複なし（TDMS）',150),('person','転送者',140)]:
             self.batch_tree.heading(key, text=title)
             self.batch_tree.column(key, width=width)
         self.batch_tree.grid(row=0, column=0, sticky='nsew')
@@ -569,6 +595,10 @@ class App(tk.Tk):
                     self.file_text.set(detail)
                 elif event[0] == 'status':
                     self.show_status(event[1])
+                elif event[0] == 'set_state':
+                    _, set_no, number, state = event
+                    self.job_states[number] = (set_no, state)
+                    self.paint_set_state(set_no)
                 elif event[0] == 'error':
                     self.busy = False
                     self.progress_bar.stop()
@@ -1518,7 +1548,7 @@ class App(tk.Tk):
         for n, spec in enumerate(self.sets):
             c = spec['context']
             check, mismatched = core.name_check(spec['sources'], Path(spec['target']).name)
-            self.batch_tree.insert('', 'end', iid=str(n), values=(n+1, len(spec['sources']), ' / '.join(p.name for p in spec['sources']), f"{spec['target']} [{c['kind']}]",
+            self.batch_tree.insert('', 'end', iid=str(n), values=(n+1, '', len(spec['sources']), ' / '.join(p.name for p in spec['sources']), f"{spec['target']} [{c['kind']}]",
                                                                      core.plan_state(spec['sources'], c.get('plans', {}), spec['target'], c['kind']),
                                                                      plan_summary(plan.get(sample_plan.key(Path(spec['target']).parent.name, Path(spec['target']).name), {})),
                                                                      check, *('集計中',)*4, '未確認', '未確認', c['uploader']),
@@ -1647,8 +1677,12 @@ class App(tk.Tk):
             spec['context'].update(pc_id=self.pc['pc_id'], pc_name=self.pc['display_name'])
         if not messagebox.askyesno('一括コピー開始', f'{len(self.sets)} セット / {len(jobs)} 件の実験IDを登録済みの保存先へコピーします。\n解析用ファイルは全内容が一致する保存先ファイルがあればスキップします。\nraw dataは測定フォルダ（実験ID）単位で保存します。開始しますか？'):
             return
+        self.job_states = {number: (set_no, '待機') for number, (set_no, _, _) in enumerate(jobs, 1)}
+        for set_no in {set_no for set_no, _ in self.job_states.values()}:
+            self.paint_set_state(set_no)
         def work():
-            return core.execute_batch(jobs, lambda s: self.events.put(('log',s)), progress=self.progress)
+            return core.execute_batch(jobs, lambda s: self.events.put(('log',s)), progress=self.progress,
+                                      on_state=lambda *state: self.events.put(('set_state', *state)))
         def done(results):
             self.current = None
             self.refresh_status()   # 転送済みが増えると「移せる」も増える
@@ -1671,6 +1705,17 @@ class App(tk.Tk):
             self.details_tabs.select(self.plan_frame)
             self.clear_finished_sets(results)
         self.run(work, done)
+
+    def paint_set_state(self, set_no):
+        """一括コピー中のセットの行に、実験IDの進み具合（進捗の文字と行の色）を表示する。"""
+        iid = str(int(set_no) - 1)
+        if not self.batch_tree.exists(iid):
+            return
+        states = [state for n, state in self.job_states.values() if n == set_no]
+        text, tag = set_progress(states)
+        self.batch_tree.set(iid, 'state', text)
+        others = [t for t in self.batch_tree.item(iid, 'tags') if not str(t).startswith('set_')]
+        self.batch_tree.item(iid, tags=(*others, tag))
 
     def clear_finished_sets(self, results):
         """コピーが終わったセットを登録から外す。失敗・未実行の実験を含むセットは再実行用に残す。"""

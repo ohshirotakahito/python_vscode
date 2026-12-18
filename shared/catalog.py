@@ -23,9 +23,11 @@ def now():
 
 
 @contextmanager
-def connect(path=DEFAULT_DB, readonly=False):
+def connect(path=DEFAULT_DB, readonly=False, timeout=2):
+    """timeout: seconds to wait while another process holds the write lock (then 'database is locked')."""
     path = Path(path).resolve()
-    connection = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2) if readonly else sqlite3.connect(path, timeout=2)
+    connection = (sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=timeout) if readonly
+                  else sqlite3.connect(path, timeout=timeout))
     connection.row_factory = sqlite3.Row
     try:
         with connection:
@@ -194,7 +196,56 @@ def scan_source(source, path=DEFAULT_DB, cancel=None, progress=None, scope='.', 
             # actual names. Resolve spelling before replacing that subtree.
             scope = target.resolve(strict=True).relative_to(root.resolve(strict=True)).as_posix()
             target = root.joinpath(*PurePosixPath(scope).parts)
-        with connect(path) as db:
+        # The listing goes to memory first: the database is locked only for the short replacement at the end,
+        # not for the whole walk (a large share takes minutes, and other apps' writes would fail meanwhile).
+        folder_rows = [] if scope == '.' else [(source_id, parent.as_posix())
+                                               for parent in target.relative_to(root).parents]
+        file_rows = []
+
+        def add_file(file, info):
+            nonlocal count
+            relative = file.relative_to(root)
+            file_rows.append((source_id, relative.as_posix(), relative.parent.as_posix(),
+                              *classify(relative, source['kind']), relative.suffix.lower(), info.st_size,
+                              info.st_mtime_ns))
+            count += 1
+
+        if target.is_file():
+            if scope == '.':
+                raise ValueError('共有のルートにはフォルダを指定してください。')
+            add_file(target, target.stat())
+            stack = []
+        else:
+            stack = [target]
+        while stack:
+            if cancel and cancel.is_set():
+                raise ScanCancelled('中止しました。前回の記録を保持しています。')
+            folder = stack.pop()
+            folder_rows.append((source_id, folder.relative_to(root).as_posix()))
+            folder_count += 1
+            report(folder)
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if cancel and cancel.is_set():
+                        raise ScanCancelled('中止しました。前回の記録を保持しています。')
+                    info = entry.stat(follow_symlinks=False)
+                    if entry.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
+                        skipped += 1
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        add_file(Path(entry.path), info)
+                    report(folder)
+        if cancel and cancel.is_set():
+            raise ScanCancelled('中止しました。前回の記録を保持しています。')
+        # 共有ごとに1回だけ、載っているディスク全体の使用量を測る（取れなければ前回の値を残す）
+        try:
+            usage = shutil.disk_usage(root)
+            volume_used, volume_total = usage.used, usage.total
+        except OSError:
+            volume_used = volume_total = None
+        with connect(path, timeout=60) as db:
             db.execute('BEGIN IMMEDIATE')
             db.execute('UPDATE updates SET scope=? WHERE id=?', (scope, job_id))
             for table in ('files', 'folders'):
@@ -204,53 +255,8 @@ def scan_source(source, path=DEFAULT_DB, cancel=None, progress=None, scope='.', 
                     db.execute(f'''DELETE FROM {table} WHERE source_id=? AND
                         (relative_path=? OR substr(relative_path,1,?)=?)''',
                         (source_id, scope, len(scope)+1, scope+'/'))
-            if scope != '.':
-                for parent in target.relative_to(root).parents:
-                    db.execute('INSERT OR IGNORE INTO folders VALUES(?,?)', (source_id, parent.as_posix()))
-
-            def add_file(file, info):
-                nonlocal count
-                relative = file.relative_to(root)
-                db.execute('INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                           (source_id, relative.as_posix(), relative.parent.as_posix(),
-                            *classify(relative, source['kind']), relative.suffix.lower(), info.st_size, info.st_mtime_ns))
-                count += 1
-
-            if target.is_file():
-                if scope == '.':
-                    raise ValueError('共有のルートにはフォルダを指定してください。')
-                add_file(target, target.stat())
-                stack = []
-            else:
-                stack = [target]
-            while stack:
-                if cancel and cancel.is_set():
-                    raise ScanCancelled('中止しました。前回の記録を保持しています。')
-                folder = stack.pop()
-                db.execute('INSERT OR IGNORE INTO folders VALUES(?,?)', (source_id, folder.relative_to(root).as_posix()))
-                folder_count += 1
-                report(folder)
-                with os.scandir(folder) as entries:
-                    for entry in entries:
-                        if cancel and cancel.is_set():
-                            raise ScanCancelled('中止しました。前回の記録を保持しています。')
-                        info = entry.stat(follow_symlinks=False)
-                        if entry.is_symlink() or getattr(info, 'st_file_attributes', 0) & 0x400:
-                            skipped += 1
-                            continue
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(Path(entry.path))
-                        elif entry.is_file(follow_symlinks=False):
-                            add_file(Path(entry.path), info)
-                        report(folder)
-            if cancel and cancel.is_set():
-                raise ScanCancelled('中止しました。前回の記録を保持しています。')
-            # 共有ごとに1回だけ、載っているディスク全体の使用量を測る（取れなければ前回の値を残す）
-            try:
-                usage = shutil.disk_usage(root)
-                volume_used, volume_total = usage.used, usage.total
-            except OSError:
-                volume_used = volume_total = None
+            db.executemany('INSERT OR IGNORE INTO folders VALUES(?,?)', folder_rows)
+            db.executemany('INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?)', file_rows)
             db.execute('UPDATE sources SET server=?,kind=?,last_success=CASE WHEN ? THEN ? ELSE last_success END,last_attempt=?,status=?,error=?,'
                        'volume_used=COALESCE(?,volume_used),volume_total=COALESCE(?,volume_total) WHERE id=?',
                        (source['server'], source['kind'], scope == '.', now(), attempted, '取得済み' if scope == '.' else '一部更新',
