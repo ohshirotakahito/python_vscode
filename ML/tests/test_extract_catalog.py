@@ -73,7 +73,7 @@ class ExtractCatalogTests(unittest.TestCase):
                 self.assertEqual(self.counts_for(array), {})
                 warning.assert_called_once()
 
-    def test_anal_without_measurement_file_is_extractable(self):
+    def scan_anal_only(self, has_version):
         with tempfile.TemporaryDirectory() as folder:
             t_dir = Path(folder) / "T"
             (t_dir / "ANAL").mkdir(parents=True)
@@ -82,12 +82,23 @@ class ExtractCatalogTests(unittest.TestCase):
             extracted = {("AA_10k_Sample#002", "20241204_1000"): 5}
             with patch("common.extract_catalog.sample_t_dir", return_value=str(t_dir)), \
                     patch("common.extract_catalog.extracted_event_counts", return_value=extracted), \
+                    patch("common.extract_catalog.has_experiment_version", return_value=has_version), \
                     patch("common.extract_catalog.last_extracted_by_file", return_value={}):
-                df = scan_sample("s", "share", "ex", "AA", "rmc")
+                return scan_sample("s", "share", "ex", "AA", "rmc")
+
+    def test_anal_without_measurement_file_is_extractable(self):
+        df = self.scan_anal_only(True)
         self.assertEqual(df["status"].tolist(),
                          ["未抽出（測定ファイルなし）", "抽出済み（測定ファイルなし）"])
         self.assertEqual(df["extracted_events"].tolist(), [0, 5])
         self.assertTrue(df["anal_path"].notna().all())
+
+    def test_legacy_only_results_stay_selected_for_extraction(self):
+        # 旧形式だけの結果は実験フォルダとして選べないので、未抽出扱いで初期選択に入れる
+        df = self.scan_anal_only(False)
+        self.assertEqual(df["status"].tolist(), ["未抽出（測定ファイルなし）", "未抽出（旧形式のみ）"])
+        self.assertEqual(df["extracted_events"].tolist(), [0, 5])
+        self.assertTrue(df["status"].str.startswith("未抽出").all())
 
 
 if __name__ == "__main__":

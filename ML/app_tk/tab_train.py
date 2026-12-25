@@ -13,6 +13,8 @@ from tkinter import messagebox, ttk
 
 from lib.catalog import list_available_samples
 from common.feature_store import list_versions, resolve_version
+from common.derived_samples import group_base
+from common.training_overlap import training_overlaps
 from common import parallelism
 from common.fc_parameters import FC_PARAMETER_MODES
 from common.training_core import BALANCE_METHODS, DEFAULT_SETTINGS
@@ -27,6 +29,21 @@ from training_queue import TrainingQueue, execute as execute_training_queue
 DEFAULT_PARALLEL_ROUNDS = 4   # 総当たり評価で同時に学習する回数の既定値
 ALL_SOURCES = "すべて（旧形式を含む）"
 MULTI_SOURCES = "複数のプロジェクトを選ぶ…"
+
+
+def latest_revisions(names, versions, experiments):
+    """Choose one completed revision per base within the visible sources."""
+    latest = {}
+    for name in names:
+        version = next((v for v in versions.get(name, [])
+                        if not experiments or v.get('ex') in experiments), None)
+        base = group_base(name, version)
+        if base == name:
+            continue
+        key = (version.get('derived_at') or version.get('run_id', ''), name)
+        if base not in latest or key > latest[base]:
+            latest[base] = key
+    return {name for _, name in latest.values()}
 
 
 def source_experiments(tab):
@@ -140,7 +157,8 @@ class TrainTab(ttk.Frame):
         self.source_hint = ttk.Label(basic, wraplength=400, foreground=MUTED)
         self.source_hint.pack(fill="x", pady=(2, 6))
 
-        ttk.Label(basic, text="手順2　学習するサンプル（クラス）を2つ以上クリックして選ぶ").pack(anchor="w")
+        ttk.Label(basic, text="手順2　学習するサンプルを2つ以上選択（初期選択は最新の改訂版）").pack(anchor="w")
+        self._auto_revisions = True
         self.sample_selection_summary = tk.StringVar(value="選択中（0件）: なし")
         self.samples = CheckList(basic, height=12, on_change=self._samples_changed)
         self.samples.pack(fill="both", expand=True, pady=2)
@@ -148,7 +166,9 @@ class TrainTab(ttk.Frame):
                   wraplength=340).pack(anchor="w", fill="x")
         sample_actions = ttk.Frame(basic)
         sample_actions.pack(fill="x", pady=2)
-        sample_actions.columnconfigure((0, 1), weight=1, uniform="sample_actions")
+        sample_actions.columnconfigure((0, 1, 2), weight=1, uniform="sample_actions")
+        ttk.Button(sample_actions, text="最新の改訂版を選択",
+                   command=self._select_revisions).grid(row=0, column=2, sticky="ew", padx=(2, 0))
         ttk.Button(sample_actions, text="すべて選択",
                    command=self.samples.select_all).grid(row=0, column=0, sticky="ew", padx=(0, 2))
         ttk.Button(sample_actions, text="すべて解除",
@@ -688,7 +708,30 @@ class TrainTab(ttk.Frame):
                           '学習設定を確認して「学習を開始」を押してください。\n')
         return True
 
+    def _select_revisions(self, *, automatic=False):
+        box = self.samples.listbox
+        names = box.get(0, 'end')
+        latest = latest_revisions(names, self._source_versions, self.experiments)
+        if not automatic and not latest:
+            messagebox.showinfo('最新の改訂版', '現在の一覧には改訂版がありません。選択は変更していません。', parent=self)
+            return
+        pinned = latest.intersection(self.feature_versions)
+        if pinned:
+            if automatic or not messagebox.askyesno(
+                    '版指定の解除', f'選択対象の {len(pinned)} サンプルの版指定を解除して最新版を使いますか？', parent=self):
+                return
+            for name in pinned:
+                self.feature_versions.pop(name)
+            self.version_summary.configure(text=f'版を指定: {len(self.feature_versions)} サンプル / その他は最新')
+        box.selection_clear(0, 'end')
+        for index, name in enumerate(names):
+            if name in latest:
+                box.selection_set(index)
+        self.samples._changed()
+        self._auto_revisions = True
+
     def _samples_changed(self, selected):
+        self._auto_revisions = False
         names = ", ".join(selected[:3]) if selected else "なし"
         if len(selected) > 3:
             names += f" ほか{len(selected) - 3}件"
@@ -787,7 +830,10 @@ class TrainTab(ttk.Frame):
             self._set_file_filters([])
         self.version_summary.configure(text=f'版を指定: {len(self.feature_versions)} サンプル / '
                                        'その他は選択した出どころの最新完了版')
+        auto = getattr(self, '_auto_revisions', False) and not self.feature_versions
         self.samples.set_items(names)
+        if auto:
+            self._select_revisions(automatic=True)
         if not self._sample_names:
             hint = 'このパイプラインで使える抽出結果がありません。特徴量抽出の履歴を確認してください。'
         elif not chosen:
@@ -1243,6 +1289,58 @@ class TrainTab(ttk.Frame):
         self.cancel_button.configure(state="disabled", text="中止待ち…")
         self.progress.log("\n中止を要求しました。現在の計算の区切りまでお待ちください。\n")
 
+    def _confirm_overlap(self, feature_set, batches, versions, rules):
+        from concurrent.futures import ThreadPoolExecutor
+        from tkinter.scrolledtext import ScrolledText
+
+        dialog = tk.Toplevel(self)
+        dialog.title('学習データの重複確認')
+        dialog.transient(self.winfo_toplevel())
+        dialog.grab_set()
+        status = ttk.Label(dialog, text='選択した版と絞り込み条件でイベントを照合しています…', padding=12)
+        status.pack()
+        controls = ttk.Frame(dialog)
+        controls.pack(fill='x', padx=10, pady=10, side='bottom')
+        cancel = ttk.Button(controls, text='選択に戻る', command=dialog.destroy)
+        cancel.pack(side='right')
+        cancel.focus_set()
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        approved = False
+
+        def accept():
+            nonlocal approved
+            approved = True
+            dialog.destroy()
+
+        pool = ThreadPoolExecutor(max_workers=1)
+        job = pool.submit(training_overlaps, feature_set, batches, versions, rules)
+
+        def check():
+            if not job.done():
+                dialog.after(100, check)
+                return
+            try:
+                overlaps = job.result()
+            except Exception as error:
+                status.configure(text=f'重複を確認できませんでした。\n{error}', wraplength=560)
+                return
+            if not overlaps:
+                accept()
+                return
+            status.configure(text='同じイベントを含むサンプルがあります。学習と評価に同じデータが入ると、'
+                                  '評価結果が実際より高くなる場合があります。', wraplength=560)
+            text = ScrolledText(dialog, width=76, height=min(14, len(overlaps) + 2), wrap='char')
+            text.pack(fill='both', expand=True, padx=10)
+            for a, b, count in overlaps:
+                text.insert('end', f'{a} ／ {b}　共通 {count:,} イベント\n')
+            text.configure(state='disabled')
+            ttk.Button(controls, text='重複を承知して続行', command=accept).pack(side='left')
+
+        dialog.after(10, check)
+        self.wait_window(dialog)
+        pool.shutdown(wait=False)
+        return approved
+
     def _capture_job(self):
         combinations = [[s.strip() for s in line.split(",")] for line in self.combos.get(0, "end")]
         if getattr(self, 'classification_mode', None) is not None and self.classification_mode.get() == 'group':
@@ -1297,6 +1395,8 @@ class TrainTab(ttk.Frame):
             return
         feature_versions = {s: v['run_id'] for s, v in selected_versions.items()}
         file_filter_rules = list(self.file_filter_rules)
+        if not self._confirm_overlap(pipeline['feature_set'], combinations, selected_versions, file_filter_rules):
+            return
         return dict(combinations=combinations, pipeline=dict(pipeline), pipeline_name=self.pipeline.get(),
                     experiment=self.experiment.get(), training_settings=training_settings,
                     fc_mode=fc_mode, use_selection=use_selection, n_jobs=n_jobs,

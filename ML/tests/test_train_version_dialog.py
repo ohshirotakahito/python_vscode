@@ -24,6 +24,35 @@ class Variable:
 
 
 class VersionDialogTests(unittest.TestCase):
+    def test_latest_button_respects_pinned_versions_and_cancel(self):
+        tab = SimpleNamespace(samples=Mock(), experiments=[], version_summary=Mock(),
+                              feature_versions={'A_r1': 'old', 'B': 'other'},
+                              _source_versions={'A_r1': [dict(derived_from={'sample': 'A'}, run_id='new')]})
+        box = tab.samples.listbox
+        box.get.return_value = ['A_r1']
+        with patch.object(tab_train.messagebox, 'askyesno', side_effect=[False, True]):
+            tab_train.TrainTab._select_revisions(tab)
+            box.selection_clear.assert_not_called()
+            self.assertEqual(tab.feature_versions['A_r1'], 'old')
+            tab_train.TrainTab._select_revisions(tab)
+        self.assertEqual(tab.feature_versions, {'B': 'other'})
+        box.selection_set.assert_called_once_with(0)
+        box.get.return_value = []
+        with patch.object(tab_train.messagebox, 'showinfo'):
+            tab_train.TrainTab._select_revisions(tab)
+        box.selection_clear.assert_called_once()
+
+    def test_latest_revisions_by_source_and_save_time(self):
+        def revision(day, ex='A'):
+            return [dict(derived_from={'sample': 'parent'}, ex=ex,
+                         derived_at=f'2026-12-{day}T18:40:00+09:00')]
+        versions = {'X': [dict(ex='A')], 'X_r1_r2': revision(17),
+                    'X_r20261218_1840': revision(18), 'X_r3': revision(19, 'B'),
+                    'Y_r1': revision(18), 'Y_r2': revision(17), 'Z_r1': [dict(ex='A')]}
+        self.assertEqual(tab_train.latest_revisions(versions, versions, ['A']),
+                         {'X_r20261218_1840', 'Y_r1'})
+        self.assertEqual(tab_train.latest_revisions(versions, versions, []), {'X_r3', 'Y_r1'})
+
     def test_group_execution_preview_and_switch_back_preserve_sample_combinations(self):
         tab = SimpleNamespace(classification_mode=Variable('group'),
             sample_groups={'KSN': ['KSN1', 'KSN2'], 'KST': ['KST1', 'KST2']},

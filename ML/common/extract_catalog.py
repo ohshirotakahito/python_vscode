@@ -97,8 +97,17 @@ def _experiment_of(ex_id) -> str:
     return m.group("id") if m else ""
 
 
+def has_experiment_version(feature_set: str, sample: str, ex) -> bool:
+    """この実験フォルダとして記録された完了版があるか（旧形式だけなら False）。"""
+    from common.feature_store import list_versions
+    return bool(list_versions(feature_set, sample, root=paths.feature_dir(feature_set), experiment=ex))
+
+
 def extracted_event_counts(feature_set: str, sample: str, ex=None) -> dict[tuple[str, str], int]:
-    """保存済みの特徴量ファイルから、(ファイルキー, 実験ID) ごとのイベント数を返す（無ければ空）。"""
+    """保存済みの特徴量ファイルから、(ファイルキー, 実験ID) ごとのイベント数を返す（無ければ空）。
+
+    ex を指定し、その実験の完了版が無いときは旧形式（実験フォルダ不明）の保存データを数える。
+    """
     from common.feature_store import sample_directory
     data_root = sample_directory(paths.feature_dir(feature_set), sample)
     if ex is not None:
@@ -185,6 +194,9 @@ def scan_sample(server: str, share: str, ex: str, sample: str, feature_set: str)
 
     extracted = extracted_event_counts(feature_set, sample, ex=ex)
     last_extracted = last_extracted_by_file(feature_set, sample, ex=ex)
+    # 旧形式（実験フォルダの記録なし）にしか無い結果は、精査・学習でこの実験として選べない。
+    # 「抽出済み」にすると初期選択から外れ、読めないファイルだけの版ができてしまうため区別する。
+    legacy_only = bool(extracted) and not has_experiment_version(feature_set, sample, ex)
 
     rows = []
     for key in sorted(set(raw) | set(anal)):
@@ -195,11 +207,12 @@ def scan_sample(server: str, share: str, ex: str, sample: str, feature_set: str)
         if key not in raw:
             # 実験IDが分からないので、同じファイルキーの保存済みイベントを抽出済みとみなす
             n_extracted = n_same_name
-            status = "抽出済み（測定ファイルなし）" if n_extracted > 0 else "未抽出（測定ファイルなし）"
+            status = ("未抽出（旧形式のみ）" if legacy_only and n_extracted > 0
+                      else "抽出済み（測定ファイルなし）" if n_extracted > 0 else "未抽出（測定ファイルなし）")
         elif anal_path is None:
             status = "ANAL未処理"
         elif n_extracted > 0:
-            status = "抽出済み"
+            status = "未抽出（旧形式のみ）" if legacy_only else "抽出済み"
         elif n_same_name > 0:
             status = "未抽出（同名の別実験あり）"
         else:

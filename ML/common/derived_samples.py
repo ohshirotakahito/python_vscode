@@ -19,6 +19,7 @@ from common.tdms_io import META_COLUMNS
 from common.file_review import region_numbers
 
 _SUFFIX = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_\-]*$')
+_REVISION = r'_r(?:[0-9]{8}_[0-9]{4}(?:_[0-9]+)?|[0-9]+)'
 
 
 def group_name(source, suffix):
@@ -32,17 +33,100 @@ def group_name(source, suffix):
 def group_base(source, version):
     """Strip repeated automatic suffixes only from a known derived sample."""
     if version and version.get('derived_from'):
-        return re.sub(r'(?:_r[0-9]+)+$', '', source) or source
+        if version.get('revision_base') and version.get('sample') == source:
+            return version['revision_base']
+        return re.sub(f'(?:{_REVISION})+$', '', source) or source
     return source
 
 
-def next_suffix(feature_set, source, root=None):
-    """Continue after the largest existing automatic number."""
+def next_suffix(feature_set, source, root=None, now=None):
+    """Use Japan time and disambiguate multiple saves in the same minute."""
     root = Path(root) if root is not None else paths.feature_dir(feature_set)
-    pattern = re.compile(re.escape(source) + r'_r([0-9]+)', re.I)
-    entries = root.iterdir() if root.exists() else ()
-    number = 1 + max((int(m[1]) for p in entries if (m := pattern.fullmatch(p.name))), default=0)
-    return f'r{number}'
+    stamp = (now or datetime.now(JST)).astimezone(JST).strftime('r%Y%m%d_%H%M')
+    suffix = stamp
+    number = 1
+    while (root / group_name(source, suffix)).exists():
+        number += 1
+        suffix = f'{stamp}_{number:02d}'
+    return suffix
+
+
+def _saved_compositions(root, feature_set):
+    for path in (root / '_group_history').glob('*.json'):
+        try:
+            history = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(history, dict) or history.get('feature_set') != feature_set:
+            continue
+        for v in history.get('versions', []):
+            if v.get('status') == 'complete' and isinstance(v.get('derived_from'), dict):
+                yield dict(v, archived_at=history['saved_at'])
+
+
+def composition_templates(feature_set, source, experiment, root=None):
+    """Follow pinned parents, including earlier versions of the same group."""
+    root = Path(root) if root is not None else paths.DATA_ROOT / feature_set
+    records = {}
+    latest = {}
+    source_inputs = []
+    for path in root.glob(f'*/*/{MANIFEST}'):
+        try:
+            v = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(v, dict) or v.get('status') != 'complete' or v.get('feature_set') != feature_set:
+            continue
+        name = path.parent.parent.name
+        if v.get('sample') != name or v.get('run_id') != path.parent.name:
+            continue
+        if (v.get('ex') or '') != (experiment or ''):
+            continue
+        if name == source and v.get('inputs'):
+            source_inputs.append(v['inputs'])
+        if not isinstance(v.get('derived_from'), dict):
+            continue
+        records[name, v['run_id']] = v
+        if name != source and (name not in latest or v['run_id'] > latest[name]['run_id']):
+            latest[name] = v
+    candidates = sorted(latest.items())
+    for v in _saved_compositions(root, feature_set):
+        key = v['sample'], v['run_id']
+        if key in records or (v.get('ex') or '') != (experiment or ''):
+            continue
+        records[key] = v
+        if v['sample'] != source:
+            candidates.append((v['sample'], v))
+    for name, version in candidates:
+        current = version
+        seen = set()
+        files = regions = seconds = None
+        while current:
+            origin = current['derived_from']
+            selected = {tuple(k) for k in origin.get('files', [])}
+            files = selected if files is None else files & selected
+            width = origin.get('region_seconds')
+            if width:
+                if seconds and seconds != width:
+                    break
+                seconds = width
+                bins = {tuple(k) for k in origin.get('regions', [])}
+                regions = bins if regions is None else regions & bins
+            key = origin.get('sample'), origin.get('run_id')
+            # A deleted parent revision must never be replaced by its newer selection.
+            fallback = (key[0] != source and key not in records and isinstance(key[0], str)
+                        and group_base(key[0], current) == source and version.get('inputs') in source_inputs)
+            if key[0] == source or fallback:
+                combined = dict(sample=source, files=sorted(files))
+                if seconds:
+                    combined.update(region_seconds=seconds, regions=sorted(k for k in regions if k[:2] in files))
+                if combined.get('regions', files):
+                    yield dict(version, derived_from=combined, missing_parent=fallback)
+                break
+            if key in seen:
+                break
+            seen.add(key)
+            current = records.get(key)
 
 
 def composition_keys(version, source, experiment, frame):
@@ -144,9 +228,20 @@ def create_group(feature_set, source_version, name, files, *, rules=None, root=N
                   derived_from={'sample': source, 'run_id': source_version['run_id'],
                                 'directory': str(source_dir), 'files': sorted(map(list, wanted)),
                                 'rules': [list(rule) for rule in (rules or [])]})
-    if editing_loaded and not origin.get('region_seconds'):
-        # Whole-file subsets can still be edited from the original extraction.
+    # Keep the naming family separate from the exact parent revision used for data.
+    record.pop('revision_base', None)
+    base = group_base(source, source_version)
+    if edit_run_id is not None:
+        base = group_base(name, versions[0])
+    if name != base and re.fullmatch(re.escape(base) + _REVISION, name):
+        record['revision_base'] = base
+    if editing_loaded and (not origin.get('region_seconds') or region_seconds in (None, origin['region_seconds'])):
+        # Preserve the original editable source and never expand selected time bins to whole files.
         record['derived_from'].update({key: origin[key] for key in ('sample', 'run_id', 'directory') if key in origin})
+        if origin.get('region_seconds'):
+            retained = {tuple(k) for k in origin['regions'] if tuple(k[:2]) in wanted}
+            record['derived_from'].update(region_seconds=origin['region_seconds'],
+                                          regions=sorted(map(list, retained)))
     if region_seconds is not None:
         record['derived_from'].update(region_seconds=region_seconds, regions=sorted(map(list, selected)))
     if not isinstance(record.get('extracted_at'), str):
@@ -229,10 +324,40 @@ def models_using(feature_set, name):
     from common.trained_models import list_models
     return [m for m in list_models(feature_set)
             if name in (m.get('smns') or m.get('class_names') or [])
+            or any(v.get('sample') == name for v in (m.get('details') or {}).get('feature_inputs') or [])
             or any(name in members for members in (m.get('sample_groups') or {}).values())]
 
 
-def delete_group(feature_set, name, root=None):
+def deletion_impact(feature_set, name, root=None):
+    """Trace references by exact revision, including chains through deleted parents."""
+    root = Path(root) if root is not None else paths.feature_dir(feature_set)
+    _, records = _group_manifests(feature_set, name, root)
+    affected = {(name, v.get('run_id')) for v in records}
+    edges = {}
+    active = set()
+    for v in _saved_compositions(root, feature_set):
+        origin = v['derived_from']
+        edges[v['sample'], v['run_id']] = (origin.get('sample'), origin.get('run_id'))
+    for folder in root.iterdir():
+        if not folder.is_dir() or folder.name.startswith('_') or folder.name == name:
+            continue
+        for v in _group_manifests(feature_set, folder.name, root)[1]:
+            origin = v.get('derived_from')
+            if v.get('status') == 'complete' and isinstance(origin, dict):
+                key = folder.name, v['run_id']
+                active.add(key)
+                edges[key] = origin.get('sample'), origin.get('run_id')
+    while True:
+        children = {key for key, parent in edges.items() if parent in affected} - affected
+        if not children:
+            break
+        affected.update(children)
+    return dict(groups=sorted({key[0] for key in active & affected}),
+                models=[str(m['run_dir']) for m in models_using(feature_set, name)],
+                revisions=sorted(v.get('run_id', '') for v in records))
+
+
+def delete_group(feature_set, name, root=None, *, expected=None):
     """Delete a group made by create_group. Ordinary extracted samples are refused."""
     import shutil
     root = Path(root) if root is not None else paths.feature_dir(feature_set)
@@ -240,6 +365,23 @@ def delete_group(feature_set, name, root=None):
     if not folder.is_dir():
         raise FileNotFoundError(f'{name} が見つかりません。')
     stray = [p.name for p in folder.iterdir() if not (p.is_dir() and (p / MANIFEST).is_file())]
-    if not records or stray or not all(isinstance(r.get('derived_from'), dict) for r in records):
+    if not records or stray or not all(isinstance(r.get('derived_from'), dict)
+            and r.get('sample') == name and r.get('feature_set') == feature_set for r in records):
         raise ValueError(f'{name} はこの画面で作ったグループではないため削除できません。')
+    impact = deletion_impact(feature_set, name, root)
+    if expected is not None and impact != expected:
+        raise ValueError('確認中にグループまたは参照先が変わりました。再度確認してください。')
+    directory = root / '_group_history'
+    directory.mkdir(exist_ok=True)
+    now = datetime.now(JST)
+    archive = directory / f'{now:%Y%m%d_%H%M%S}_{uuid.uuid4().hex}.json'
+    data = dict(feature_set=feature_set, sample=name, saved_at=now.isoformat(),
+                impact=impact, versions=records)
+    _write(archive, data)
+    if json.loads(archive.read_text(encoding='utf-8')) != data:
+        raise ValueError('構成の保存を確認できませんでした。')
+    if sorted(r['run_id'] for r in records) != impact['revisions'] or set(folder.iterdir()) != {
+            folder / _component(r['run_id']) for r in records}:
+        raise ValueError('保存中にグループが変更されました。')
     shutil.rmtree(folder)
+    return archive

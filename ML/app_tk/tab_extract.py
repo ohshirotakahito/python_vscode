@@ -39,10 +39,11 @@ METHODS = {
     },
 }
 
-SELECTABLE = ("未抽出", "未抽出（同名の別実験あり）", "未抽出（測定ファイルなし）",
+SELECTABLE = ("未抽出", "未抽出（同名の別実験あり）", "未抽出（測定ファイルなし）", "未抽出（旧形式のみ）",
               "抽出済み", "抽出済み（測定ファイルなし）")
 STATUS_COLORS = {
     "未抽出": INFO, "未抽出（同名の別実験あり）": INFO, "未抽出（測定ファイルなし）": INFO,
+    "未抽出（旧形式のみ）": INFO,
     "抽出済み": SUCCESS, "抽出済み（測定ファイルなし）": SUCCESS,
     "ANAL未処理": WARNING, "Tフォルダなし": DANGER,
 }
@@ -506,6 +507,8 @@ class ExtractTab(ttk.Frame):
                 "備考": "、".join(
                     note for note, present in (
                         ("同名の別実験データあり", counts.get("未抽出（同名の別実験あり）")),
+                        ("旧形式の結果のみ（この実験として選ぶには再抽出が必要）",
+                         counts.get("未抽出（旧形式のみ）")),
                         ("測定ファイルなし（ANALのみで抽出）",
                          counts.get("未抽出（測定ファイルなし）") or counts.get("抽出済み（測定ファイルなし）")))
                     if present),

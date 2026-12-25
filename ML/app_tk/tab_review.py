@@ -9,7 +9,7 @@ from matplotlib.transforms import offset_copy
 from matplotlib.widgets import SpanSelector
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
-from group_dialog import open_group_delete_dialog, open_group_dialog
+from group_dialog import open_group_manager
 from inspection_versions import InspectionVersions
 from common.feature_store import list_versions, resolve_version
 from lib.catalog import list_available_samples
@@ -134,12 +134,9 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         self.metrics.bind('<<ComboboxSelected>>', lambda _: self._draw_plot())
         ttk.Button(plot_bar, text='この指標で絞り込む', command=self._use_metric).pack(side='left')
         ttk.Button(actions, text='統計表を表示', command=self._show_tables).pack(side='left')
-        self.group_button = ttk.Button(actions, text='グループを作成・編集',
-                                       command=lambda: open_group_dialog(self))
+        self.group_button = ttk.Button(actions, text='グループ管理（作成・編集・履歴・削除）',
+                                       command=lambda: open_group_manager(self))
         self.group_button.pack(side='left', padx=6)
-        self.group_delete_button = ttk.Button(actions, text='グループを削除',
-                                              command=lambda: open_group_delete_dialog(self))
-        self.group_delete_button.pack(side='left')
         hist_bar = ttk.Frame(conditions)
         hist_bar.pack(fill='x', pady=4)
         self.plot_mode = tk.StringVar(value='全イベントのヒストグラム')
@@ -247,7 +244,6 @@ class ReviewTab(InspectionVersions, ttk.Frame):
         runner.add_busy_listener(lambda busy: self.load_button.configure(state='disabled' if busy else 'normal'))
         runner.add_busy_listener(lambda busy: self.train_button.configure(state='disabled' if busy else 'normal'))
         runner.add_busy_listener(lambda busy: self.group_button.configure(state='disabled' if busy else 'normal'))
-        runner.add_busy_listener(lambda busy: self.group_delete_button.configure(state='disabled' if busy else 'normal'))
         self.refresh_samples()
 
     def refresh_samples(self):

@@ -5,20 +5,30 @@ from tkinter import messagebox, ttk
 import numpy as np
 import pandas as pd
 
-from common.derived_samples import (composition_keys, create_group, delete_group, group_base,
-                                    group_name, list_groups, models_using, next_suffix)
+from common.derived_samples import (composition_keys, composition_templates, create_group, delete_group, deletion_impact, group_base,
+                                    group_name, models_using, next_suffix)
+from common.group_catalog import group_catalog, parent_key
 from common.feature_store import resolve_version
-from common.file_review import KEYS, file_statistics
+from common.file_review import KEYS, file_statistics, load_events
 from lib.file_review import file_label
 
 
-def open_group_dialog(tab):
+def open_group_dialog(tab, *, editing=None):
     """``tab`` is the inspection tab: uses its loaded files, current filter result and runner."""
-    if tab.loaded_selection is None or tab.files.empty:
+    if editing:
+        version, parent, events, files = editing
+        source = parent['sample']
+        feature_set, samples = parent['feature_set'], [source]
+        resolved, experiment = {source: parent['run_id']}, parent.get('ex')
+        sources = {}
+        filtered, rules = files, list(version['derived_from'].get('rules', []))
+    elif tab.loaded_selection is None or tab.files.empty:
         messagebox.showerror('入力エラー', '先に統計を読み込んでください。', parent=tab)
         return
-    feature_set, samples, _, resolved, experiment = tab.loaded_selection
-    sources = dict(getattr(tab, 'sample_sources', {}))
+    else:
+        feature_set, samples, _, resolved, experiment = tab.loaded_selection
+        sources = dict(getattr(tab, 'sample_sources', {}))
+        events, files, filtered, rules = tab.events, tab.files, tab.filtered, list(tab.rules)
     dialog = tk.Toplevel(tab)
     dialog.title('グループを作成・編集')
     dialog.geometry('890x700')
@@ -29,7 +39,7 @@ def open_group_dialog(tab):
     actions = ttk.Frame(header)
     actions.pack(side='right', anchor='n')
     ttk.Label(header, wraplength=560, text=(
-        '新規作成は自動で連番を付けます。学習に未使用のグループは同じ名前で上書きできます（旧版は残ります）。'
+        '新規作成は末尾に _r年月日_時分（日本時間）を付けます。未学習のグループは上書きできます（旧版は残ります）。'
         '除外したファイルを戻すには作成時の元のサンプルを読み込んでください。')).pack(
         side='left', padx=(0, 8))
 
@@ -44,6 +54,7 @@ def open_group_dialog(tab):
     target.pack(side='left', padx=6)
     editable = {}
     edit_version = None
+    suggested_suffix = ''
 
     name_bar = ttk.Frame(dialog)
     name_bar.pack(fill='x', padx=10, pady=6)
@@ -55,14 +66,12 @@ def open_group_dialog(tab):
     suffix.pack(side='left')
     ttk.Label(name_bar, text='（後半は英数字・_・-）').pack(side='left', padx=4)
 
-    templates = {}
     transfer = ttk.Frame(dialog)
     transfer.pack(fill='x', padx=10, pady=(0, 6))
-    ttk.Label(transfer, text='別の特徴量セットからファイル・区間だけを選択').pack(side='left')
-    template = ttk.Combobox(transfer, state='readonly', width=44,
-                            postcommand=lambda: load_templates())
-    template.pack(side='left', padx=4)
-    ttk.Button(transfer, text='構成を取り込む', command=lambda: import_template()).pack(side='left')
+    ttk.Label(transfer, text='別の特徴量セット・削除済みの構成からファイルと区間を選択').pack(side='left')
+    ttk.Button(transfer, text='構成を取り込む…', command=lambda: load_templates()).pack(side='left', padx=6)
+    imported = ttk.Label(transfer)
+    imported.pack(side='left')
 
     units = ttk.Frame(dialog)
     units.pack(fill='x', padx=10, pady=(0, 6))
@@ -77,7 +86,7 @@ def open_group_dialog(tab):
     unit_label.pack(side='left')
     buttons = ttk.Frame(dialog)
     buttons.pack(fill='x', padx=10)
-    stat_columns = [column for column in tab.files.select_dtypes(include='number') if '.' in column]
+    stat_columns = [column for column in files.select_dtypes(include='number') if '.' in column]
     stat_bar = ttk.Frame(dialog)
     stat_vars = []
     for index, default in enumerate(('relative_signal.mean', 'duration.mean'), start=1):
@@ -124,7 +133,6 @@ def open_group_dialog(tab):
         count.configure(text=f'選択：{len(chosen)} / {len(rows)} {unit}、{events:,} イベント')
 
     def fill(_event=None):
-        templates.clear()
         sample = sample_var.get()
         source, _ = source_of(sample)
         editable.clear()
@@ -164,45 +172,83 @@ def open_group_dialog(tab):
 
     def load_templates():
         source, _ = source_of(sample_var.get())
-        templates.clear()
-        for other in ('rmb', 'rmc', 'rmd', 'rme'):
-            if other == feature_set:
-                continue
-            for group in list_groups(other):
-                if group['source'] == source and group['status'] == 'complete':
-                    templates[f"{other} / {group['name']}"] = (other, group['name'])
-        template.configure(values=list(templates) or ['同じ元サンプルのグループなし'])
-
-    def import_template():
-        if template.get() not in templates:
-            messagebox.showinfo('構成の取り込み', '別の特徴量セットのグループを選んでください。', parent=dialog)
+        current = next((v for v in tab._source_versions.get(source, [])
+                        if v['run_id'] == resolved[sample_var.get()]), None)
+        if not current:
+            messagebox.showerror('構成の取り込み', '元のサンプルを読み込み直してください。', parent=dialog)
             return
-        try:
-            version = resolve_version(*templates[template.get()])
-            seconds = version['derived_from'].get('region_seconds')
-            if draw_rows(seconds, version) and seconds:
-                width_var.set(str(seconds))
-        except (OSError, ValueError, KeyError) as error:
-            messagebox.showerror('構成を取り込めません', str(error), parent=dialog)
+        templates = [v for other in ('rmb', 'rmc', 'rmd', 'rme')
+                     for v in composition_templates(other, source, current.get('ex'))
+                     if other != feature_set or v.get('archived_at')]
+        if not templates:
+            messagebox.showinfo('構成の取り込み', '同じサンプル・実験フォルダで取り込める構成がありません。', parent=dialog)
+            return
+        picker = tk.Toplevel(dialog)
+        picker.title(f'{source} の構成を取り込む')
+        picker.transient(dialog)
+        picker.grab_set()
+        ttk.Label(picker, text='クリックで複数選択できます。選んだ構成をまとめて現在の選択と置き換えます。').pack(padx=10, pady=8)
+        listing = tk.Listbox(picker, selectmode='multiple', exportselection=False, width=84, height=14)
+        scroll = ttk.Scrollbar(picker, command=listing.yview)
+        listing.configure(yscrollcommand=scroll.set)
+        for v in templates:
+            origin = v['derived_from']
+            unit = f"{origin['region_seconds']}秒 × {len(origin['regions'])}区間" if 'regions' in origin else 'ファイル単位'
+            mark = '※' if v['missing_parent'] else ''
+            if v.get('archived_at'):
+                mark += f"【削除済み・{v['run_id'][:15]}】"
+            listing.insert('end', f"{mark}{v['feature_set']}   {v['sample']}    {len(origin['files'])}ファイル    {unit}")
+        if any(v['missing_parent'] for v in templates):
+            ttk.Label(picker, text='※ 親の旧版がないため、残っているファイル・区間の指定を使用します。').pack()
 
-    def draw_rows(seconds, template_version=None):
+        def close():
+            picker.destroy()
+            dialog.grab_set()
+
+        def apply_selection():
+            selected = [templates[i] for i in listing.curselection()]
+            widths = {v['derived_from'].get('region_seconds') for v in selected}
+            if len(widths) != 1:
+                messagebox.showinfo('構成の取り込み', '同じ単位・区間幅の構成を1件以上選んでください。', parent=picker)
+                return
+            seconds = widths.pop()
+            if not seconds and any(v['missing_parent'] for v in selected):
+                if not messagebox.askyesno('ファイル単位の取り込み',
+                        '親の旧版の区間指定を確認できません。対象ファイルの全区間を選択しますか？', parent=picker):
+                    return
+            try:
+                if draw_rows(seconds, selected):
+                    if seconds:
+                        width_var.set(str(seconds))
+                    imported.configure(text=f'{len(selected)}件の構成を取り込みました')
+                    close()
+            except (OSError, ValueError, KeyError) as error:
+                messagebox.showerror('構成を取り込めません', str(error), parent=picker)
+
+        picker.protocol('WM_DELETE_WINDOW', close)
+        ttk.Button(picker, text='選択した構成を取り込む', command=apply_selection).pack(side='bottom', pady=8)
+        scroll.pack(side='right', fill='y')
+        listing.pack(fill='both', expand=True, padx=8)
+
+    def draw_rows(seconds, templates=None):
         nonlocal region_seconds
         sample = sample_var.get()
         if seconds:
             try:
-                frame = file_statistics(tab.events.loc[tab.events['sample'].eq(sample)], seconds)
+                frame = file_statistics(events.loc[events['sample'].eq(sample)], seconds)
             except ValueError as error:
                 messagebox.showerror('分割できません', str(error), parent=dialog)
                 return False
         else:
-            frame = tab.files.loc[tab.files['sample'].eq(sample)].copy()
-        if template_version:
+            frame = files.loc[files['sample'].eq(sample)].copy()
+        if templates:
             source, _ = source_of(sample)
             current = next((v for v in tab._source_versions.get(source, [])
                             if v['run_id'] == resolved[sample]), None)
             if current is None:
                 raise ValueError('元のサンプルを読み込み直してください。')
-            chosen = composition_keys(template_version, source, current.get('ex'), frame)
+            chosen = set().union(*(composition_keys(v, source, current.get('ex'), frame) for v in templates))
+        imported.configure(text='')
         region_seconds = seconds
         unit_label.configure(text=f'{seconds}秒ごと（開始時刻基準・イベントのある区間のみ）'
                              if seconds else 'ファイル単位で選択中')
@@ -223,7 +269,7 @@ def open_group_dialog(tab):
             files_list.insert('', 'end', iid=str(index), values=(
                 label, row['ex_id'], f"{int(row['events']):,}"))
         update_statistics()
-        if template_version:
+        if templates:
             files_list.selection_set([str(i) for i, row in enumerate(rows) if row_key(row) in chosen])
             update_count()
         return True
@@ -236,12 +282,9 @@ def open_group_dialog(tab):
         return group_base(source, version)
 
     def change_target(_event=None):
-        nonlocal edit_version
-        template.set('別の特徴量セットのグループ')
+        nonlocal edit_version, suggested_suffix
         version = editable.get(target.get())
-        source, _ = source_of(sample_var.get())
-        loaded = target.get() == source and version is not None
-        origin = version['derived_from'] if version and not loaded else {}
+        origin = version['derived_from'] if version else {}
         seconds = origin.get('region_seconds')
         if seconds:
             width_var.set(str(seconds))
@@ -254,14 +297,20 @@ def open_group_dialog(tab):
         edit_version = version if overwrite else None
         prefix.configure(text=target.get() if overwrite else f'{base_name()}_')
         suffix.configure(state='disabled' if overwrite else 'normal')
-        suffix_var.set('' if overwrite else next_suffix(feature_set, base_name()))
+        suggested_suffix = '' if overwrite else next_suffix(feature_set, base_name())
+        suffix_var.set(suggested_suffix)
         save.configure(text='▶ 上書き保存' if overwrite else '▶ グループを作成')
         if used:
             messagebox.showinfo('学習に使用済み', 'このグループは学習に使用済みのため、別名で新規作成します。', parent=dialog)
-        if not version or loaded:
+        if not version:
             select_filtered()
             return
         chosen = {tuple(pair) for pair in origin['regions' if seconds else 'files']}
+        if not chosen or not chosen.issubset({row_key(row) for row in rows}):
+            messagebox.showerror('編集できません', '保存した構成と読み込んだデータが一致しません。新規作成に戻ります。', parent=dialog)
+            target.current(0)
+            change_target()
+            return
         files_list.selection_set([str(i) for i, row in enumerate(rows)
                                   if row_key(row) in chosen])
         update_count()
@@ -304,7 +353,7 @@ def open_group_dialog(tab):
         apply_order()
 
     def select_filtered():
-        chosen = set(tab.filtered[KEYS].astype(str).itertuples(index=False, name=None))
+        chosen = set(filtered[KEYS].astype(str).itertuples(index=False, name=None))
         files_list.selection_set([str(i) for i, row in enumerate(rows)
                                   if tuple(str(row[key]) for key in KEYS) in chosen])
         update_count()
@@ -342,10 +391,14 @@ def open_group_dialog(tab):
     target.bind('<<ComboboxSelected>>', change_target)
 
     def create():
+        nonlocal suggested_suffix
         sample = sample_var.get()
         source, source_experiment = source_of(sample)
         try:
             version = edit_version
+            if not version and suffix_var.get() == suggested_suffix:
+                suggested_suffix = next_suffix(feature_set, base_name())
+                suffix_var.set(suggested_suffix)
             name = target.get() if version else group_name(base_name(), suffix_var.get())
         except ValueError as error:
             messagebox.showerror('名前エラー', str(error), parent=dialog)
@@ -363,7 +416,6 @@ def open_group_dialog(tab):
         if not messagebox.askyesno('確認', f'{name} を{action}します。\n{len(files)} ファイル{detail}、{events:,} イベント\n'
                                    f'元：{source}（{resolved[sample]}）', parent=dialog):
             return
-        rules = list(tab.rules)
         run_id = resolved[sample]
 
         def task(progress):
@@ -383,57 +435,196 @@ def open_group_dialog(tab):
     save.pack(side='right')
     ttk.Button(actions, text='キャンセル', command=dialog.destroy).pack(side='right', padx=6)
     fill()
+    if editing:
+        if version['sample'] not in editable or editable[version['sample']]['run_id'] != version['run_id']:
+            dialog.destroy()
+            messagebox.showerror('編集できません', '版が変更されました。一覧を更新してください。', parent=tab)
+            return
+        target.set(version['sample'])
+        change_target()
 
 
-def open_group_delete_dialog(tab):
-    """List groups made with the dialog above (never ordinary samples) and delete the chosen one."""
+def open_group_manager(tab):
     feature_set = tab.feature_set.get()
-    groups = list_groups(feature_set)
-    if not groups:
-        messagebox.showinfo('グループを削除', f'特徴量セット {feature_set} に、この画面で作ったグループはありません。',
-                            parent=tab)
-        return
+    records, latest, refs = group_catalog(feature_set)
     dialog = tk.Toplevel(tab)
-    dialog.title('グループを削除')
-    dialog.geometry('720x420')
+    dialog.title(f'グループ管理　{feature_set}')
+    dialog.geometry('980x640')
     dialog.transient(tab.winfo_toplevel())
     dialog.grab_set()
-    ttk.Label(dialog, wraplength=680, text=(
-        f'特徴量セット {feature_set} で作ったグループです（元のサンプルは表示しません）。'
-        '削除すると保存したイベントが消え、元に戻せません。元のサンプルは変わりません。')).pack(
-        anchor='w', padx=10, pady=(10, 6))
-    listbox = tk.Listbox(dialog, height=12, exportselection=False, activestyle='none')
-    listbox.pack(fill='both', expand=True, padx=10)
-    for group in groups:
-        events = f"{group['event_count']:,}" if isinstance(group['event_count'], int) else '?'
-        status = '' if group['status'] == 'complete' else f"（{group['status'] or '不明'}）"
-        listbox.insert('end', f"{group['name']}{status}   元：{group['source']}   {group['files']} ファイル   "
-                              f"{events} イベント   作成：{str(group['derived_at'])[:16].replace('T', ' ')}")
+    header = ttk.Frame(dialog)
+    header.pack(fill='x', padx=10, pady=8)
+    footer = ttk.Frame(dialog)
+    footer.pack(side='bottom', fill='x', padx=10, pady=8)
+    panes = ttk.Panedwindow(dialog, orient='vertical')
+    panes.pack(fill='both', expand=True, padx=10)
+    top, bottom = ttk.Frame(panes), ttk.Frame(panes)
+    panes.add(top, weight=3)
+    panes.add(bottom, weight=2)
+    tree = ttk.Treeview(top, columns=('state', 'date', 'files', 'events'), selectmode='browse')
+    for col, title, width in (('#0', '元の版 → 派生グループ → 学習器', 380), ('state', '状態', 100),
+                              ('date', '保存日時', 160), ('files', 'ファイル', 80), ('events', 'イベント', 100)):
+        tree.heading(col, text=title)
+        tree.column(col, width=width, stretch=col == '#0', anchor='w' if col == '#0' else 'center')
+    details = tk.Text(bottom, height=10, wrap='char')
+    for frame, widget in ((top, tree), (bottom, details)):
+        scroll = ttk.Scrollbar(frame, command=widget.yview)
+        scroll.pack(side='right', fill='y')
+        widget.configure(yscrollcommand=scroll.set)
+        widget.pack(fill='both', expand=True)
+    nodes, keys, descriptions = {}, {}, {}
+
+    def insert(key, visiting):
+        if key in nodes:
+            return nodes[key]
+        if key in visiting:
+            return ''
+        name, run = key
+        v = records.get(key)
+        if v:
+            parent = insert(parent_key(v), visiting | {key})
+            state = ('削除済み' if v.get('archived_at') else '最新版' if latest.get(name) == key
+                     else '旧版' if v.get('status') == 'complete' else v.get('status', '不明'))
+            date = str(v.get('derived_at', ''))[:19].replace('T', ' ')
+            item = tree.insert(parent, 'end', text=name, open=True, values=(
+                state, date, len(v['derived_from'].get('files', [])), v.get('event_count', '—')))
+            keys[item] = key
+            descriptions[item] = f"{name}　{state}　版 {run}\nプロジェクト　{v.get('ex') or '不明'}　元の版　{' / '.join(parent_key(v))}"
+        else:
+            item = tree.insert('', 'end', text=f'{name}　{run}', open=True)
+            descriptions[item] = f'参照元　{name}　{run}'
+        for ref in (key, (name, None)):
+            for model in refs[ref]:
+                label = f"学習器　{model.get('algorithm', '')}　{model.get('created_at', '')}"
+                if ref[1] is None:
+                    label += '（版不明）'
+                child = tree.insert(item, 'end', text=label)
+                descriptions[child] = f"{label}\n{model['run_dir']}\n使用サンプル　{', '.join(model.get('smns') or [])}"
+        nodes[key] = item
+        return item
+
+    for key in sorted(records):
+        insert(key, set())
+
+    def selected():
+        return keys.get(tree.selection()[0]) if tree.selection() else None
+
+    def show(_event=None):
+        key = selected()
+        item = tree.selection()[0] if tree.selection() else ''
+        lines = [descriptions.get(item, '版を選択すると保存した構成が表示されます。')]
+        if key:
+            v = records[key]
+            origin = v['derived_from']
+            if v.get('archived_at'):
+                lines.append('構成の保管日時　' + v['archived_at'] + '　元のサンプルから「構成を取り込む」で再利用できます。')
+            lines.extend(str(m['run_dir']) for m in refs[key] + refs[key[0], None])
+            lines.append('絞り込み条件　' + str(origin.get('rules') or 'なし'))
+            width = origin.get('region_seconds')
+            lines.append(f'ファイル・実験ID・区間番号（{width}秒幅）' if width else 'ファイル・実験ID')
+            lines.extend('　'.join(map(str, row)) for row in origin.get('regions' if width else 'files', []))
+        details.configure(state='normal')
+        details.delete('1.0', 'end')
+        details.insert('end', '\n'.join(lines))
+        details.configure(state='disabled')
+        edit.configure(state='normal' if key and latest.get(key[0]) == key else 'disabled')
+        delete.configure(state='normal' if key and not records[key].get('archived_at') else 'disabled')
+
+    def create():
+        if not tab.loaded_selection or tab.loaded_selection[0] != feature_set or tab.files.empty:
+            messagebox.showinfo('新規作成', 'この特徴量セットの統計を読み込んでください。', parent=dialog)
+            return
+        dialog.destroy()
+        open_group_dialog(tab)
+
+    def edit_selected():
+        version = records[selected()]
+        source, run = parent_key(version)
+
+        def task(progress):
+            try:
+                parent = resolve_version(feature_set, source, run)
+            except FileNotFoundError:
+                parent = resolve_version(feature_set, version['sample'], version['run_id'])
+            sample = parent['sample']
+            events = load_events(feature_set, [sample], progress, {sample: parent})
+            return version, parent, events, file_statistics(events)
+
+        def ready(data):
+            if (data[1]['sample'], data[1]['run_id']) != (source, run):
+                if not messagebox.askyesno('元の版が見つかりません',
+                        '保存済みグループ内のイベントだけで編集しますか？除外済みのイベントは戻せません。', parent=tab):
+                    return
+            if tab.feature_set.get() != feature_set:
+                messagebox.showinfo('編集を中止しました', '読み込み中に特徴量セットが変わりました。', parent=tab)
+                return
+            tab.refresh_samples()
+            open_group_dialog(tab, editing=data)
+
+        dialog.destroy()
+        tab.runner.run(task, tab.progress, on_done=ready)
 
     def remove():
-        chosen = listbox.curselection()
-        if not chosen:
-            messagebox.showerror('入力エラー', '削除するグループを選んでください。', parent=dialog)
+        name = selected()[0]
+        try:
+            impact = deletion_impact(feature_set, name)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('影響を確認できません', str(error), parent=dialog)
             return
-        name = groups[chosen[0]]['name']
-        used = models_using(feature_set, name)
-        warning = (f'\n\nこのグループで学習した学習器が {len(used)} 件あります。'
-                   '削除後はそれらの学習器で予測・再学習ができなくなります。') if used else ''
-        if not messagebox.askyesno('確認', f'{name} を削除します。元に戻せません。{warning}\n\n削除しますか？',
-                                   icon='warning', parent=dialog):
+        groups_used = impact['groups']
+        models = impact['models']
+        warning = f"\n構成を保存する版数：{len(impact['revisions'])} 件"
+        if groups_used:
+            warning += f'\n\n派生グループ（{len(groups_used)}件）は残ります。\n' + '、'.join(groups_used)
+        if models:
+            warning += f'\n\n学習器（{len(models)}件）の予測・再学習に影響があります。\n' + '\n'.join(models)
+        confirm = tk.Toplevel(dialog)
+        confirm.title('削除の確認')
+        confirm.transient(dialog)
+        confirm.grab_set()
+        ttk.Label(confirm, text=f'{name} の全版のイベントを削除します。元に戻せません。',
+                  wraplength=610).pack(anchor='w', padx=10, pady=8)
+        details = tk.Text(confirm, width=76, height=14, wrap='char')
+        bar = ttk.Scrollbar(confirm, command=details.yview)
+        details.configure(yscrollcommand=bar.set)
+        details.insert('end', warning.strip() + '\n\n保存する構成：元のサンプルと版、ファイル、区間、絞り込み条件')
+        details.configure(state='disabled')
+        actions = ttk.Frame(confirm)
+        actions.pack(side='bottom', fill='x', padx=10, pady=8)
+        bar.pack(side='right', fill='y')
+        details.pack(fill='both', expand=True, padx=10)
+        approved = tk.BooleanVar(master=confirm, value=False)
+
+        def accept():
+            approved.set(True)
+            confirm.destroy()
+
+        ttk.Button(actions, text='構成を保存して削除', command=accept).pack(side='right')
+        ttk.Button(actions, text='キャンセル', command=confirm.destroy).pack(side='right', padx=6)
+        confirm.bind('<Escape>', lambda _: confirm.destroy())
+        dialog.wait_window(confirm)
+        if not dialog.winfo_exists():
+            return
+        dialog.grab_set()
+        if not approved.get():
             return
         try:
-            delete_group(feature_set, name)
+            archive = delete_group(feature_set, name, expected=impact)
         except (OSError, ValueError) as error:
             messagebox.showerror('削除できません', str(error), parent=dialog)
             return
         dialog.destroy()
         loaded = tab.loaded_selection is not None and name in tab.loaded_selection[1]
-        messagebox.showinfo('削除しました', f'{name} を削除しました。' + (
+        messagebox.showinfo('削除しました', f'{name} を削除しました。\n構成の保存先：{archive}' + (
             '\n表示中のデータは、読み込み直すまで残ります。' if loaded else ''), parent=tab)
         tab.on_features_changed()
 
-    footer = ttk.Frame(dialog)
-    footer.pack(fill='x', padx=10, pady=8)
-    ttk.Button(footer, text='削除', command=remove).pack(side='right')
+    ttk.Button(header, text='新規作成', command=create).pack(side='left')
+    edit = ttk.Button(header, text='選択した最新版を編集', command=edit_selected)
+    edit.pack(side='left', padx=8)
+    ttk.Label(header, text='版を選ぶと下に構成を表示します。学習器は使用した版の下に表示します。').pack(side='left')
+    delete = ttk.Button(footer, text='同名の全版を削除…', command=remove)
+    delete.pack(side='right')
     ttk.Button(footer, text='閉じる', command=dialog.destroy).pack(side='right', padx=6)
+    tree.bind('<<TreeviewSelect>>', show)
+    show()
